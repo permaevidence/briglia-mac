@@ -25,7 +25,7 @@ export function promoted(commit) {
   assert.match(commit.commit.message, /^Promote Briglia for Mac (?:staging-)?v\d{1,5}\.\d{1,5}\.\d{1,5}(\n|$)/);
 }
 
-export async function protections({ call }, { MATTEO, PROMOTER }) {
+export async function protections({ call }, { MATTEO, PROMOTER }, { requireBypassActors = false, log = console.log } = {}) {
   const owner = repo.split("/")[0];
   assert(MATTEO !== PROMOTER && MATTEO !== owner, "the owner and promoter cannot review");
   assert.equal(PROMOTER, owner);
@@ -51,24 +51,38 @@ export async function protections({ call }, { MATTEO, PROMOTER }) {
     assert.deepEqual(rules.branch_policies.map(r => [r.type, r.name]).sort(), [["tag", "staging-v*"], ["tag", "v*"]]);
   }
   const sets = await call("/rulesets?per_page=100");
+  const notified = new Set();
   let protectedTags = false, protectedMain = false;
   for (const item of sets.filter(r => ["tag", "branch"].includes(r.target) && r.enforcement === "active")) {
     const rule = await call("/rulesets/" + item.id);
     const pattern = rule.conditions?.ref_name;
     if (rule.enforcement !== "active" || rule.target !== item.target || !Array.isArray(pattern?.include) ||
-        !Array.isArray(pattern.exclude) || pattern.exclude.length || !Array.isArray(rule.bypass_actors)) continue;
+        !Array.isArray(pattern.exclude) || pattern.exclude.length) continue;
     const has = type => rule.rules.some(r => r.type === type);
     if (rule.target === "branch") {
-      if (rule.name !== "main" || rule.bypass_actors.length || !["deletion", "non_fast_forward"].every(has)) continue;
-      if (pattern.include.includes("refs/heads/main") ||
-          (pattern.include.includes("~DEFAULT_BRANCH") && (await call("")).default_branch === "main")) protectedMain = true;
-      continue;
-    }
-    if (!["refs/tags/v*", "refs/tags/staging-v*"].every(ref => pattern.include.includes(ref)) ||
+      if (rule.name !== "main" || !["deletion", "non_fast_forward"].every(has)) continue;
+      const coversMain = pattern.include.includes("refs/heads/main") ||
+        (pattern.include.includes("~DEFAULT_BRANCH") && (await call("")).default_branch === "main");
+      if (!coversMain) continue;
+    } else if (!["refs/tags/v*", "refs/tags/staging-v*"].every(ref => pattern.include.includes(ref)) ||
         !["creation", "update", "deletion"].every(has)) continue;
-    const [actor] = rule.bypass_actors;
-    if (rule.bypass_actors.length === 1 && actor.actor_type === "RepositoryRole" &&
-        actor.actor_id === 5 && actor.bypass_mode === "always") protectedTags = true;
+
+    if (!Object.hasOwn(rule, "bypass_actors")) {
+      assert(!requireBypassActors, "the owner token cannot read the ruleset's bypass actors");
+      if (!notified.has(item.id)) {
+        log(`Bypass actors of ruleset ${JSON.stringify(rule.name)} are not visible to this job's token; ` +
+          "the promotion guard verified them with the owner's token before the tag was pushed.");
+        notified.add(item.id);
+      }
+    } else if (rule.target === "branch") {
+      assert.deepEqual(rule.bypass_actors, [], "main protections unconfirmed");
+    } else {
+      const actors = rule.bypass_actors;
+      assert(Array.isArray(actors) && actors.length === 1 && actors[0]?.actor_type === "RepositoryRole" &&
+        actors[0].actor_id === 5 && actors[0].bypass_mode === "always", "release tag protections unconfirmed");
+    }
+    if (rule.target === "branch") protectedMain = true;
+    else protectedTags = true;
   }
   assert(protectedTags, "release tag protections unconfirmed");
   assert(protectedMain, "main protections unconfirmed");

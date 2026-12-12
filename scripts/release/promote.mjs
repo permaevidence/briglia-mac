@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { setTimeout as pause } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { github } from "./github.mjs";
-import { checkIdentity, promoted, workflows } from "./protections.mjs";
+import { checkIdentity, promoted, protections, workflows } from "./protections.mjs";
 import { parseRecord, readRecord } from "./prepromote.mjs";
 import { repo, productForTag, selection } from "./config.mjs";
 import { checkHistoryWorkflow } from "./check_workflows.mjs";
@@ -166,6 +166,7 @@ export async function promote(options) {
   }
   remaining();
   assert.equal(publicMain(git), sha, "public main moved before tagging");
+  await protections(options.ownerApi, { MATTEO: options.matteo, PROMOTER: options.login }, { requireBypassActors: true });
   git(...args.tag);
 }
 
@@ -184,20 +185,23 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (!execute) {
     console.log("Would verify private main, owner promotion, history and prepromote record" +
       (confidential ? " plus manual private CI" : "") + ", then git", ...args.main,
-      "then wait for public CI, recheck public main and git", ...args.tag);
+      "then wait for public CI and recheck public main.\n" +
+      "Would verify protections and ruleset bypass actors with OWNER_READ_TOKEN before git", ...args.tag);
   } else {
+    const { OWNER_READ_TOKEN, ...gitEnv } = process.env;
+    assert(OWNER_READ_TOKEN, "missing OWNER_READ_TOKEN");
     const git = (...args) => {
       // Public ref reads never need the push credential or a prompt.
       const anonymous = args[0] === "ls-remote" ? ["-c", "credential.helper=", "-c", "http.extraHeader="] : [];
       return execFileSync("git", ["--no-replace-objects", ...anonymous, ...args], {
-        encoding: "utf8", maxBuffer: 64 << 20, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        encoding: "utf8", maxBuffer: 64 << 20, env: { ...gitEnv, GIT_TERMINAL_PROMPT: "0" },
       });
     };
     const api = { call(path, options) {
       assert(process.env.PRIVATE_READ_TOKEN, "missing private repository read credential");
       return github({ repository: repo + "-private", token: process.env.PRIVATE_READ_TOKEN }).call(path, options);
     } };
-    await promote({ sha, tag, git, api, publicApi: github({ token: null }), login: process.env.PROMOTER,
-      confidential, tagOnly });
+    await promote({ sha, tag, git, api, publicApi: github({ token: null }), ownerApi: github({ token: OWNER_READ_TOKEN }),
+      login: process.env.PROMOTER, matteo: process.env.MATTEO, confidential, tagOnly });
   }
 }

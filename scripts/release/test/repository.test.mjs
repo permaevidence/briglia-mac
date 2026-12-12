@@ -76,6 +76,16 @@ test("testEverySetupNodeUsesTheExactPinnedVersion", () => {
   assert.throws(() => check("ci", ci), /set up the pinned Node/);
 });
 
+test("testTheCompositeActionUsesThePinnedNode", () => {
+  const steps = read("./action.yml").split("\n  steps:\n")[1];
+  assert.deepEqual(steps?.split("\n").slice(0, 4), [
+    "    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
+    "      with:",
+    `        node-version: "${nodeVersion}"`,
+    "    - shell: bash",
+  ]);
+});
+
 test("CI runs on main pushes, pull requests and dispatch with public-only automatic checks", () => {
   const ci = parse(source("ci"));
   assert.deepEqual(ci.on, { push: { branches: ["main"] }, pull_request: {}, workflow_dispatch: {} });
@@ -286,6 +296,7 @@ test("testThePromotionPushesOnlyMainAndTheTagAndOnlyWithPush", () => {
   const script = fileURLToPath(new URL("../promote.sh", import.meta.url));
   const result = execFileSync(script, [sha, tag], { encoding: "utf8", env: { PATH: process.env.PATH } });
   assert.match(result, /^Would verify/);
+  assert.match(result, /\nWould verify protections and ruleset bypass actors with OWNER_READ_TOKEN before git push /);
   assert(!result.includes("--all"));
 });
 
@@ -304,28 +315,61 @@ const fixtureSettings = {
   bypass: false, last: promotion,
 };
 
-async function protectionChecks(t) {
+function protectionResponse(data, path) {
+  if (path === "") return { default_branch: data.defaultBranch };
+  if (path.endsWith("deployment-branch-policies")) return data.policies;
+  if (path.startsWith("/environments/")) return {
+    can_admins_bypass: data.bypass,
+    deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
+    protection_rules: path.endsWith("mac-publish") ? (data.automatic ?? []) : data.rules,
+  };
+  const sets = [data.tags, data.main].filter(Boolean);
+  if (path === "/rulesets") return data.repeat ? [...sets, ...sets] : sets;
+  if (path.startsWith("/rulesets/")) return sets.find(s => path === "/rulesets/" + s.id);
+  if (path === "/commits") return [data.last];
+  throw new Error("unexpected request");
+}
+
+async function protectionChecks(t, log) {
   let data;
-  const api = await loopback(t, path => {
-    if (path === "") return { default_branch: data.defaultBranch };
-    if (path.endsWith("deployment-branch-policies")) return data.policies;
-    if (path.startsWith("/environments/")) return {
-      can_admins_bypass: data.bypass,
-      deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
-      protection_rules: path.endsWith("mac-publish") ? (data.automatic ?? []) : data.rules,
-    };
-    const sets = [data.tags, data.main].filter(Boolean);
-    if (path === "/rulesets") return sets;
-    if (path.startsWith("/rulesets/")) return sets.find(s => path === "/rulesets/" + s.id);
-    if (path === "/commits") return [data.last];
-    throw new Error("unexpected request");
-  });
+  const api = await loopback(t, path => protectionResponse(data, path));
   return (change = () => {}, identities = settings) => {
     data = structuredClone(fixtureSettings);
     change(data);
-    return protections(api, identities);
+    return protections(api, identities, { log });
   };
 }
+
+test("testTheReleaseCheckAcceptsHiddenBypassActorsAndSaysSo", async t => {
+  const lines = [];
+  const verify = await protectionChecks(t, line => lines.push(line));
+  const hide = d => {
+    delete d.tags.bypass_actors;
+    delete d.main.bypass_actors;
+  };
+  await verify();
+  assert.deepEqual(lines, []);
+  await verify(d => { hide(d); d.repeat = true; });
+  assert.deepEqual(lines, ["release tags v*", "main"].map(name =>
+    `Bypass actors of ruleset "${name}" are not visible to this job's token; ` +
+    "the promotion guard verified them with the owner's token before the tag was pushed."));
+  await assert.rejects(verify(d => {
+    delete d.main.bypass_actors;
+    d.tags.bypass_actors[0].actor_id = 4;
+  }), /tag protections/);
+  await assert.rejects(verify(d => {
+    delete d.tags.bypass_actors;
+    d.main.bypass_actors.push(actor);
+  }), /main protections/);
+  for (const hidden of [false, true]) {
+    for (const [change, error] of [
+      [d => d.tags.rules.pop(), /tag protections/],
+      [d => d.tags.conditions.ref_name.include.pop(), /tag protections/],
+      [d => d.main.rules.pop(), /main protections/],
+      [d => d.main.conditions.ref_name.include.pop(), /main protections/],
+    ]) await assert.rejects(verify(d => { if (hidden) hide(d); change(d); }), error);
+  }
+});
 
 test("testTheProtectionsCheckFailsOnAnyMissingReviewerBypassOrTagRule", async t => {
   const verify = await protectionChecks(t);
@@ -383,7 +427,7 @@ test("testTheProtectionsCheckWantsTheAdminRoleBypassAndNoApp", async t => {
   await verify(d => d.last.commit.message = "Promote Briglia for Mac staging-v1.2.3");
   await assert.rejects(verify(undefined, { ...settings, PROMOTER: "other" }));
   await assert.rejects(verify(undefined, { ...settings, MATTEO: "other" }));
-  for (const actors of [[], [actor, actor], [{ ...actor, actor_type: "Integration" }],
+  for (const actors of [null, [], [actor, actor], [{ ...actor, actor_type: "Integration" }],
     [{ ...actor, actor_id: 4 }], [{ ...actor, bypass_mode: "pull_request" }]]) {
     await assert.rejects(verify(d => d.tags.bypass_actors = actors), /tag protections/);
   }
@@ -408,7 +452,7 @@ test("testTheMainRulesetIsRequired", async t => {
     d => d.main = null, d => d.main.enforcement = "evaluate", d => d.main.target = "tag",
     d => d.main.conditions.ref_name.include = ["refs/heads/other"],
     d => d.main.conditions.ref_name.exclude.push("refs/heads/main"),
-    d => d.main.bypass_actors.push(actor), d => delete d.main.bypass_actors,
+    d => d.main.bypass_actors.push(actor), d => d.main.bypass_actors = null,
     d => d.main.rules.pop(), d => d.main.rules.shift(),
   ]) await assert.rejects(verify(change), /main protections/);
 });
@@ -469,7 +513,7 @@ test("testDeployReadsWranglerOutputAndKeepsItsLogOffDisk", () => {
 // Both remotes, the clock and Git are stand-ins. No real process or account is used.
 function rehearsal({ tagOnly = false, confidential = false, publicHead = tagOnly ? sha : base,
   publicRun = {}, manualRun = {}, moved = false, ancestor = true, skipped = false,
-  read = fresh, local, publicApi } = {}) {
+  read = fresh, local, publicApi, owner = fixtureSettings, matteo = settings.MATTEO } = {}) {
   const events = [], pushes = [];
   let time = 0, polls = 0;
   const localGit = history({ local });
@@ -514,16 +558,45 @@ function rehearsal({ tagOnly = false, confidential = false, publicHead = tagOnly
         status: "completed", conclusion: "success", ...result }] };
     } };
   }
-  const run = () => promote({ ...candidate, git, api: remote(false), publicApi: publicApi ?? remote(true),
+  const ownerApi = { call(path) {
+    if (path.startsWith("/rulesets?")) events.push("owner protections");
+    return protectionResponse(owner, path.split("?")[0]);
+  } };
+  const run = () => promote({ ...candidate, git, api: remote(false), publicApi: publicApi ?? remote(true), ownerApi, matteo,
     tagOnly, confidential, read, now: () => time, sleep: async ms => { events.push("wait"); time += ms; } });
   return { run, events, pushes, elapsed: () => time };
 }
+
+test("testTheGuardRefusesATagUnlessTheOwnerSeesExactlyTheAdminBypass", async () => {
+  const hidden = /the owner token cannot read the ruleset's bypass actors/;
+  for (const tagOnly of [false, true]) {
+    for (const [change, error] of [
+      [d => delete d.tags.bypass_actors, hidden],
+      [d => delete d.main.bypass_actors, hidden],
+      [d => d.tags.bypass_actors.push({ ...actor, actor_id: 4 }), /tag protections/],
+      [d => d.tags.bypass_actors = [], /tag protections/],
+      [d => d.tags.bypass_actors[0].actor_type = "Integration", /tag protections/],
+      [d => d.tags.bypass_actors[0].actor_id = 4, /tag protections/],
+      [d => d.tags.bypass_actors[0].bypass_mode = "pull_request", /tag protections/],
+      [d => d.main.bypass_actors.push(actor), /main protections/],
+    ]) {
+      const owner = structuredClone(fixtureSettings);
+      change(owner);
+      const attempt = rehearsal({ tagOnly, owner });
+      await assert.rejects(attempt.run(), error);
+      assert.deepEqual(attempt.pushes, tagOnly ? [] : ["main"]);
+    }
+    const wrongReviewer = rehearsal({ tagOnly, matteo: "other" });
+    await assert.rejects(wrongReviewer.run(), assert.AssertionError);
+    assert.deepEqual(wrongReviewer.pushes, tagOnly ? [] : ["main"]);
+  }
+});
 
 test("promotion pushes main alone, waits for public push CI, then checks main and pushes only the tag", async () => {
   const attempt = rehearsal();
   await attempt.run();
   assert.equal(attempt.elapsed(), 120000);
-  assert.deepEqual(attempt.events, ["read main", "main", "push", "wait", "push", "read main", "tag"]);
+  assert.deepEqual(attempt.events, ["read main", "main", "push", "wait", "push", "read main", "owner protections", "tag"]);
   for (const options of [{ moved: true }, { skipped: true }, { publicRun: { conclusion: "failure" } },
     { publicRun: { head_branch: "other" } }, { publicRun: { event: "workflow_dispatch" } },
     { publicRun: { head_sha: base } }]) {
@@ -598,7 +671,7 @@ test("ancestry, local identity and record failures stop promotion before either 
 test("tag-only resumes on the promoted SHA with a fresh record and no main push", async () => {
   const resumed = rehearsal({ tagOnly: true });
   await resumed.run();
-  assert.deepEqual(resumed.events, ["read main", "push", "wait", "push", "read main", "tag"]);
+  assert.deepEqual(resumed.events, ["read main", "push", "wait", "push", "read main", "owner protections", "tag"]);
   for (const options of [{ publicHead: base }, { moved: true }, { publicRun: { conclusion: "failure" } },
     { read: () => JSON.stringify({ ...JSON.parse(fresh()), written: new Date(0).toISOString() }) }]) {
     const failed = rehearsal({ tagOnly: true, ...options });
@@ -613,7 +686,7 @@ test("confidential promotion and resume require the record, manual private CI an
     const success = rehearsal(options);
     await success.run();
     assert.deepEqual(success.events, ["read main", "workflow_dispatch", ...(tagOnly ? [] : ["main"]),
-      "push", "wait", "push", "read main", "tag"]);
+      "push", "wait", "push", "read main", "owner protections", "tag"]);
     for (const bad of [{ read: () => "" }, { manualRun: null }, { manualRun: { event: "push" } },
       { manualRun: { status: "queued" } }, { manualRun: { head_sha: base } }, { manualRun: { conclusion: "failure" } }]) {
       const attempt = rehearsal({ ...options, ...bad });
