@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Briglia update authority (Cloudflare Worker + Durable Object), Perma Evidence SA",
   "scripts": {
-    "test": "node --test test/",
+    "test": "node --test test/*.test.js",
     "breaks": "node tools/break-test.mjs"
   },
   "devDependencies": {

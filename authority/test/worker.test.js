@@ -1,4 +1,4 @@
-// The update authority's contract (design §8.2–§8.3, §18 N5–N7, §19). Run with: node --test test/
+// The update authority's contract (design §8.2–§8.3, §18 N5–N7, §19). Run with: npm test (node --test test/*.test.js)
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
