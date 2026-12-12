@@ -9,6 +9,9 @@ export const bundle = "com.permaevidence.briglia.mac", starter = bundle + ".host
 export const versionPattern = /^\d{1,5}\.\d{1,5}\.\d{1,5}$/;
 export const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 export const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
+const pin = read("./node-version");
+assert.match(pin, /^\d+\.\d+\.\d+\n$/, "node-version must contain one exact Node version and a newline");
+export const nodeVersion = pin.slice(0, -1);
 export const stamp = JSON.parse(read("./release.json"));
 export const output = (name, value) => {
   const text = typeof value === "string" ? value : JSON.stringify(value);

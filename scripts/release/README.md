@@ -2,7 +2,8 @@
 
 ## Offline review
 
-Use Node 24 and the existing Swift build slot. Generate the disposable Swift test resource with
+Put the exact Node version in `scripts/release/node-version` first on `PATH` and use the existing Swift build slot.
+Generate the disposable Swift test resource with
 `node scripts/release/test/swift-fixtures.mjs --write` before running the App units. No private fixture key is saved.
 The other local checks are `node scripts/release/check_workflows.mjs`,
 `node --test scripts/release/test/*.test.mjs`, `bash scripts/release/test/defaults.sh`,
@@ -25,6 +26,13 @@ Print it with `node scripts/release/step.mjs owner-steps`. Release and withdrawa
 8. **GitHub.** Set `CI_AUTORUN=true` only on the public repository `permaevidence/briglia-mac`. Leave it unset on `permaevidence/briglia-mac-private`. Remove the public variable to stop automatic tests.
 
 ## Operator details
+
+CI, release and withdrawal repeat the Node pin in each `actions/setup-node` step.
+`check_workflows.mjs` checks those versions against `scripts/release/node-version` and accepts only
+the reviewed commits for `actions/checkout` v4.4.0, `actions/setup-node` v4.4.0,
+`actions/upload-artifact` v4.6.2 and `actions/download-artifact` v4.3.0.
+The sole exception is `permaevidence/briglia-mac/scripts/release@main`, which follows the protected
+`main` branch guarded by the promotion check.
 
 For step 2, activate the public tag ruleset on both `refs/tags/v*` and `refs/tags/staging-v*`
 with no exclusions. Activate the `main` ruleset on `refs/heads/main`.
@@ -76,7 +84,8 @@ Run `scripts/release/prepromote.sh <full-SHA>` through the local build slot. It 
 steps as `scripts/release/build.sh --ci` in a temporary detached worktree, including heavy Swift tests
 and the authority’s networked `npm install`. Only a complete pass writes the mode-0600 record at
 `~/.cache/briglia-mac-prepromote/<full-SHA>.json`. Rerun for any missing, incomplete or expired record.
-Records last 24 hours.
+Records last 24 hours. Pre-promotion requires the pinned Node version and records it in `node`.
+Rerun pre-promotion if that field is missing or differs from the pin.
 
 Preview `scripts/release/promote.sh <full-SHA> <tag>` without credentials. Append `--push` to verify
 the record, history, public ancestry and private main, then push public main alone. The promoter

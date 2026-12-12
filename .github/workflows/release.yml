@@ -10,8 +10,8 @@ jobs:
     if: "github.repository == 'permaevidence/briglia-mac'"
     steps:
       - {"uses":"permaevidence/briglia-mac/scripts/release@main","env":{"GH_TOKEN":"${{ github.token }}","MATTEO":"${{ vars.MATTEO }}","PROMOTER":"${{ vars.PROMOTER }}"}}
-      - {"uses":"actions/checkout@v4","with":{"persist-credentials":false}}
-      - {"uses":"actions/setup-node@v4","with":{"node-version":"24"}}
+      - {"uses":"actions/checkout@11d5960a326750d5838078e36cf38b85af677262","with":{"persist-credentials":false}}
+      - {"uses":"actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020","with":{"node-version":"24.23.0"}}
       - {"run":"node scripts/release/check_releases.mjs --check","env":{"GH_TOKEN":"${{ github.token }}"}}
       - {"id":"step","run":"node scripts/release/step.mjs authorize --execute","env":{"GH_TOKEN":"${{ github.token }}"}}
 
@@ -21,10 +21,10 @@ jobs:
     permissions: {"contents":"read"}
     outputs: {"record":"${{ steps.step.outputs.record }}"}
     steps:
-      - {"uses":"actions/checkout@v4","with":{"persist-credentials":false}}
-      - {"uses":"actions/setup-node@v4","with":{"node-version":"24"}}
+      - {"uses":"actions/checkout@11d5960a326750d5838078e36cf38b85af677262","with":{"persist-credentials":false}}
+      - {"uses":"actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020","with":{"node-version":"24.23.0"}}
       - {"id":"step","run":"scripts/release/build.sh --release","env":{"AUTHORIZED_COMMIT":"${{ needs.authorize.outputs.commit }}","BRIGLIA_STAMP":"${{ needs.authorize.outputs.sequence }}"}}
-      - {"uses":"actions/upload-artifact@v4","with":{"name":"unsigned","path":"assembly.tar","if-no-files-found":"error","compression-level":0,"retention-days":"${{ startsWith(github.ref, 'refs/tags/staging-v') && 1 || 0 }}"}}
+      - {"uses":"actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02","with":{"name":"unsigned","path":"assembly.tar","if-no-files-found":"error","compression-level":0,"retention-days":"${{ startsWith(github.ref, 'refs/tags/staging-v') && 1 || 0 }}"}}
 
   tap-1:
     needs: ["authorize","build"]
@@ -34,11 +34,11 @@ jobs:
     name: "Tap 1 of 2 — Apple signing for Briglia for Mac ${{ needs.authorize.outputs.version }}. Nothing is published yet."
     environment: "tap-1-apple-signing"
     steps:
-      - {"uses":"actions/checkout@v4","with":{"persist-credentials":false}}
-      - {"uses":"actions/setup-node@v4","with":{"node-version":"24"}}
-      - {"uses":"actions/download-artifact@v4","with":{"name":"unsigned","path":"."}}
+      - {"uses":"actions/checkout@11d5960a326750d5838078e36cf38b85af677262","with":{"persist-credentials":false}}
+      - {"uses":"actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020","with":{"node-version":"24.23.0"}}
+      - {"uses":"actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093","with":{"name":"unsigned","path":"."}}
       - {"id":"step","run":"node scripts/release/step.mjs sign --execute","env":{"RECORD":"${{ needs.build.outputs.record }}","P12_BASE64":"${{ secrets.P12_BASE64 }}","P12_PASSWORD":"${{ secrets.P12_PASSWORD }}","ASC_PRIVATE_KEY":"${{ secrets.ASC_PRIVATE_KEY }}","ASC_KEY_ID":"${{ secrets.ASC_KEY_ID }}","ASC_ISSUER_ID":"${{ secrets.ASC_ISSUER_ID }}"}}
-      - {"uses":"actions/upload-artifact@v4","with":{"name":"candidate","path":"candidate/","if-no-files-found":"error","compression-level":0,"retention-days":"${{ startsWith(github.ref, 'refs/tags/staging-v') && 1 || 0 }}"}}
+      - {"uses":"actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02","with":{"name":"candidate","path":"candidate/","if-no-files-found":"error","compression-level":0,"retention-days":"${{ startsWith(github.ref, 'refs/tags/staging-v') && 1 || 0 }}"}}
 
   verify-candidate:
     needs: "tap-1"
@@ -46,9 +46,9 @@ jobs:
     permissions: {"contents":"read"}
     outputs: {"record":"${{ steps.step.outputs.record }}"}
     steps:
-      - {"uses":"actions/checkout@v4","with":{"persist-credentials":false}}
-      - {"uses":"actions/setup-node@v4","with":{"node-version":"24"}}
-      - {"uses":"actions/download-artifact@v4","with":{"name":"candidate","path":"candidate"}}
+      - {"uses":"actions/checkout@11d5960a326750d5838078e36cf38b85af677262","with":{"persist-credentials":false}}
+      - {"uses":"actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020","with":{"node-version":"24.23.0"}}
+      - {"uses":"actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093","with":{"name":"candidate","path":"candidate"}}
       - {"id":"step","run":"node scripts/release/step.mjs verify --execute","env":{"RECORD":"${{ needs.tap-1.outputs.record }}"}}
 
   publish-candidate:
@@ -58,9 +58,9 @@ jobs:
     outputs: {"record":"${{ steps.step.outputs.record }}"}
     environment: "mac-publish"
     steps:
-      - {"uses":"actions/checkout@v4","with":{"persist-credentials":false}}
-      - {"uses":"actions/setup-node@v4","with":{"node-version":"24"}}
-      - {"uses":"actions/download-artifact@v4","with":{"name":"candidate","path":"candidate"}}
+      - {"uses":"actions/checkout@11d5960a326750d5838078e36cf38b85af677262","with":{"persist-credentials":false}}
+      - {"uses":"actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020","with":{"node-version":"24.23.0"}}
+      - {"uses":"actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093","with":{"name":"candidate","path":"candidate"}}
       - {"run":"node scripts/release/check_releases.mjs --check","env":{"GH_TOKEN":"${{ github.token }}"}}
       - {"id":"step","run":"node scripts/release/step.mjs candidate --execute","env":{"RECORD":"${{ needs.verify-candidate.outputs.record }}","GH_TOKEN":"${{ github.token }}"}}
 
@@ -71,8 +71,8 @@ jobs:
     permissions: {"contents":"read"}
     outputs: {"record":"${{ steps.step.outputs.record }}"}
     steps:
-      - {"uses":"actions/checkout@v4","with":{"persist-credentials":false}}
-      - {"uses":"actions/setup-node@v4","with":{"node-version":"24"}}
+      - {"uses":"actions/checkout@11d5960a326750d5838078e36cf38b85af677262","with":{"persist-credentials":false}}
+      - {"uses":"actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020","with":{"node-version":"24.23.0"}}
       - {"id":"step","run":"node scripts/release/step.mjs public --execute","env":{"RECORD":"${{ needs.publish-candidate.outputs.record }}"}}
 
   verify-staging:
@@ -82,8 +82,8 @@ jobs:
     permissions: {"contents":"write"}
     outputs: {"record":"${{ steps.step.outputs.record }}"}
     steps:
-      - {"uses":"actions/checkout@v4","with":{"persist-credentials":false}}
-      - {"uses":"actions/setup-node@v4","with":{"node-version":"24"}}
+      - {"uses":"actions/checkout@11d5960a326750d5838078e36cf38b85af677262","with":{"persist-credentials":false}}
+      - {"uses":"actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020","with":{"node-version":"24.23.0"}}
       - {"run":"node scripts/release/check_releases.mjs --check","env":{"GH_TOKEN":"${{ github.token }}"}}
       - {"id":"step","run":"node scripts/release/step.mjs public --execute","env":{"RECORD":"${{ needs.publish-candidate.outputs.record }}","GH_TOKEN":"${{ github.token }}"}}
 
@@ -95,8 +95,8 @@ jobs:
     name: "${{ startsWith(github.ref, 'refs/tags/staging-v') && format('Tap 2 of 2 — Sign staging metadata for {0} and keep the draft unpublished.', needs.authorize.outputs.version) || format('Tap 2 of 2 — Publish Briglia for Mac {0} to users (its files passed the public check).', needs.authorize.outputs.version) }}"
     environment: "tap-2-publish-release"
     steps:
-      - {"uses":"actions/checkout@v4","with":{"persist-credentials":false}}
-      - {"uses":"actions/setup-node@v4","with":{"node-version":"24"}}
+      - {"uses":"actions/checkout@11d5960a326750d5838078e36cf38b85af677262","with":{"persist-credentials":false}}
+      - {"uses":"actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020","with":{"node-version":"24.23.0"}}
       - {"run":"node scripts/release/check_releases.mjs --check","env":{"GH_TOKEN":"${{ github.token }}"}}
       - {"if":"startsWith(github.ref, 'refs/tags/staging-v')","run":"node scripts/release/step.mjs stage --execute","env":{"RECORD":"${{ needs.verify-staging.outputs.record }}","GH_TOKEN":"${{ github.token }}","RELEASE_KEY":"${{ secrets.STAGING_RELEASE_KEY }}"}}
       - {"if":"startsWith(github.ref, 'refs/tags/v')","id":"step","run":"node scripts/release/step.mjs publish --execute","env":{"RECORD":"${{ needs.verify-public.outputs.record }}","GH_TOKEN":"${{ github.token }}","RELEASE_KEY":"${{ secrets.PRODUCTION_RELEASE_KEY }}"}}

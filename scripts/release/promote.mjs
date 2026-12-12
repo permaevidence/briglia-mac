@@ -19,7 +19,7 @@ export function allowed(path) {
     /^scripts\/(app_flavor|assemble_app|build_app|flavor_test|lab|release_config_check|tester)\.sh$/,
     /^scripts\/(tester_tools|hostkit_break_test|startercore_break_test)\.py$/,
     /^scripts\/vm\/README\.md$/,
-    /^scripts\/release\/((test\/)?[\w-]+\.(mjs|sh)|test\/[\w-]+\.test\.mjs|release\.json|action\.yml|README\.md)$/,
+    /^scripts\/release\/((test\/)?[\w-]+\.(mjs|sh)|test\/[\w-]+\.test\.mjs|release\.json|action\.yml|node-version|README\.md)$/,
     /^authority\/(\.gitignore|\.npmrc|docs\/CONTRACT\.md|package(-lock)?\.json|wrangler\.toml)$/,
     /^authority\/(src|test|test\/workerd|tools)\/[\w.-]+\.(js|mjs|sh)$/,
   ].some(re => re.test(path));

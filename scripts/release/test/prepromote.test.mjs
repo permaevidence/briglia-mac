@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { scratch } from "../bundle.mjs";
-import { read } from "../config.mjs";
+import { nodeVersion, read } from "../config.mjs";
 import { fastRows, parseRecord, recordSuccess, runFast } from "../prepromote.mjs";
 
 const sha = "a".repeat(40);
@@ -11,8 +13,37 @@ const now = Date.parse("2026-12-12T12:00:00.000Z");
 const iso = offset => new Date(now + offset).toISOString();
 const rows = Object.fromEntries(fastRows.map(row => [row, "OK"]));
 
+test("testPrepromoteRefusesAnotherNode", () => {
+  const shell = fileURLToPath(new URL("../prepromote.sh", import.meta.url));
+  const script = fileURLToPath(new URL("../prepromote.mjs", import.meta.url));
+  scratch(dir => {
+    writeFileSync(join(dir, "node"), '#!/bin/sh\n[ "$1" = "--version" ] || exit 64\necho v26.0.0\n', { mode: 0o700 });
+    writeFileSync(join(dir, "git"), "#!/bin/sh\nexit 64\n", { mode: 0o700 });
+    for (const [command, ...args] of [[shell, sha], [process.execPath, script, "--record", sha],
+      [process.execPath, script, "--ci"]]) {
+      const result = spawnSync(command, args, { cwd: dir, encoding: "utf8",
+        env: { PATH: dir + ":/usr/bin:/bin", HOME: dir, TMPDIR: dir } });
+      assert.equal(result.status, 1);
+      assert(result.stderr.includes("requires Node v" + nodeVersion));
+      assert.equal(result.stdout, "");
+    }
+  });
+});
+
+test("testTheRecordCarriesItsNodeVersion", () => {
+  scratch(dir => {
+    const text = readFileSync(recordSuccess(sha, rows, dir), "utf8");
+    const record = parseRecord(text, sha);
+    assert.equal(record.node, nodeVersion);
+    record.node = "26.0.0";
+    assert.throws(() => parseRecord(JSON.stringify(record), sha));
+    delete record.node;
+    assert.throws(() => parseRecord(JSON.stringify(record), sha));
+  });
+});
+
 test("prepromote requires a closed, fresh record covering exactly the passing CI rows", () => {
-  const record = { schema: 1, sha, written: iso(0), rows };
+  const record = { schema: 1, sha, node: nodeVersion, written: iso(0), rows };
   const parse = r => parseRecord(JSON.stringify(r), sha, now);
   assert.deepEqual(parse(record), record);
   parse({ ...record, written: iso(-86400000) });

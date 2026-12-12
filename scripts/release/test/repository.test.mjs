@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { parse, check, source, checkHistoryWorkflow } from "../check_workflows.mjs";
-import { read } from "../config.mjs";
+import { nodeVersion, read } from "../config.mjs";
 import { github } from "../github.mjs";
 import { guard, plan, allowed, promote, promotionMode } from "../promote.mjs";
 import { fastRows } from "../prepromote.mjs";
@@ -40,6 +40,40 @@ test("testTheWorkflowGraphEnvironmentsPermissionsAndTapNamesAreExactlyTheDesigns
     assert.throws(() => check("release", w));
   }
   assert.throws(() => parse(source("release") + "\npermissions: {}\n"));
+});
+
+test("testEveryActionIsPinnedToAReviewedCommit", () => {
+  const ci = parse(source("ci"));
+  const checkout = ci.jobs.ci.steps[0];
+  const [action, commit] = checkout.uses.split("@");
+  assert.equal(action, "actions/checkout");
+  assert.match(commit, /^[a-f0-9]{40}$/);
+  for (const uses of [
+    action + "@v4", action + "@" + "0".repeat(40), action + "@" + commit.slice(0, 7),
+    "other/checkout@" + commit, "actions/download-artifact@" + commit,
+    "permaevidence/briglia-mac/scripts/other@main",
+  ]) {
+    checkout.uses = uses;
+    assert.throws(() => check("ci", ci), /unreviewed workflow action/);
+  }
+});
+
+test("testEverySetupNodeUsesTheExactPinnedVersion", () => {
+  for (const name of ["ci", "release", "withdraw"]) {
+    const workflow = parse(source(name));
+    for (const job of Object.values(workflow.jobs)) {
+      const setup = job.steps.find(s => s.uses?.startsWith("actions/setup-node@"));
+      assert.equal(setup.with["node-version"], nodeVersion);
+      for (const version of ["24", "24.x", "lts/*", "26.0.0", undefined]) {
+        setup.with["node-version"] = version;
+        assert.throws(() => check(name, workflow), /expected Node/);
+      }
+      setup.with["node-version"] = nodeVersion;
+    }
+  }
+  const ci = parse(source("ci"));
+  ci.jobs.ci.steps.splice(1, 1);
+  assert.throws(() => check("ci", ci), /set up the pinned Node/);
 });
 
 test("CI runs on main pushes, pull requests and dispatch with public-only automatic checks", () => {
@@ -92,7 +126,7 @@ const person = { name: "Perma Evidence SA", email: "permaevidence@protonmail.com
 const promotion = { sha, author: null, committer: null, commit: { author: { ...person }, committer: { ...person },
   message: "Promote Briglia for Mac " + tag, verification: { verified: false } } };
 const base = "c".repeat(40);
-const fresh = () => JSON.stringify({ schema: 1, sha, written: new Date().toISOString(),
+const fresh = () => JSON.stringify({ schema: 1, sha, node: nodeVersion, written: new Date().toISOString(),
   rows: Object.fromEntries(fastRows.map(row => [row, "OK"])) });
 const candidate = { sha, tag, login, read: fresh };
 
@@ -154,7 +188,8 @@ test("testThePromotionRefusesAnUnreviewedShaAPathOffTheListOrRedCI", async t => 
     }
   }
   for (const path of ["scripts/hostkit_break_test.py", "scripts/startercore_break_test.py", "authority/tools/break-test.mjs",
-    "scripts/release/test/planted-bug.mjs", "scripts/release/test/apple.test.mjs", "scripts/vm/README.md"]) {
+    "scripts/release/test/planted-bug.mjs", "scripts/release/test/apple.test.mjs", "scripts/release/node-version",
+    "scripts/vm/README.md"]) {
     assert.deepEqual(await verify({ path }), plan(sha, tag));
   }
   for (const path of ["docs/private.md", ".claude/services.env", "AGENTS.md", "App/Tests/AGENTS.md",
@@ -200,6 +235,9 @@ test("testNoWorkflowPathPublishesStaging", async t => {
 test("historical workflows need staging safety while the tip needs the full current graph", () => {
   const checkBlob = (name, text, tip = false) =>
     checkHistoryWorkflow(".github/workflows/" + name + ".yml", text, tip, "old");
+  const tagged = source("release").replace(/actions\/checkout@[a-f0-9]{40}/, "actions/checkout@v4");
+  checkBlob("release", tagged);
+  assert.throws(() => checkBlob("release", tagged, true));
   const old = source("release").replaceAll("macos-15", "macos-14");
   checkBlob("release", old);
   assert.throws(() => checkBlob("release", old, true));

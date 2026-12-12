@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
-import { read } from "./config.mjs";
+import { nodeVersion, read } from "./config.mjs";
 
 // A deliberately small YAML subset: block mappings down to jobs, then
 // JSON flow values and a block sequence of JSON steps. Refuse aliases,
@@ -83,6 +83,13 @@ const commands = { authorize: "authorize", "tap-1": "sign", "verify-candidate": 
   "publish-candidate": "candidate", "verify-public": "public", "verify-staging": "public",
   "tap-2": "publish", withdraw: "withdraw" };
 
+const checkout = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262";
+const setupNode = "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020";
+const uploadArtifact = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02";
+const reviewedActions = new Set([checkout, setupNode, uploadArtifact,
+  "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"]);
+const protections = "permaevidence/briglia-mac/scripts/release@main";
+
 export function check(name, workflow) {
   const copy = structuredClone(workflow);
   assert.deepEqual(copy.on, triggers[name]);
@@ -104,14 +111,14 @@ export function check(name, workflow) {
     assert.equal(job.if, conditions[id]);
     const write = ["tap-2", "publish-candidate", "verify-staging", "withdraw"].includes(id);
     assert.deepEqual(job.permissions, { contents: write ? "write" : "read" });
-    const uploads = job.steps.filter(s => s.uses === "actions/upload-artifact@v4");
+    const uploads = job.steps.filter(s => s.uses === uploadArtifact);
     const artifact = { build: "unsigned", "tap-1": "candidate" }[id];
     assert.deepEqual(uploads.map(s => s.with.name), artifact ? [artifact] : []);
     for (const upload of uploads) {
       assert.equal(upload.with["retention-days"], "${{ startsWith(github.ref, 'refs/tags/staging-v') && 1 || 0 }}");
     }
     if (id === "authorize" || id === "withdraw") {
-      assert.deepEqual(job.steps[0], { uses: "permaevidence/briglia-mac/scripts/release@main",
+      assert.deepEqual(job.steps[0], { uses: protections,
         env: { GH_TOKEN: token, MATTEO: "${{ vars.MATTEO }}", PROMOTER: "${{ vars.PROMOTER }}" } });
     }
     const command = commands[id] ? `node scripts/release/step.mjs ${commands[id]} --execute` :
@@ -144,13 +151,20 @@ export function check(name, workflow) {
         delete env[secret];
       }
     }
+    let nodeReady = false;
     for (const s of job.steps) {
       if (id !== "tap-2" || !s.run) assert.equal(s.if, undefined);
       assert.equal(s["continue-on-error"], undefined);
       assert.equal(s.shell, undefined);
-      if (s.uses === "actions/checkout@v4") assert.equal(s.with["persist-credentials"], false);
-      else if (s.uses) assert(["actions/setup-node@v4", "actions/upload-artifact@v4", "actions/download-artifact@v4",
-        "permaevidence/briglia-mac/scripts/release@main"].includes(s.uses));
+      if (Object.hasOwn(s, "uses")) {
+        assert(reviewedActions.has(s.uses) || s.uses === protections, "unreviewed workflow action");
+      }
+      if (s.run) assert(nodeReady, "set up the pinned Node before running commands");
+      if (s.uses === checkout) assert.equal(s.with["persist-credentials"], false);
+      if (s.uses === setupNode) {
+        assert.equal(s.with?.["node-version"], nodeVersion, "expected Node " + nodeVersion);
+        nodeReady = true;
+      }
     }
   }
   assert(!/secrets/i.test(JSON.stringify(copy)), "secret outside the permitted environment step");

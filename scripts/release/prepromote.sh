@@ -7,6 +7,11 @@ if [[ $# == 0 ]]; then
 fi
 [[ $# == 1 && $1 =~ ^[0-9a-f]{40}$ ]] || exit 64
 cd "$(dirname "$0")/../.."
+expected="v$(<scripts/release/node-version)"
+if ! actual=$(node --version) || [[ "$actual" != "$expected" ]]; then
+  echo "Pre-promotion requires Node $expected. Put it first on PATH." >&2
+  exit 1
+fi
 export GIT_NO_REPLACE_OBJECTS=1
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/briglia-prepromote.XXXXXXXX")
 tree="$tmp/tree"
