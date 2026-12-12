@@ -27,6 +27,8 @@ const CR = "scripts/release/check_releases.mjs";
 const CL = "scripts/release/cleanup.mjs";
 const PP = "scripts/release/prepromote.mjs";
 const RY = ".github/workflows/release.yml";
+const BU = "scripts/release/bundle.mjs";
+const SG = "scripts/release/sign.mjs";
 
 // [id, file, anchor (exactly once), replacement, what it breaks, the test(s) whose assertion must catch it | "control"]
 export const BREAKS = [
@@ -85,6 +87,18 @@ export const BREAKS = [
   ["T5", PR, "      if (!notified.has(item.id)) {", "      if (true) {", "the not-visible line repeated for a ruleset listed twice", ["testTheReleaseCheckAcceptsHiddenBypassActorsAndSaysSo"]],
   ["T6", "scripts/release/action.yml", "        node-version: \"24.23.0\"", "        node-version: \"24\"", "the release check's composite action on an unpinned Node", ["testTheCompositeActionUsesThePinnedNode"]],
   ["T7", PR, "      assert.deepEqual(rule.bypass_actors, [], \"main protections unconfirmed\");\n", "", "visible bypass actors on main accepted", ["testTheMainRulesetIsRequired", "testTheGuardRefusesATagUnlessTheOwnerSeesExactlyTheAdminBypass"]],
+  // Signing on macOS 15: the keychain on the search list, cleanup that never masks the error, public diagnostics only.
+  ["K1", SG, "      security(\"list-keychains\", \"-d\", \"user\", \"-s\", chain, ...previousKeychains);\n", "", "the temporary keychain never put on the user search list (macOS 15 codesign cannot use it)", ["testNotaryJSONComesFromStdoutAlone", "testACleanupFailureNeverMasksTheError"]],
+  ["K2", SG, "        try { security(\"list-keychains\", \"-d\", \"user\", \"-s\", ...previousKeychains); }\n        catch { console.error(\"could not restore the keychain search list\"); }\n", "", "the user search list never restored", ["testTheSearchListIsRestoredWhenSigningFails", "testTheKeychainNeverLocksDuringSigning"]],
+  ["K3", SG, "        catch { console.error(\"could not restore the keychain search list\"); }\n", "        catch (error) { throw error; }\n", "a failed restore replaces the original error", ["testACleanupFailureNeverMasksTheError"]],
+  ["K4", SG, "        catch { console.error(\"could not restore the keychain search list\"); }\n", "        catch { console.error(\"could not restore the keychain search list\"); return; }\n", "a failed restore skips the deletion and swallows the outcome", ["testACleanupFailureNeverMasksTheError"]],
+  ["K5", SG, "      security(\"set-keychain-settings\", chain);\n", "", "the temporary keychain left to lock itself after 300 s", ["testTheKeychainNeverLocksDuringSigning"]],
+  ["K6", BU, "      log(\"codesign stderr: \" + (r.stderr ?? \"\"));\n", "", "codesign's stderr not printed", ["testCodesignOutputIsAlwaysPrinted"]],
+  ["K7", BU, "[\"tar\", \"ditto\", \"hdiutil\", \"spctl\"].includes(tool)", "[\"tar\", \"ditto\", \"hdiutil\", \"spctl\", \"security\"].includes(tool)", "a failing security's stderr printed (it can carry credentials)", ["testCredentialToolsStaySilent"]],
+  ["K8", BU, "    return credentialTool ? r.stdout.trimEnd() : (r.stdout + \"\\n\" + r.stderr).trim();", "    return (r.stdout + \"\\n\" + r.stderr).trim();", "the notary JSON parsed with notarytool's stderr joined", ["testNotaryJSONComesFromStdoutAlone"]],
+  ["K9", SG, "        for (const { severity, path, message } of issues) {\n          console.log(JSON.stringify({ severity, path, message }));\n        }\n", "        for (const issue of issues) console.log(JSON.stringify(issue));\n", "the notary log printed with all its fields", ["testARejectedNotarizationPrintsOnlyTheLogIssues"]],
+  ["K10", SG, "      console.log(identities);\n", "", "the signing identity not printed before signing", ["testFindIdentityIsPrintedBeforeTheFirstSignature"]],
+  ["K11", SG, "/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)", "id.length > 0", "the notary log fetched for an id that is not a submission UUID", ["testARejectedNotarizationPrintsOnlyTheLogIssues"]],
   ["X1", C, 'export const production = "briglia-mac", staging = "briglia-mac-staging";', "export const production = ",
     "a syntax break (control: must be inconclusive)", "control"],
 ];

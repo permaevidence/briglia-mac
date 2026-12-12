@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join, basename } from "node:path";
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { bundle, expectedFiles, requirement, team, starter, sha256, read } from "../config.mjs";
-import { inventory, scratch, Refused, appPath, hostPath } from "../bundle.mjs";
+import { bundle, expectedFiles, requirement, team, starter, sha256, read, releaseTag, stamp } from "../config.mjs";
+import { createRunner, inventory, scratch, Refused, appPath, hostPath } from "../bundle.mjs";
 import { digest } from "../github.mjs";
 import { signCandidate, signingTools } from "../sign.mjs";
 import { verifyCandidate, pair } from "../verify.mjs";
@@ -14,6 +14,8 @@ const ctx = { product: "briglia-mac-staging", sequence: 17, version: "2.0.1" };
 const commit = "a".repeat(40);
 const env = { GITHUB_SHA: commit, P12_BASE64: "dGVzdA==", P12_PASSWORD: "test", ASC_PRIVATE_KEY: "test",
   ASC_KEY_ID: "test", ASC_ISSUER_ID: "test" };
+const identities = `${"A".repeat(40)} Developer ID Application: test (${team})\n  1 valid identities found`;
+const initialKeychains = ["/Users/test/Library/Keychains/login.keychain-db", "/Library/Keychains/Other Keys.keychain-db"];
 const fields = { CFBundleShortVersionString: ctx.version, CFBundleVersion: "17",
   CFBundleIdentifier: bundle, CFBundleDisplayName: "Briglia Staging", LSMinimumSystemVersion: "15.0" };
 function inFolder(testBody, product = ctx.product) {
@@ -35,6 +37,7 @@ function inFolder(testBody, product = ctx.product) {
 
 function tools(app, fail = false, product = ctx.product) {
   const events = [], controls = [];
+  const search = { paths: [...initialKeychains] };
   let secret, mount, volume;
   function refuse(tool) {
     controls.push(tool);
@@ -48,7 +51,14 @@ function tools(app, fail = false, product = ctx.product) {
       writeFileSync(join(last, "assembly.sha256"), inventory(app));
     } else if (tool === "security") {
       if (args[0] === "import") secret = args[1];
-      if (args[0] === "find-identity") return `${"A".repeat(40)} Developer ID Application: test (${team})`;
+      if (args[0] === "list-keychains") {
+        assert.deepEqual(args.slice(1, 3), ["-d", "user"]);
+        if (args.length === 3) return search.paths.map(path => `    "${path}"  \n`).join("\n");
+        assert.equal(args[3], "-s");
+        search.paths = args.slice(4);
+      }
+      if (args[0] === "find-identity") return identities;
+      if (args[0] === "delete-keychain") search.atDeletion = [...search.paths];
     } else if (tool === "ditto") {
       if (args[0] === "-c") writeFileSync(last, "ZIP");
       else if (args[0] === "-x") {
@@ -86,6 +96,11 @@ function tools(app, fail = false, product = ctx.product) {
       if (JSON.parse(readFileSync(join(path, "Contents/Info.plist"))).CFBundleIdentifier !== bundle) refuse(tool);
     } else if (tool === "codesign" && args[0] === "--force") {
       assert(args.includes("--timestamp") && args.includes("runtime"));
+      // macOS 15 also needs the explicit --keychain on the user search list.
+      const index = args.indexOf("--keychain");
+      if (index < 0 || !search.paths.includes(args[index + 1])) {
+        throw new Refused("The specified item could not be found in the keychain.");
+      }
     } else if (tool === "xcrun" && args[1] === "staple") {
       assert.equal(args[0], "stapler");
     } else {
@@ -110,9 +125,257 @@ function tools(app, fail = false, product = ctx.product) {
     }
     return "";
   }
-  return { stub, events, controls, cleaned: () => secret && !existsSync(secret) &&
+  return { stub, events, controls, search, cleaned: () => secret && !existsSync(secret) &&
     events.some(([name, arg]) => name === "security" && arg === "delete-keychain") };
 }
+
+function captureLog(t) {
+  const lines = [];
+  t.mock.method(console, "log", (...args) => lines.push(args));
+  t.mock.method(console, "error", (...args) => lines.push(args));
+  return lines;
+}
+
+test("testCodesignOutputIsAlwaysPrinted", t => {
+  const lines = captureLog(t);
+  for (const status of [0, 1]) {
+    const stdout = "public output " + status, stderr = "public diagnostic " + status;
+    const run = createRunner((tool, args, options) => {
+      const { HOME, TMPDIR, DEVELOPER_DIR } = process.env;
+      assert.deepEqual(options.env, { HOME, TMPDIR, DEVELOPER_DIR, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LC_ALL: "C" });
+      return { status, stdout, stderr };
+    });
+    const sign = () => run("codesign", "--force", "unprinted-argument");
+    if (status === 0) assert.equal(sign(), stdout + "\n" + stderr);
+    else assert.throws(sign, Refused);
+    assert.deepEqual(lines.splice(0), [["codesign stdout: " + stdout], ["codesign stderr: " + stderr]]);
+  }
+});
+
+test("testCredentialToolsStaySilent", t => {
+  const lines = captureLog(t);
+  const secret = "sentinel-secret";
+  for (const status of [0, 1]) {
+    const privateTool = createRunner(() => ({ status, stdout: secret + "-out", stderr: secret + "-err" }));
+    for (const [tool, command] of [["security", "import"], ["xcrun", "notarytool"]]) {
+      const invoke = () => privateTool(tool, command, secret + "-argument");
+      if (status === 0) invoke();
+      else assert.throws(invoke, { message: tool + " refused " + command });
+      assert.deepEqual(lines, []);
+    }
+    const publicTool = createRunner(() => ({ status, stdout: "unused output", stderr: "diagnostic" }));
+    for (const name of ["tar", "ditto", "hdiutil", "spctl", "xcrun stapler"]) {
+      const invoke = () => publicTool(...name.split(" "), "unprinted-argument");
+      if (status === 0) invoke();
+      else assert.throws(invoke, Refused);
+      assert.deepEqual(lines.splice(0), status === 0 ? [] : [[name + " stderr: diagnostic"]]);
+    }
+  }
+});
+
+test("testTheKeychainNeverLocksDuringSigning", () => {
+  inFolder((app, build) => {
+    const fake = tools(app), calls = [];
+    signCandidate(ctx, build, "--test", (tool, ...args) => {
+      calls.push([tool, ...args]);
+      return fake.stub(tool, ...args);
+    }, env);
+    const dir = calls[0].at(-1), chain = join(dir, "temporary.keychain-db");
+    const pass = calls[1][3];
+    assert.deepEqual(calls.slice(1, 9), [
+      ["security", "create-keychain", "-p", pass, chain],
+      ["security", "set-keychain-settings", chain],
+      ["security", "unlock-keychain", "-p", pass, chain],
+      ["security", "import", join(dir, "identity.p12"), "-k", chain, "-P", env.P12_PASSWORD, "-T", "/usr/bin/codesign"],
+      ["security", "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:", "-s", "-k", pass, chain],
+      ["security", "list-keychains", "-d", "user"],
+      ["security", "list-keychains", "-d", "user", "-s", chain, ...initialKeychains],
+      ["security", "find-identity", "-v", "-p", "codesigning", chain],
+    ]);
+    assert.deepEqual(calls.slice(9, -2).map(call => call.slice(0, 2)), [
+      ["codesign", "--force"], ["codesign", "--force"], ["ditto", "-c"],
+      ["xcrun", "notarytool"], ["xcrun", "stapler"], ["ditto", "-c"], ["ditto", join(dir, app)],
+      ["hdiutil", "create"], ["codesign", "--force"], ["xcrun", "notarytool"], ["xcrun", "stapler"],
+      ["codesign", "-d"], ["codesign", "-d"],
+    ]);
+    for (const call of calls.filter(([tool, arg]) => tool === "codesign" && arg === "--force")) {
+      assert.deepEqual(call.slice(2, 9), ["--options", "runtime", "--timestamp", "--keychain", chain, "--sign", "A".repeat(40)]);
+    }
+    assert.deepEqual(calls.slice(-2), [
+      ["security", "list-keychains", "-d", "user", "-s", ...initialKeychains],
+      ["security", "delete-keychain", chain],
+    ]);
+    assert.deepEqual(fake.search.atDeletion, initialKeychains);
+    assert.deepEqual(fake.search.paths, initialKeychains);
+    assert(fake.cleaned());
+  });
+  inFolder((app, build) => {
+    const fake = tools(app);
+    assert.throws(() => signCandidate(ctx, build, "--test", (tool, ...args) => {
+      if (tool === "security" && args[0] === "set-keychain-settings") throw new Refused("settings failed");
+      return fake.stub(tool, ...args);
+    }, env), /settings failed/);
+    const chain = fake.events[1][2];
+    assert.deepEqual(fake.events.slice(1), [["security", "create-keychain", chain], ["security", "delete-keychain", chain]]);
+  });
+});
+
+test("testTheSearchListIsRestoredWhenSigningFails", t => {
+  const lines = captureLog(t);
+  inFolder((app, build) => {
+    const fake = tools(app);
+    const refusal = new Refused("codesign refused");
+    const sign = () => signCandidate(ctx, build, "--test", (tool, ...args) => {
+      if (tool === "codesign") throw refusal;
+      return fake.stub(tool, ...args);
+    }, env);
+    assert.throws(sign, error => error === refusal);
+    const chain = fake.events[1][2];
+    assert.deepEqual(fake.search.atDeletion, initialKeychains);
+    assert.deepEqual(fake.events.at(-1), ["security", "delete-keychain", chain]);
+    assert(fake.cleaned());
+    assert.deepEqual(lines, [[identities]]);
+  });
+});
+
+test("testACleanupFailureNeverMasksTheError", t => {
+  const lines = captureLog(t);
+  const restore = "could not restore the keychain search list";
+  const remove = "could not delete the temporary keychain";
+  for (const { failure, failRestore, failDelete, expected } of [
+    { failure: "codesign", failRestore: true, failDelete: true, expected: [identities, restore, remove] },
+    { failRestore: true, expected: [identities, restore] },
+    { failDelete: true, expected: [identities, remove] },
+    { failure: "read", expected: [] },
+    { failure: "set", expected: [] },
+  ]) {
+    inFolder((app, build) => {
+      const fake = tools(app), writes = [], deletions = [];
+      const original = new Refused("original refusal");
+      const sign = () => signCandidate(ctx, build, "--test", (tool, ...args) => {
+        if (tool === "codesign" && failure === "codesign") throw original;
+        if (tool === "security" && args[0] === "list-keychains") {
+          if (args.length === 3 && failure === "read") throw original;
+          if (args[3] === "-s") {
+            writes.push(args.slice(4));
+            if (writes.length === 2 && failRestore) throw new Error("private restore diagnostic");
+            if (writes.length === 1 && failure === "set") {
+              fake.stub(tool, ...args); // The write took effect before security failed.
+              throw original;
+            }
+          }
+        }
+        if (tool === "security" && args[0] === "delete-keychain") {
+          deletions.push(args[1]);
+          if (failDelete) throw new Error("private delete diagnostic");
+        }
+        return fake.stub(tool, ...args);
+      }, env);
+      if (failure) assert.throws(sign, error => error === original);
+      else assert.equal(sign().commit, commit);
+      const chain = fake.events[1][2];
+      assert.deepEqual(writes, failure === "read" ? [] : [[chain, ...initialKeychains], initialKeychains]);
+      assert.deepEqual(deletions, [chain]);
+      if (!failRestore) assert.deepEqual(fake.search.paths, initialKeychains);
+      if (!failDelete) assert(fake.cleaned());
+      assert.deepEqual(lines.splice(0), expected.map(line => [line]));
+    });
+  }
+});
+
+test("testFindIdentityIsPrintedBeforeTheFirstSignature", t => {
+  const lines = captureLog(t);
+  inFolder((app, build) => {
+    const fake = tools(app);
+    const security = createRunner((tool, args) => ({
+      status: 0, stdout: fake.stub(tool, ...args), stderr: "private diagnostic",
+    }));
+    let beforeSigning;
+    signCandidate(ctx, build, "--test", (tool, ...args) => {
+      if (tool === "security") return security(tool, ...args);
+      if (tool === "codesign") beforeSigning ??= lines.slice();
+      return fake.stub(tool, ...args);
+    }, env);
+    assert.deepEqual(beforeSigning, [[identities]]);
+    assert.deepEqual(lines, [[identities]]);
+  });
+});
+
+test("testNotaryJSONComesFromStdoutAlone", t => {
+  const lines = captureLog(t);
+  const rejected = { id: "submission-id", status: "Invalid", message: "signature rejected" };
+  for (const response of [{ status: "Accepted" }, rejected, null]) {
+    inFolder((app, build) => {
+      const fake = tools(app);
+      const notary = createRunner(() => ({
+        status: 0, stdout: response ? JSON.stringify({ ...response, privateField: "never print" }) : "private malformed output",
+        stderr: "noisy stderr",
+      }));
+      const sign = () => signCandidate(ctx, build, "--test", (tool, ...args) =>
+        tool === "xcrun" && args[0] === "notarytool" ? notary(tool, ...args) : fake.stub(tool, ...args), env);
+      if (response?.status === "Accepted") {
+        assert.doesNotThrow(sign);
+        assert.equal(fake.events.filter(([tool, first]) => tool === "xcrun" && first === "stapler").length, 2);
+        assert.deepEqual(lines.splice(0), [[identities]]);
+      } else {
+        assert.throws(sign, { message: response ? "notarization not accepted" : "invalid notarytool response" });
+        assert.deepEqual(lines.splice(0), response ? [[identities], [JSON.stringify(rejected)]] : [[identities]]);
+        assert(!fake.events.some(([tool, first]) => tool === "xcrun" && first === "stapler"));
+      }
+      assert(fake.cleaned());
+    });
+  }
+});
+
+test("testARejectedNotarizationPrintsOnlyTheLogIssues", t => {
+  const lines = captureLog(t);
+  const uuid = "12345678-9abc-4def-8ABC-0123456789ab";
+  const credentials = { ...env, ASC_KEY_ID: "private-key-id", ASC_ISSUER_ID: "private-issuer" };
+  const issues = [
+    { severity: "error", path: "Briglia.app/Contents/MacOS/Briglia", message: "Invalid signature" },
+    { severity: "warning", path: "Briglia.app", message: "First line\nSecond line" },
+  ];
+  const log = JSON.stringify({ jobId: "private job", issues: issues.map(issue =>
+    ({ ...issue, code: "private code", docUrl: "private URL", architecture: "private architecture" })) });
+  const nested = JSON.stringify({ issues: [issues[0], { ...issues[1], message: { extra: "private field" } }] });
+  for (const { id, status, stdout, expected } of [
+    { id: uuid, status: 0, stdout: log, expected: issues.map(issue => JSON.stringify(issue)) },
+    { id: uuid, status: 1, stdout: log, expected: ["notary log unavailable"] },
+    { id: uuid, status: 0, stdout: "private malformed log", expected: ["notary log unavailable"] },
+    { id: uuid, status: 0, stdout: '{"issues":"private malformed issues"}', expected: ["notary log unavailable"] },
+    { id: uuid, status: 0, stdout: nested, expected: ["notary log unavailable"] },
+    { id: uuid + "-extra", expected: [] },
+  ]) {
+    inFolder((app, build) => {
+      const fake = tools(app), calls = [];
+      const rejected = { id, status: "Invalid", message: "signature rejected" };
+      const first = [[identities], [JSON.stringify(rejected)]];
+      let beforeLog;
+      const notary = createRunner((tool, args) => {
+        calls.push([tool, ...args]);
+        if (args[1] === "submit") {
+          return { status: 0, stdout: JSON.stringify({ ...rejected, extra: "private field" }), stderr: "private stderr" };
+        }
+        beforeLog = lines.slice();
+        return { status, stdout, stderr: "private log stderr" };
+      });
+      const sign = () => signCandidate(ctx, build, "--test", (tool, ...args) =>
+        tool === "xcrun" && args[0] === "notarytool" ? notary(tool, ...args) : fake.stub(tool, ...args), credentials);
+      assert.throws(sign, { message: "notarization not accepted" });
+      const dir = fake.events[0][2];
+      const auth = ["--key", join(dir, "AuthKey.p8"), "--key-id", credentials.ASC_KEY_ID, "--issuer", credentials.ASC_ISSUER_ID];
+      const submit = ["xcrun", "notarytool", "submit", join(dir, "submit.zip"), "--wait", "--output-format", "json", ...auth];
+      assert.deepEqual(calls, id === uuid ? [submit, ["xcrun", "notarytool", "log", id, ...auth]] : [submit]);
+      if (id === uuid) assert.deepEqual(beforeLog, first);
+      assert.deepEqual(lines.splice(0), [...first, ...expected.map(line => [line])]);
+      assert(fake.cleaned());
+    });
+  }
+});
+
+test("the release stamp does not reuse the failed staging-v0.1.1 tag", () => {
+  assert.notEqual(releaseTag(stamp.product, stamp.version), "staging-v0.1.1");
+});
 
 test("testTheCISignerRefusesToRunOutsideActions", () => {
   assert.throws(() => signingTools("--execute", null, {}), /GitHub Actions/);

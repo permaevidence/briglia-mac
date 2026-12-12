@@ -45,21 +45,53 @@ export function signCandidate(ctx, build, flag, stub, env = process.env) {
     const sign = (...args) => tool("codesign", "--force", "--options", "runtime", "--timestamp",
       "--keychain", chain, "--sign", identity, ...args);
     const zip = output => tool("ditto", "-c", "-k", "--keepParent", app, output);
+    function printNotaryIssues(id, credentials) {
+      try {
+        const { issues } = JSON.parse(tool("xcrun", "notarytool", "log", id, ...credentials));
+        // Check the whole log before printing so nested fields cannot slip through.
+        if (!Array.isArray(issues) || !issues.every(issue =>
+          typeof issue?.severity === "string" && typeof issue.message === "string" &&
+          (issue.path == null || typeof issue.path === "string"))) {
+          throw new Error("invalid notary log");
+        }
+        for (const { severity, path, message } of issues) {
+          console.log(JSON.stringify({ severity, path, message }));
+        }
+      } catch {
+        console.log("notary log unavailable");
+      }
+    }
     function notarize(upload, target) {
-      const response = tool("xcrun", "notarytool", "submit", upload, "--wait", "--output-format", "json",
-        "--key", asc, "--key-id", env.ASC_KEY_ID, "--issuer", env.ASC_ISSUER_ID);
-      assert.equal(JSON.parse(response).status, "Accepted");
+      const credentials = ["--key", asc, "--key-id", env.ASC_KEY_ID, "--issuer", env.ASC_ISSUER_ID];
+      const response = tool("xcrun", "notarytool", "submit", upload, "--wait", "--output-format", "json", ...credentials);
+      let result;
+      try { result = JSON.parse(response); }
+      catch { throw new Error("invalid notarytool response"); } // Parse errors can quote the input.
+      if (result?.status !== "Accepted") {
+        const { id, status, message } = result ?? {};
+        console.log(JSON.stringify({ id, status, message }));
+        if (typeof id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) {
+          printNotaryIssues(id, credentials);
+        }
+        throw new Error("notarization not accepted");
+      }
       tool("xcrun", "stapler", "staple", target);
     }
-    let identity;
+    let identity, previousKeychains;
     writeFileSync(p12, Buffer.from(env.P12_BASE64, "base64"), { mode: 0o600 });
     writeFileSync(asc, env.ASC_PRIVATE_KEY, { mode: 0o600 });
-    security("create-keychain", "-p", pass, chain);
     try {
+      security("create-keychain", "-p", pass, chain);
+      security("set-keychain-settings", chain);
       security("unlock-keychain", "-p", pass, chain);
       security("import", p12, "-k", chain, "-P", env.P12_PASSWORD, "-T", "/usr/bin/codesign");
       security("set-key-partition-list", "-S", "apple-tool:,apple:,codesign:", "-s", "-k", pass, chain);
+      // Save the list before attempting the change, even if the write later fails.
+      previousKeychains = security("list-keychains", "-d", "user").split("\n")
+        .map(line => line.trim()).filter(Boolean).map(path => path.replace(/^"(.*)"$/, "$1"));
+      security("list-keychains", "-d", "user", "-s", chain, ...previousKeychains);
       const identities = security("find-identity", "-v", "-p", "codesigning", chain);
+      console.log(identities);
       const matches = identities.split("\n").filter(line => line.includes("Developer ID Application:") && line.includes("(" + team + ")"));
       assert.equal(matches.length, 1, "expected this team's Developer ID");
       identity = matches[0].match(/\b[A-F0-9]{40}\b/i)[0];
@@ -85,7 +117,12 @@ export function signCandidate(ctx, build, flag, stub, env = process.env) {
       return { product, version, sequence, commit, files, app_cdhash: cdhash(tool, app),
         starter_cdhash: cdhash(tool, host), inventory: inventory(app) };
     } finally {
-      security("delete-keychain", chain);
+      if (previousKeychains !== undefined) {
+        try { security("list-keychains", "-d", "user", "-s", ...previousKeychains); }
+        catch { console.error("could not restore the keychain search list"); }
+      }
+      try { security("delete-keychain", chain); }
+      catch { console.error("could not delete the temporary keychain"); }
     }
   });
 }

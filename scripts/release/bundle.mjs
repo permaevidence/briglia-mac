@@ -32,16 +32,29 @@ export function scratch(work) {
   finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
-// Never echo commands, argv or a tool's diagnostic containing credentials.
-// Only successful inspection commands have their output consumed.
-export function run(tool, ...args) {
-  const { HOME, TMPDIR, DEVELOPER_DIR } = process.env;
-  const r = spawnSync(tool, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
-    env: { HOME, TMPDIR, DEVELOPER_DIR, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LC_ALL: "C" } });
-  if (r.error || r.signal || r.status === null) throw new Error("could not run " + tool);
-  if (r.status !== 0) throw new Refused(tool + " refused " + args[0]);
-  return (r.stdout + "\n" + r.stderr).trim();
+// Only explicitly public diagnostics may reach the log. Never echo commands or argv.
+export function createRunner(spawn, log = console.log) {
+  return function run(tool, ...args) {
+    const { HOME, TMPDIR, DEVELOPER_DIR } = process.env;
+    const r = spawn(tool, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+      env: { HOME, TMPDIR, DEVELOPER_DIR, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LC_ALL: "C" } });
+    const failed = r.error || r.signal || r.status !== 0;
+    const stapler = tool === "xcrun" && args[0] === "stapler";
+    const credentialTool = tool === "security" || (tool === "xcrun" && args[0] === "notarytool");
+    if (tool === "codesign") {
+      log("codesign stdout: " + (r.stdout ?? ""));
+      log("codesign stderr: " + (r.stderr ?? ""));
+    } else if (failed && (stapler || ["tar", "ditto", "hdiutil", "spctl"].includes(tool))) {
+      log((stapler ? "xcrun stapler" : tool) + " stderr: " + (r.stderr ?? ""));
+    }
+    if (r.error || r.signal || r.status === null) throw new Error("could not run " + tool);
+    if (r.status !== 0) throw new Refused(tool + " refused" + (credentialTool ? " " + args[0] : ""));
+    // codesign and spctl report inspection results on stderr.
+    return credentialTool ? r.stdout.trimEnd() : (r.stdout + "\n" + r.stderr).trim();
+  };
 }
+
+export const run = createRunner(spawnSync);
 
 export class Refused extends Error {}
 
