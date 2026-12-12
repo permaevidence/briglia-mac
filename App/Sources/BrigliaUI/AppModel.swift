@@ -1,0 +1,3212 @@
+import SwiftUI
+import AppKit
+import ServiceManagement
+import IOKit.pwr_mgt
+import HostKit
+import StarterCore
+
+/// The app's own small record (plan §9.3, §21.3): what was accepted, whether
+/// setup was finished once, the language. Nothing of Briglia's is in it.
+public struct Onboarding: Codable, Equatable {
+    public var termsAccepted = 0
+    public var warningAccepted = 0
+    public var setupCompleted = false
+    public var emailStepSeen = false
+    public var language: String?
+    /// The Documents folder as the app last found it (`DocumentsAccess`); nil: not asked yet.
+    public var documents: String?
+    public static let termsVersion = 1
+    public static let warningVersion = 1
+}
+
+/// The connection to the starter. Each side checks the other's code identity.
+final class HostClient {
+    private var connection: NSXPCConnection?
+    private let requirement: String
+
+    init(requirement: String = Flavor.peerRequirement(identifier: Flavor.hostLabel)) {
+        self.requirement = requirement
+    }
+
+    /// Proof C and the hand-over each use a fresh, pinned connection. No ordinary snapshot can answer either.
+    @MainActor static func pinned(_ requirement: String, _ request: HostRequest) async -> HostReply? {
+        let client = HostClient(requirement: requirement)
+        return await withCheckedContinuation { reply in
+            client.send(request, timeout: 3) { answer in
+                client.connection?.invalidate()
+                reply.resume(returning: answer)
+            }
+        }
+    }
+
+    private func proxy(_ onError: @escaping () -> Void) -> HostXPC? {
+        if connection == nil {
+            let c = NSXPCConnection(machServiceName: Flavor.machService)
+            c.remoteObjectInterface = NSXPCInterface(with: HostXPC.self)
+            c.setCodeSigningRequirement(requirement)
+            c.invalidationHandler = { [weak self] in self?.connection = nil }
+            c.interruptionHandler = { [weak self] in self?.connection = nil }
+            c.resume()
+            connection = c
+        }
+        return connection?.remoteObjectProxyWithErrorHandler { _ in onError() } as? HostXPC
+    }
+
+    func send(_ request: HostRequest, timeout: TimeInterval = 30, reply: @escaping (HostReply?) -> Void) {
+        var answered = false
+        let once: (HostReply?) -> Void = { r in
+            DispatchQueue.main.async {
+                if answered { return }
+                answered = true
+                reply(r)
+            }
+        }
+        guard let proxy = proxy({ once(nil) }) else { return once(nil) }
+        proxy.request(HostXPCCodec.encode(request)) { data in once(HostXPCCodec.decodeReply(data)) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { once(nil) }
+    }
+}
+
+/// What the app model reaches outside itself: the starter (XPC), the adopted CLI (`setup-api`), launchd's
+/// background item, the system's power requests, its own small file. The app itself (`init()`) uses the real one for
+/// a field that is nil; any other model (a test's) gets a stand-in that reaches nothing for every field it was not
+/// given (`inertWhereMissing`), so no model made outside the app can touch any of them.
+struct AppOutside {
+    var send: ((HostRequest, @escaping (HostReply?) -> Void) -> Void)?
+    var cli: ((_ body: [String: Any], _ operation: String, _ then: @escaping ([String: Any]?) -> Void) -> Void)?
+    /// The code a `setup-api` call's process runs as (tests stand in for it; nil: the process's own CDHash, read from its
+    /// image before it has run).
+    var cliCode: (() -> String?)?
+    var background: (() -> BackgroundItem)?
+    /// Stands in for SMAppService's register() in tests.
+    var register: (() -> Void)?
+    /// Stands in for SMAppService's unregister(); calls back with whether macOS said yes.
+    var unregister: ((@escaping (Bool) -> Void) -> Void)?
+    /// "Stop using the app": where its record lives, and what verification looks at.
+    var leaveFile: URL?
+    var leaveChecks: LeaveChecks?
+    /// Stands in for quitting the app.
+    var quit: (() -> Void)?
+    var heldByBriglia: ((String?) -> Bool?)?
+    /// Called with true when the model takes its own keep-awake request, false when it gives it up.
+    var power: ((Bool) -> Void)?
+    /// The running Briglia's answer to "give me the link to your settings page".
+    var menuLink: (() -> URL?)?
+    var onboardingFile: URL?
+    /// Stands in for the system when the app opens something outside itself (tests record it here).
+    var workspace: ((Opening) -> Bool)?
+    /// An accepted application opening can still fail, or never answer. By default the stand-in answers at once.
+    var applicationReply: ((@escaping (Bool) -> Void) -> Void)?
+    /// Makes this model refuse every opening, as a lab build does. It can only add the refusal:
+    /// a lab build refuses whatever this says.
+    var lab = false
+    /// A `phone` request (its action and fields) to whatever answers on a socket: the pairing window's (§6.2).
+    var phone: (([String: Any], URL, @escaping ([String: Any]?) -> Void) -> Void)?
+    /// The same request, answered before it returns (bounded): only for the app's last moments, as it quits.
+    var phoneNow: (([String: Any], URL) -> [String: Any]?)?
+    /// Copies a pairing code as text, until it expires (seconds since 1970).
+    var copy: ((String, Int) -> Void)?
+    /// Takes the copied code off the pasteboard, if it is still what the pasteboard holds.
+    var uncopy: (() -> Void)?
+    /// Copies plain text (the reinstall command, Beta B design §3.5).
+    var copyText: ((String) -> Void)?
+    /// Beta A's discovery of an installed Briglia (D1), for [Check again]: tests never look at the real places.
+    var findBriglia: (() -> [Finder.Candidate])?
+    /// The install of the CLI on a clean Mac (Beta B design §3.3), its clean check (§3.1), the free space, and how long the
+    /// Installing screen waits before it tries again by itself (tests stand in for each; nil: the real ones).
+    var installCLI: ((_ progress: @escaping @Sendable (CLIInstallStep) -> Void) async -> CLIInstallOutcome)?
+    var cleanCheck: (() -> CleanCheck.Result)?
+    var freeBytes: (() -> Int64?)?
+    var installRetry: Double?
+    /// How long the Installing screen shows "installed" before the next screen (tests make it short).
+    var installAdvance: Double?
+    /// `packs.setup` on the CLI this app's own install completed, and on nothing else (B2b round 1, finding 2): what the
+    /// bound start found, and the child it started. Tests stand in, and see the release it is bound to.
+    var startTools: (@Sendable (PlacedRelease) -> (outcome: PlacedStart, child: SetupChildHandle?))?
+    /// How long the tools' start waits before it tries again after a writer held the placement lock (tests make it short).
+    var toolsRetry: Double?
+    /// Stands in for writing the app's own small file (tests: a write that makes the file readable and still fails at
+    /// the folder's flush, B2b round 3).
+    var writeOnboarding: ((Onboarding, URL) -> Bool)?
+    /// The look after D1 for a broken install (§3.5): the found CLI's `bundle-check` (true: passed, false: failed, nil: no
+    /// answer). Tests stand in; nothing found by a test ever runs.
+    var bundleCheck: (@Sendable (String) -> Bool?)?
+    /// The evidence of §18 N2 for a found Briglia (its release fetched and compared file by file), which [Check again]
+    /// needs after interference: tests never reach the network or the real places.
+    var verifyInstall: ((Finder.Candidate) async -> InstalledEvidence)?
+    /// The installed CLI taken again before its adoption, to compare with its evidence (tests stand in).
+    var fingerprintCLI: ((String) -> InstalledFingerprint?)?
+    /// A `setup-api telegram-pair` session of the adopted Briglia (Beta A design §4.6): the app's own child.
+    var telegram: ((_ deliver: @escaping @MainActor (TelegramPairMessage) -> Void,
+                    _ ended: @escaping @MainActor (Int32?) -> Void) -> TelegramSession?)?
+    /// The app's own Sign in with ChatGPT child (Beta B design §5.1): tests stand in for it.
+    var signIn: ((_ authorize: @escaping @MainActor (URL, Int, String?) -> Void, _ ended: @escaping @MainActor ([String: Any]?) -> Void) -> SignInSession?)?
+    /// How often a daemon's attempt is asked about, when the browser counts as late, how long the app's child may take to
+    /// give its address and to end once told to, and how often an earlier running Briglia's attempt is asked about (tests
+    /// make them short).
+    var signInPoll: Double?
+    var signInLate: Double?
+    var signInStartLimit: Double?
+    var signInStopLimit: Double?
+    var earlierPoll: Double?
+    /// A recorded sign-in child of an earlier run (N10): whether it still runs, what the kernel shows for its PID now, and
+    /// the signal to that exact image. Tests stand in for the kernel; the comparison itself is always the record's own.
+    var childState: ((ProcessIdentity) -> ProcessState)?
+    var observeChild: ((Int32) -> ObservedChild?)?
+    var signalChild: ((SignInChildRecord) -> Void)?
+    /// A `setup-api` call answered before it returns (bounded): only for the app's last moments, as it quits.
+    var cliNow: ((_ body: [String: Any], _ operation: String) -> [String: Any]?)?
+    /// The update checks (Beta B design §8.3–§8.5).
+    var updates: AppUpdates?
+    var updateRequest: (@Sendable (String, HostRequest) async -> HostReply?)?
+    var starterLaunches: (@Sendable () -> UpdateStarter.Launches?)?
+    /// This Mac's clock (tests set it).
+    var now: (@Sendable () -> Date)?
+
+    /// Every field left nil gets a stand-in that reaches nothing: no reply from the starter, no CLI, the background
+    /// item not known, nothing registered or unregistered, verification that cannot tell, no quit, no power request,
+    /// no settings link, nothing opened. The small files stay nil: the model keeps them in its own private folder.
+    func inertWhereMissing() -> AppOutside {
+        var o = self
+        if o.send == nil { o.send = { _, reply in reply(nil) } }
+        if o.cli == nil { o.cli = { _, _, then in then(nil) } }
+        if o.cliCode == nil { o.cliCode = { "the tests' CLI" } }
+        if o.background == nil { o.background = { .unknown } }
+        if o.register == nil { o.register = {} }
+        if o.unregister == nil { o.unregister = { done in done(false) } }
+        if o.leaveChecks == nil { o.leaveChecks = LeaveChecks(labelLoaded: { nil }, starterRunning: { nil }, brigliaRunning: { nil }) }
+        if o.quit == nil { o.quit = {} }
+        if o.heldByBriglia == nil { o.heldByBriglia = { _ in nil } }
+        if o.power == nil { o.power = { _ in } }
+        if o.menuLink == nil { o.menuLink = { nil } }
+        if o.workspace == nil { o.workspace = { _ in false } }
+        if o.phone == nil { o.phone = { _, _, then in then(nil) } }
+        if o.phoneNow == nil { o.phoneNow = { _, _ in nil } }
+        if o.copyText == nil { o.copyText = { _ in } }
+        if o.findBriglia == nil { o.findBriglia = { [] } }
+        if o.verifyInstall == nil { o.verifyInstall = { _ in .notKnown("not looked at") } }
+        if o.fingerprintCLI == nil { o.fingerprintCLI = { _ in nil } }
+        if o.copy == nil { o.copy = { _, _ in } }
+        if o.uncopy == nil { o.uncopy = {} }
+        if o.telegram == nil { o.telegram = { _, _ in nil } }
+        if o.cliNow == nil { o.cliNow = { _, _ in nil } }
+        // Nothing installs, nothing looks at the real home folder or measures the real disk.
+        if o.installCLI == nil { o.installCLI = { _ in .failed("tests") } }
+        if o.cleanCheck == nil { o.cleanCheck = { .notKnown("tests") } }
+        if o.freeBytes == nil { o.freeBytes = { nil } }
+        if o.startTools == nil { o.startTools = { _ in (.notKnown("tests"), nil) } }
+        if o.bundleCheck == nil { o.bundleCheck = { _ in true } }
+        if o.updates == nil { o.updates = .inert }
+        if o.updateRequest == nil { o.updateRequest = { _, _ in nil } }
+        if o.starterLaunches == nil { o.starterLaunches = { nil } }
+        return o
+    }
+}
+
+/// The app's update work (Beta B design §8.3–§8.5): the build noted as run, the update records (with the notice, the
+/// tickets and the release floor), and the checks. Every step may wait on `update.lock` or the network, so the window
+/// calls them only from `UpdateDesk`, off the main thread.
+struct AppUpdates: Sendable {
+    /// This build noted as run; the records as that same change left them (nil: it could not be stored).
+    var noteRunning: @Sendable () -> UpdateView?
+    var view: @Sendable () -> UpdateView?
+    var ticket: @Sendable () -> Int?
+    /// The check itself (the network): nothing stored.
+    var check: @Sendable (_ bound: String?) async -> UpdateCheckReport
+    var publish: @Sendable (UpdateNotice) -> UpdateNoticeStore.Published
+    var later: @Sendable (_ serial: Int) -> UpdateNoticeStore.Marked
+    /// §8.5 "On [Update]" steps 2–4 for the release a bound check named: download, unpack beside the app, check.
+    var stage: @Sendable (AppManifest) async -> Result<StagedUpdate, UpdateStageFailure> = { _ in
+        .failure(UpdateStageFailure(why: .staging("none"), leftover: nil))
+    }
+    /// A staged copy removed (false: something of it is left, which a later cleanup removes).
+    var discard: @Sendable (StagedUpdate) -> Bool = { $0.discard() }
+    /// Staging folders of ours left over from an earlier [Update], removed.
+    var cleanUp: @Sendable () -> Void = {}
+    var paths: HostPaths?
+    var installed: URL = Bundle.main.bundleURL
+    var monotonic: @Sendable () -> Double = { Driver.monotonicSeconds() }
+    var finalCheck: @Sendable (String, UpdateRecordsFile) async -> UpdateCheckReport = { _, _ in
+        UpdateCheckReport(outcome: .couldNotCheck(.records), clockBehind: false)
+    }
+    var swap: @Sendable (StagedUpdate, UpdateLockHold) -> UpdateSwapper.Result = { _, _ in .failed("none") }
+    var placement: (@Sendable (PlacementRequest) async -> PlacementResult)?
+    var windowPass: @Sendable (UpdateStarter) async -> UpdateSwitchResult = { _ in .done }
+
+    /// The real work: the build's policy over the network, and the records beside the starter's. The policy (a lab
+    /// build reads a file) and what it drives are made on first use, which is always on the desk, never on the main
+    /// thread.
+    static func real(paths: HostPaths, includePlacement: Bool = false, policy: @escaping @Sendable () -> UpdatePolicy = { .current }) -> AppUpdates {
+        let records = UpdateRecordsFile(paths: paths)
+        let parts = Parts(records: records, paths: paths, policy: policy)
+        var u = store(records: records, noteRunning: { parts.made.checker.noteRunningView() },
+                      check: { await parts.made.checker.check(boundTo: $0) })
+        u.stage = { await parts.made.installer.stage($0) }
+        u.cleanUp = { UpdateStaging.cleanUp(paths) }
+        u.paths = paths
+        let installed = u.installed
+        if includePlacement {
+            u.placement = { request in
+                let (checker, installer) = parts.made
+                let swapper = UpdateSwapper(paths: paths, policy: checker.policy, proofs: .system())
+                let placement = AppPlacement(source: installed, bundleVersion: installer.runningBundleVersion,
+                                             system: URL(fileURLWithPath: "/Applications"),
+                                             personal: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications"),
+                                             checker: checker, swapper: swapper, tools: installer.tools)
+                return await placement.run(request)
+            }
+        }
+        u.finalCheck = { digest, held in
+            let checker = parts.made.checker
+            return await UpdateChecker(policy: checker.policy, transport: checker.transport, records: held).check(boundTo: digest)
+        }
+        u.swap = { staged, hold in
+            let policy = parts.made.checker.policy
+            let swapper = UpdateSwapper(paths: paths, policy: policy, proofs: .system())
+            return swapper.swap(staged, installed: installed, runningVersion: policy.buildVersion, runningSequence: policy.buildSequence, holding: hold)
+        }
+        u.windowPass = { starter in
+            let swapper = UpdateSwapper(paths: paths, policy: parts.made.checker.policy, proofs: .system())
+            return await swapper.windowPass(installed: installed, starter: starter)
+        }
+        return u
+    }
+
+    /// The checker and the installer, made once, on first use.
+    final class Parts: @unchecked Sendable {
+        private let lock = NSLock()
+        private let records: UpdateRecordsAccess
+        private let paths: HostPaths
+        private let policy: @Sendable () -> UpdatePolicy
+        private var _made: (checker: UpdateChecker, installer: UpdateInstaller)?
+        init(records: UpdateRecordsAccess, paths: HostPaths, policy: @escaping @Sendable () -> UpdatePolicy) {
+            self.records = records; self.paths = paths; self.policy = policy
+        }
+
+        var made: (checker: UpdateChecker, installer: UpdateInstaller) {
+            lock.lock(); defer { lock.unlock() }
+            if let _made { return _made }
+            let p = policy()
+            let transport = URLSessionUpdateTransport(allowLoopbackHTTP: Flavor.isLab)
+            let bundle = Bundle.main
+            let running = Int(bundle.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? Int.max
+            let made = (UpdateChecker(policy: p, transport: transport, records: records),
+                        UpdateInstaller(policy: p, transport: transport, tools: .system, installed: bundle.bundleURL, runningBundleVersion: running,
+                                        paths: paths))
+            _made = made
+            return made
+        }
+    }
+
+    /// The real store in `records` around any check (the app's, or a test's made-up one).
+    static func store(records: UpdateRecordsAccess, noteRunning: @escaping @Sendable () -> UpdateView?,
+                      check: @escaping @Sendable (String?) async -> UpdateCheckReport) -> AppUpdates {
+        AppUpdates(noteRunning: noteRunning,
+                   view: { UpdateNoticeStore.view(records) },
+                   ticket: { UpdateNoticeStore.ticket(records) },
+                   check: check,
+                   publish: { UpdateNoticeStore.publish($0, records) },
+                   later: { UpdateNoticeStore.later(serial: $0, records) })
+    }
+
+    /// Reaches nothing: no records, so no check can begin.
+    static let inert = AppUpdates(noteRunning: { nil }, view: { nil }, ticket: { nil },
+                                  check: { _ in UpdateCheckReport(outcome: .couldNotCheck(.noReleaseKey), clockBehind: false) },
+                                  publish: { _ in .failed }, later: { _ in .failed })
+}
+
+/// The window's update work, off the main thread. Every step on the records runs here one at a time (a check's network
+/// part runs alongside, and its result is published back here), and each answer carries a stamp in the order the steps
+/// ran, so the window never applies an older look at the records over a newer one.
+actor UpdateDesk {
+    struct Check: Sendable {
+        let stamp: Int
+        let notice: UpdateNotice
+        let published: UpdateNoticeStore.Published
+        /// The release this check offers (with its manifest), if it offers one.
+        let offer: UpdateOffer?
+    }
+
+    let updates: AppUpdates
+    private var stamp = 0
+    init(_ updates: AppUpdates) { self.updates = updates }
+
+    func next() -> Int {
+        stamp += 1
+        return stamp
+    }
+
+    func noteRunning() -> (stamp: Int, view: UpdateView?) { let v = updates.noteRunning(); return (next(), v) }
+    func view() -> (stamp: Int, view: UpdateView?) { let v = updates.view(); return (next(), v) }
+    func publish(_ n: UpdateNotice) -> (stamp: Int, published: UpdateNoticeStore.Published) { let r = updates.publish(n); return (next(), r) }
+    func later(serial: Int) -> (stamp: Int, marked: UpdateNoticeStore.Marked) { let r = updates.later(serial); return (next(), r) }
+
+    /// A check from its ticket to its published result; nil when no ticket could be had (the check never began).
+    func check(bound: String?) async -> Check? {
+        guard let serial = updates.ticket() else { return nil }
+        let report = await updates.check(bound)
+        let notice = UpdateNotice(report, serial: serial)
+        let published = updates.publish(notice)
+        return Check(stamp: next(), notice: notice, published: published, offer: report.offer)
+    }
+
+    func stage(_ manifest: AppManifest) async -> Result<StagedUpdate, UpdateStageFailure> { await updates.stage(manifest) }
+    /// The staged copy removed (what cannot be removed now is a leftover, which a later cleanup removes).
+    func discard(_ staged: StagedUpdate) { _ = updates.discard(staged) }
+    func cleanUp() { updates.cleanUp() }
+}
+
+@MainActor
+public final class AppModel: ObservableObject {
+    @Published public var snapshot: Snapshot?
+    @Published public var background: BackgroundItem = .unknown
+    @Published public var question: Question?
+    @Published public var lang: Lang
+    @Published public var onboarding: Onboarding
+    @Published public var setup: SetupScreen = .welcome(accepted: false)
+    @Published public var settings = SettingsState(pane: .general, name: "Briglia")
+    @Published public var notice: String?
+    /// The last update check's result (Beta B design §8.5), the starter's or the window's own.
+    @Published public private(set) var updateNotice: UpdateNotice?
+    /// A plain update check of the window's is under way.
+    @Published public private(set) var updateChecking = false
+    /// An [Update] is under way, from its first bound check through the exchange.
+    @Published public private(set) var updateInstalling = false
+    @Published private var switchingUpdate = false
+    private var switchInFlight = false
+    private var nextSwitchPass = Date.distantPast
+    private var switchBackground: BackgroundItem?
+    private var updateDamaged = false
+    private enum InstalledCopy: Equatable { case updated, restored, placed(URL) }
+    @Published public private(set) var placing = false
+    @Published public private(set) var placement: PlacementResult?
+    private var placementStarted = false
+    private var retryPlacementAt: Date?
+    private var copyToOpen: InstalledCopy?
+    private var reopening: Bool { copyToOpen != nil }
+    private var openingTimeout: (deadline: Double, fail: () -> Void)?
+    private var installing: Bool { updateInstalling || switchingUpdate }
+    /// The Documents folder as the app last found it. A question that was open when the app quit is not an answer.
+    @Published public private(set) var documents: DocumentsAccess = .unknown
+    /// The look at the Documents folder (it blocks while macOS asks). Only the app itself (`init()`) looks at a real
+    /// folder: a model made any other way (tests) gets this stand-in, so no test can make macOS ask on this Mac.
+    var documentsCheck: @Sendable (String) -> DocumentsAccess = { _ in .unknown }
+
+    private let client = HostClient()
+    private var timer: Timer?
+    private var updatesStarted = false
+    /// When the window checks next: a day after its last check, or a minute after one that could not begin.
+    private var nextUpdateCheck: Date?
+    /// The last check could not begin (no ticket: the update records cannot be had). Nothing is offered meanwhile.
+    private var updateNoTicket = false
+    /// This build is noted as run in the update records (until then it is tried again, and nothing is offered).
+    private var updateNoted = false
+    private var lastNoteAttempt: Date?
+    /// The records as last looked at: the notice, the floor and the last ticket handed out, from one change (nil: not
+    /// looked at yet, or the last look failed). Nothing is offered without it.
+    private var updateView: UpdateView?
+    /// The ticket of the window's first check: only a check that began since may offer a release, so whatever was
+    /// left unsaved before the app last quit cannot bring an offer back.
+    private var updateLaunchSerial: Int?
+    /// A result, or a [Later], that could not be saved yet: nothing is offered until it is (the poll saves it again).
+    private var updateUnsaved: UnsavedUpdate?
+    /// The stamp of the newest look at the records applied.
+    private var updateStamp = 0
+    private var updateReading = false
+    private var updateSaving = false
+    /// Why the last [Update] could not be installed (for the log and Settings' details).
+    private(set) var updateFailure: String?
+    private lazy var desk = UpdateDesk(outside.updates ?? AppUpdates.real(paths: HostPaths.standard(), includePlacement: !Flavor.isLab))
+    var now: @Sendable () -> Date { outside.now ?? { Date() } }
+    private var viewSince = Date()
+    private var lastView = ""
+    private var probe: AccessProbe.Report?
+    private var setupAssertion: IOPMAssertionID = 0
+    private var lessAccessChosen = false
+    /// The outcome (an operation the starter ended) that was already turned into a question.
+    private var handledOutcome: String?
+    private let appStarted = Int(Date().timeIntervalSince1970)
+    /// Setup: why the install is not adopted yet, and why a choice could not be stored.
+    private var adoptProblem: String?
+    private var savingProblem: String?
+    private var adopting = false
+    private var lastAdoptTry = Date.distantPast
+    /// Adoption attempts, numbered: Back, a new look, the evidence asked again and a failed comparison each begin a new
+    /// number, and an answer for an older one does nothing (B2a round 3, finding 3).
+    private var adoptGeneration = 0
+    /// The path this app's own `adopt` was accepted for, in the current attempt (round 3, finding 4).
+    private var adoptedPath: String?
+    /// The setup window is in front of the user (the view says so).
+    private var setupVisible = false
+    /// The saved keep-awake choice as the adopted Briglia last said it; nil when it is not known.
+    private var setupKeepAwake: Bool?
+    /// What the switch shows while a change is being saved. Never used for power management.
+    private var keepAwakeProposed: Bool?
+    private var keepAwakeConfirmedAt = Date.distantPast
+    /// The move operation setup asked for, whose outcome setup still has to hear.
+    private var setupMove: String?
+    /// Setup asked the starter for a move and its reply (or the lack of one) has not come yet.
+    private var setupMoveAsked = false
+    /// Settings was left while the AgentMail save itself ran: whatever comes back, the key does not stay in the model.
+    private var mailLeftWhileSaving = false
+    private var keepAwakeSaving = false
+    private var keepAwakeNotSavedUntil = Date.distantPast
+    /// One number per AgentMail edit: a check that returns for an edit the user left saves nothing.
+    private var mailEdit = 0
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    /// The app's support folder; for a model made outside the app, a private temporary one.
+    let supportFolder: URL
+    let onboardingFile: URL
+    /// The app itself (see `init(outside:live:)`).
+    let live: Bool
+
+    // "Stop using the app" (Beta B design §7.1): one recorded operation, its phase in `leave.json`.
+    @Published public private(set) var leave: LeaveRecord?
+    /// `leave.json` exists and cannot be read: nothing more is done until it can.
+    @Published public private(set) var leaveNotKnown = false
+    /// The next step could not be saved: nothing more is done until [Try again].
+    private var leaveNotSaved = false
+    /// A Stop request of the leave is on its way.
+    private var leaveStopInFlight = false
+    /// The unregister and the look of verification under way, since when (each is bounded by `leaveVerifyBound`).
+    private var leaveUnregisterStarted: Date?
+    private var leaveVerifyStarted: Date?
+    /// Every request to the starter gets the next number, in the order it is sent; the shown snapshot came with this one.
+    private var asked = 0
+    private var shownAsk = 0
+    /// Off is decided only on a pass the starter began after the leave was recorded, or after [Try again] (or after this
+    /// model was made, for a leave found on disk): `leaveAsked` requests had been sent by then. A reply to a later
+    /// request says how many passes its starter had begun when it answered (`leaveBegun`, by starter); only a pass with
+    /// a higher number decides. No clock decides anything.
+    private var leaveAsked = 0
+    private var leaveBegun: [String: Int] = [:]
+    let leaveFile: URL
+    /// How long verification waits for launchd and the processes before it names what is left.
+    var leaveVerifyBound = LeaveRules.verifyBound
+
+    let outside: AppOutside
+
+    public convenience init() {
+        self.init(outside: AppOutside(), live: true)
+        documentsCheck = { DocumentsAccess.ask(home: $0) }
+        // However the app ends (Quit, a logout): what pairing left open is closed first (Beta B design §6.2).
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.prepareToQuit() }
+        }
+    }
+
+    /// `live`: the app itself. Only it uses the app's support folder, launchd, the process table and quitting; a model
+    /// made any other way (tests) keeps its small files in a private temporary folder unless it is given its own.
+    init(outside: AppOutside, live: Bool = false) {
+        self.outside = live ? outside : outside.inertWhereMissing()
+        self.live = live
+        // A model made outside the app keeps its files in a private folder of its own, named through no link (the
+        // install's journal is only ever reached through none).
+        let support = live ? Flavor.supportFolder()
+                           : AppModel.realTemporaryDirectory().appendingPathComponent("briglia-model-\(UUID().uuidString)", isDirectory: true)
+        supportFolder = support
+        onboardingFile = outside.onboardingFile ?? support.appendingPathComponent("onboarding.json")
+        let stored = JSONFile.read(Onboarding.self, at: onboardingFile).value ?? Onboarding()
+        onboarding = stored
+        lang = stored.language.flatMap(Lang.init(rawValue:)) ?? Lang.preferred
+        if let d = stored.documents.flatMap(DocumentsAccess.init(rawValue:)), d.answered { documents = d }
+        if stored.termsAccepted >= Onboarding.termsVersion { setup = .fullAccess(found: .looking, understood: false) }
+        // A model given its own small file (a test's) keeps its leave record beside it.
+        leaveFile = outside.leaveFile ?? outside.onboardingFile.map { $0.appendingPathExtension("leave") }
+            ?? support.appendingPathComponent("leave.json")
+        // The lab and tester must stay in their private roots. A test can supply a placement desk.
+        placing = live ? !Flavor.isLab : outside.updates?.placement != nil
+        if !placing { resumeLeave() }
+    }
+
+    private func resumeLeave() {
+        readLeave()
+        // A leave that finished before this launch: the app is set up again, from adoption (§7.1, "On reopening later").
+        if leave?.phase == .done { finishLeave() }
+    }
+
+    public var name: String { WindowModel.name(snapshot) }
+    public var l: L { L(lang, name: name) }
+    public var laptop: Bool {
+        var size = 0
+        sysctlbyname("hw.model", nil, &size, nil, 0)
+        var model = [CChar](repeating: 0, count: max(size, 1))
+        sysctlbyname("hw.model", &model, &size, nil, 0)
+        return String(cString: model).contains("Book")
+    }
+
+    public var needsSetup: Bool {
+        !onboarding.setupCompleted || onboarding.termsAccepted < Onboarding.termsVersion || onboarding.warningAccepted < Onboarding.warningVersion
+    }
+
+    /// A leave is under way or finished, or its record cannot be read: the main window shows it, whatever setup says
+    /// (its recovery must not depend on the app's own small file).
+    public var showsLeave: Bool { leave != nil || leaveNotKnown }
+
+    public var face: MainFace {
+        WindowModel.face(WindowInput(snapshot: snapshot, background: background, sameViewFor: Int(Date().timeIntervalSince(viewSince)),
+                                     documents: documentsShown, fullAccess: fullAccess,
+                                     registrationExpected: onboarding.setupCompleted && leave == nil && !leaveNotKnown,
+                                     leave: leaveFace, pairingWindowOpen: pairingFlow != nil,
+                                     updateVersion: updateOffered()?.version, installing: installing,
+                                     toolsNotMarked: toolsSetup == "marker_failed"), lang: lang)
+    }
+
+    /// Full access, as the last access probe found it: it covers the Documents folder.
+    var fullAccess: Bool { probe?.state == .full }
+
+    /// What is shown: the app's own answer when it has one (or its question is open); otherwise what the app's own
+    /// running Briglia found (the same question, for the same app); otherwise not asked yet. Another owner's look
+    /// (a Briglia in Terminal) is another app's answer, and is not shown as this one's.
+    var documentsShown: DocumentsAccess {
+        if documents != .unknown { return documents }
+        guard let s = snapshot, s.ownerIsOwnChild else { return documents }
+        switch s.owner?.landing {
+        case .available?: return .allowed
+        case .notAllowed?: return .refused
+        case .waiting?, nil: return documents
+        }
+    }
+
+    // MARK: the Documents folder
+
+    /// The app asks macOS for the Documents folder now: only on the user's press, with the app's window in
+    /// front, never by itself. The look blocks while macOS asks, so it runs off the main thread.
+    func askDocuments() {
+        guard documents != .asking, !fullAccess else { return }
+        documents = .asking
+        showDocuments()
+        let check = documentsCheck, home = self.home.path
+        DispatchQueue.global().async {
+            let answer = check(home)
+            DispatchQueue.main.async { self.rememberDocuments(answer) }
+        }
+    }
+
+    /// A remembered answer is read again without asking (macOS already has one); nothing is looked at otherwise.
+    func refreshDocuments() {
+        guard documents.answered else { return }
+        let check = documentsCheck, home = self.home.path
+        DispatchQueue.global().async {
+            let answer = check(home)
+            DispatchQueue.main.async { if self.documents.answered { self.rememberDocuments(answer) } }
+        }
+    }
+
+    private func rememberDocuments(_ answer: DocumentsAccess) {
+        documents = answer
+        if onboarding.documents != answer.rawValue, answer.answered { onboarding.documents = answer.rawValue; save() }
+        showDocuments()
+    }
+
+    private func showDocuments() {
+        if case .permissions(var p) = setup { p.documents = documentsShown; setup = .permissions(p) }
+        settings.documents = documentsShown
+    }
+
+    @discardableResult private func save() -> Bool {
+        outside.writeOnboarding.map { $0(onboarding, onboardingFile) } ?? JSONFile.write(onboarding, to: onboardingFile)
+    }
+
+    // MARK: watching the starter
+
+    public func startWatching() {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in Task { @MainActor in self?.poll() } }
+        if placing {
+            if !placementStarted { place(.inspect) }
+            return
+        }
+        watchInstalled()
+    }
+
+    private func watchInstalled() {
+        refreshBackground()
+        poll()
+        if needsSetup, case .fullAccess = setup { lookForBriglia() }
+        recoverTools()
+        startUpdates()
+    }
+
+    /// Only a decision for an installed copy admits the usual launch. In particular a pending
+    /// leave, tools, a setup assertion and the starter never run behind the placement screen.
+    private func place(_ request: PlacementRequest) {
+        placementStarted = true
+        placement = nil
+        retryPlacementAt = nil
+        Task { [weak self] in
+            guard let self else { return }
+            let result = await desk.place(request)
+            switch result {
+            case .installed:
+                resumeLeave()
+                placing = false
+                watchInstalled()
+            case .open(let app):
+                openInstalledApp(.placed(app))
+            case .offline, .busy:
+                placement = result
+                retryPlacementAt = now().addingTimeInterval(result == .busy ? 5 : 30)
+            default: placement = result
+            }
+        }
+    }
+
+    public func placementAction() {
+        guard placing, let placement else { return }
+        switch placement {
+        case .move(let target): place(.move(target))
+        case .replace(let target), .ineligible(let target): place(.replace(target))
+        case .open: answer(.openAgain)
+        case .offline, .busy, .moveFailed, .notPromoted, .unverified: place(.inspect)
+        default: break
+        }
+    }
+
+    public func quitPlacement() { if placing { quitApp() } }
+
+    // MARK: updates (Beta B design §8.3–§8.5)
+
+    enum UnsavedUpdate: Equatable {
+        case result(UpdateNotice)
+        case later(serial: Int)
+        var serial: Int {
+            switch self {
+            case .result(let n): return n.serial
+            case .later(let serial): return serial
+            }
+        }
+    }
+
+    /// The window's last check could not begin, or its result could not be saved: Settings says the check failed.
+    private var updateCheckFailed: Bool {
+        if updateNoTicket { return true }
+        if case .result? = updateUnsaved { return true }
+        return false
+    }
+
+    /// The release offered now, the same for the footer, the notice's question and Settings: the stored notice's while
+    /// it is current (no check that began after it is still to publish, and none of the window's own is running), from
+    /// a check that began since the window's first one, above every build that ran here, with nothing left unsaved.
+    func updateOffered() -> (version: String, digest: String)? {
+        guard !switchingUpdate, !updateDamaged, !reopening else { return nil }
+        guard updateNoted, !updateNoTicket, !updateChecking, !updateInstalling, updateUnsaved == nil,
+              let v = updateView, let n = v.current, let first = updateLaunchSerial, n.serial >= first else { return nil }
+        return n.offered(now: now(), floor: max(v.floor, Flavor.releaseSequence), buildVersion: Flavor.releaseVersion)
+    }
+
+    /// At launch: this build noted as run, the records looked at, and one check of the window's. All of it off the main
+    /// thread.
+    func startUpdates() {
+        guard !placing, !updatesStarted else { return }
+        updatesStarted = true
+        switchInFlight = true
+        lastNoteAttempt = now()
+        Task { [weak self] in
+            guard let self else { return }
+            await self.switchPass()
+            guard !self.reopening, !self.placing else { return }
+            // Staging folders an earlier [Update] could not remove.
+            await self.desk.cleanUp()
+            self.notedRunning(await self.desk.noteRunning())
+            self.viewed(await self.desk.view())
+            self.checkForUpdates()
+        }
+    }
+
+    /// This build noted as run: offers are enabled only with the records as that same change left them (a floor raised
+    /// meanwhile included), applied in the desk's order.
+    private func notedRunning(_ r: (stamp: Int, view: UpdateView?)) {
+        guard let v = r.view else { return updateShown() }
+        updateNoted = true
+        adopt(v, stamp: r.stamp)
+    }
+
+    /// This build noted as run again (from the poll, until it is). The task ends once its answer is applied.
+    @discardableResult
+    func noteRunningAgain() -> Task<Void, Never> {
+        lastNoteAttempt = now()
+        return Task { [weak self] in
+            guard let self else { return }
+            self.notedRunning(await self.desk.noteRunning())
+        }
+    }
+
+    /// A look at the records. A failed one leaves them unknown (nothing is offered); the notice last seen stays for
+    /// Settings to describe.
+    private func viewed(_ r: (stamp: Int, view: UpdateView?)) {
+        guard let v = r.view else {
+            if r.stamp > updateStamp {
+                updateStamp = r.stamp
+                updateView = nil
+            }
+            return updateShown()
+        }
+        adopt(v, stamp: r.stamp)
+    }
+
+    /// The records as one change left them, applied only if no newer look has been applied. What was waiting to be
+    /// saved and is now stored, or overtaken by a later check's notice, is no longer waiting.
+    func adopt(_ v: UpdateView, stamp: Int) {
+        guard stamp > updateStamp else { return updateShown() }
+        updateStamp = stamp
+        updateView = v
+        updateNotice = v.notice
+        if let n = v.notice {
+            switch updateUnsaved {
+            case .result(let r)? where n.serial >= r.serial: updateUnsaved = nil
+            case .later(let serial)? where n.serial > serial || (n.serial == serial && n.later): updateUnsaved = nil
+            default: break
+            }
+        }
+        updateShown()
+    }
+
+    /// What follows from the notice: Settings, and an open notice question that no longer matches what is offered.
+    private func updateShown() {
+        if case .installUpdate(let digest, let serial)? = question?.action,
+           updateNotice?.serial != serial || updateOffered()?.digest != digest {
+            question = nil
+        }
+        let offered = updateOffered()
+        if settings.update != updateNotice || settings.updateChecking != updateChecking || settings.updateInstalling != installing
+            || settings.updateCouldNotCheck != updateCheckFailed || settings.updateOffered != offered?.version
+            || settings.updateDigest != offered?.digest || settings.updateReopening != reopening {
+            refreshSettings()
+        }
+    }
+
+    /// A check's end. One that could not begin is tried again soon; one that could not be saved is kept until it is,
+    /// and nothing is offered meanwhile.
+    private func checked(_ c: UpdateDesk.Check?) {
+        guard let c else {
+            updateNoTicket = true
+            nextUpdateCheck = now().addingTimeInterval(UpdateSchedule.noteRetry)
+            return updateShown()
+        }
+        updateNoTicket = false
+        // The first ticket (or a lower one, if the records were started again since) marks what may offer.
+        if updateLaunchSerial.map({ c.notice.serial < $0 }) ?? true { updateLaunchSerial = c.notice.serial }
+        switch c.published {
+        case .published(let v), .superseded(let v): adopt(v, stamp: c.stamp)
+        case .failed:
+            // Kept to be saved, unless what is already waiting belongs to a later check.
+            if (updateUnsaved?.serial ?? 0) <= c.notice.serial { updateUnsaved = .result(c.notice) }
+            updateShown()
+        }
+    }
+
+    /// One plain check of the window's own (at launch, once a day, [Check now]).
+    public func checkForUpdates() {
+        guard !placing else { return }
+        guard !updateChecking, !updateInstalling, !reopening else { return }
+        updateChecking = true
+        nextUpdateCheck = now().addingTimeInterval(UpdateSchedule.interval)
+        updateShown()
+        Task { [weak self] in
+            guard let self else { return }
+            let c = await self.desk.check(bound: nil)
+            self.updateChecking = false
+            self.checked(c)
+        }
+    }
+
+    /// [Later] on exactly the notice the question was about: nothing is offered from that moment, and the mark is saved
+    /// (a later check's notice is left as it is).
+    func updateLater(serial: Int) {
+        guard updateUnsaved == nil, let n = updateNotice, n.serial == serial, !n.later else { return }
+        updateUnsaved = .later(serial: serial)
+        updateShown()
+        Task { [weak self] in
+            guard let self else { return }
+            self.marked(await self.desk.later(serial: serial), serial: serial)
+        }
+    }
+
+    private func marked(_ r: (stamp: Int, marked: UpdateNoticeStore.Marked), serial: Int) {
+        guard case .done(let v) = r.marked else { return updateShown() }
+        if updateUnsaved == .later(serial: serial) { updateUnsaved = nil }
+        adopt(v, stamp: r.stamp)
+    }
+
+    /// Both checks are bound to the offer the user accepted. Discard after the swap releases the staging lock
+    /// but can remove only a copy that never passed to the transaction.
+    func installUpdate(_ digest: String) {
+        guard !installing, !updateDamaged, !reopening else { return }
+        updateFailure = nil
+        updateInstalling = true
+        updateShown()
+        Task { [weak self] in
+            guard let self else { return }
+            let c = await self.desk.check(bound: digest)
+            self.updateInstalling = false
+            self.checked(c)
+            guard let c, case .published = c.published, let offer = c.offer, offer.manifest.digest == digest,
+                  self.updateOffered()?.digest == digest else { return self.checkForUpdates() }
+            self.updateInstalling = true
+            self.updateShown()
+            let staged = await self.desk.stage(offer.manifest)
+            var result: UpdateSwapper.Result?
+            if case .success(let s) = staged {
+                let (check, swapped) = await self.desk.finish(s, digest: digest, now: self.now)
+                self.checked(check)
+                result = swapped
+            }
+            if case .success(let s) = staged { await self.desk.discard(s) }
+            self.updateInstalling = false
+            switch staged {
+            case .success:
+                switch result {
+                case .verified?: self.openInstalledApp(.updated)
+                case .damaged?: self.showUpdateDamage()
+                case .rolledBack(let why)?, .failed(let why)?:
+                    self.updateFailure = why
+                    self.question = Questions.updateFailed(self.l)
+                case nil: self.checkForUpdates()
+                }
+            case .failure(let f):
+                self.updateFailure = f.why.code
+                self.question = Questions.updateFailed(self.l)
+            }
+            self.updateShown()
+        }
+    }
+
+    private func showUpdateDamage() {
+        updateDamaged = true
+        question = Questions.updateDamaged(l)
+    }
+
+    /// Launch Services knows this instance by the same path. Give each request its own answer so a late
+    /// callback after a timeout cannot quit the window or interrupt a retry.
+    private func openInstalledApp(_ copy: InstalledCopy) {
+        copyToOpen = copy
+        let target: URL
+        if case .placed(let app) = copy {
+            target = app
+            placement = nil
+        } else { target = desk.updates.installed }
+        var answered = false
+        let finish: (Bool) -> Void = { [weak self] opened in
+            guard let self, !answered else { return }
+            answered = true
+            self.openingTimeout = nil
+            if opened { self.quitApp() }
+            else if case .placed(let app) = copy {
+                self.placement = .open(app)
+                self.question = Questions.placementOpening(self.l)
+            } else { self.question = Questions.openAgain(self.l, restored: copy == .restored) }
+        }
+        if open(.application(target), launched: finish), !answered {
+            openingTimeout = (desk.updates.monotonic() + 10, { finish(false) })
+        } else if placing && !answered { finish(false) }
+    }
+
+    /// Recovery first, then one look for the authenticated starter. A pending hand-over, a disabled item or a
+    /// missed reply is revisited by the ordinary window poll. Off and all other controls stay responsive.
+    private func switchPass() async {
+        let starter = UpdateStarter(
+            enabled: { [weak self] in await self?.starterEnabled() ?? false },
+            request: outside.updateRequest ?? { requirement, request in await HostClient.pinned(requirement, request) },
+            launches: outside.starterLaunches ?? { UpdateStarter.Launches.read(using: .system) },
+            restore: { [weak self] in await self?.restoreStarter() ?? false })
+        let result = await desk.windowPass(starter)
+        switchInFlight = false
+        switchingUpdate = result == .waiting
+        switchBackground = background
+        nextSwitchPass = now().addingTimeInterval(5)
+        switch result {
+        case .damaged, .replacementFailed:
+            if await desk.isReplacement() {
+                updateDamaged = true
+                placementStarted = true
+                placement = result == .damaged ? .damaged : .replacementFailed
+                placing = true
+            } else { showUpdateDamage() }
+        case .keptPrevious: settings.keptPrevious = true
+        case .reopen:
+            // Even a build rolled back on its first opening has run here. Keep its release floor.
+            if !updateNoted { notedRunning(await desk.noteRunning()) }
+            openInstalledApp(.restored)
+        case .done, .waiting: break
+        }
+        updateShown()
+    }
+
+    private func starterEnabled() -> Bool {
+        refreshBackground()
+        return background == .enabled && !showsLeave
+    }
+
+    /// Only a rollback of an enabled item may replace the registration. The starter it starts reads the intent
+    /// afresh, including an Off while the old one waited for idle or while macOS was unregistering it.
+    private func restoreStarter() async -> Bool {
+        guard starterEnabled() else { return true }
+        let removed: Bool = await withCheckedContinuation { reply in
+            var answered = false
+            let finish: (Bool) -> Void = { ok in
+                guard !answered else { return }
+                answered = true
+                reply.resume(returning: ok)
+            }
+            unregister(finish)
+            DispatchQueue.main.asyncAfter(deadline: .now() + LeaveRules.verifyBound) { finish(false) }
+        }
+        refreshBackground()
+        guard removed, !showsLeave else { return false }
+        if background == .requiresApproval { return true }
+        registerAgain()
+        return background == .enabled || background == .requiresApproval
+    }
+
+    /// From the poll: the records looked at again (others' checks, the floor), anything unsaved saved again, the build
+    /// noted again until it is, and the window's own daily check. None of it on the main thread.
+    private func pollUpdates() {
+        if let timeout = openingTimeout, desk.updates.monotonic() >= timeout.deadline { timeout.fail() }
+        let t = now()
+        if switchingUpdate, !switchInFlight, t >= nextSwitchPass || switchBackground != background {
+            switchInFlight = true
+            Task { [weak self] in await self?.switchPass() }
+        }
+        // The last bound check can be waiting on the network with the lock held. Do not queue a read of
+        // that same lock ahead of the desk's continuation.
+        guard !updateInstalling, !switchInFlight, !reopening else { return }
+        if !updateNoted, t.timeIntervalSince(lastNoteAttempt ?? .distantPast) >= UpdateSchedule.noteRetry { noteRunningAgain() }
+        if !updateReading {
+            updateReading = true
+            Task { [weak self] in
+                guard let self else { return }
+                let r = await self.desk.view()
+                self.updateReading = false
+                self.viewed(r)
+            }
+        }
+        if let unsaved = updateUnsaved, !updateSaving {
+            updateSaving = true
+            Task { [weak self] in
+                guard let self else { return }
+                switch unsaved {
+                case .result(let n):
+                    let r = await self.desk.publish(n)
+                    self.updateSaving = false
+                    switch r.published {
+                    case .published(let v), .superseded(let v):
+                        if self.updateUnsaved == unsaved { self.updateUnsaved = nil }
+                        self.adopt(v, stamp: r.stamp)
+                    case .failed: self.updateShown()
+                    }
+                case .later(let serial):
+                    let r = await self.desk.later(serial: serial)
+                    self.updateSaving = false
+                    self.marked(r, serial: serial)
+                }
+            }
+        }
+        if !updateChecking, let next = nextUpdateCheck, t >= next { checkForUpdates() }
+        updateShown()
+    }
+
+    private var agent: SMAppService { SMAppService.agent(plistName: Flavor.agentPlistName) }
+
+    public func refreshBackground() {
+        if let made = outside.background { background = made(); return }
+        reached.insert("launchd")
+        switch agent.status {
+        case .enabled: background = .enabled
+        case .requiresApproval: background = .requiresApproval
+        case .notRegistered: background = .notRegistered
+        case .notFound: background = .notFound
+        @unknown default: background = .unknown
+        }
+    }
+
+    /// Registering the background item starts nothing and takes nothing over: the starter
+    /// has no stored intent, so it only answers (plan §21.2 rule 3).
+    private func registerBackgroundItem() {
+        refreshBackground()
+        guard live, outside.background == nil, background == .notRegistered || background == .notFound else { return }
+        reached.insert("launchd")
+        do { try agent.register() } catch { notice = "background item: \(error.localizedDescription)" }
+        refreshBackground()
+    }
+
+    public static func backgroundItemStatus() -> String {
+        switch SMAppService.agent(plistName: Flavor.agentPlistName).status {
+        case .enabled: return "enabled"
+        case .requiresApproval: return "requires_approval"
+        case .notRegistered: return "not_registered"
+        case .notFound: return "not_found"
+        @unknown default: return "unknown"
+        }
+    }
+
+    /// Removes the background item again (the lab's teardown; later, Uninstall).
+    public static func unregisterBackgroundItem() {
+        try? SMAppService.agent(plistName: Flavor.agentPlistName).unregister()
+    }
+
+    func poll() {
+        if placing {
+            if let timeout = openingTimeout, desk.updates.monotonic() >= timeout.deadline { timeout.fail() }
+            if let retryPlacementAt, now() >= retryPlacementAt { place(.inspect) }
+            return
+        }
+        refreshBackground()
+        // Others' checks are read as they land; the window checks once a day itself (Beta B design §8.5).
+        if updatesStarted { pollUpdates() }
+        // The pairing window's own deadlines and the ledger's withdrawals do not wait for anything below.
+        pairingFlow?.tick()
+        ledger.tick()
+        // The consent on a clean Mac shows the free space as it is now (B2b round 1, note 6).
+        refreshFreeSpace()
+        channelDesk.tick()
+        guard onboarding.warningAccepted >= Onboarding.warningVersion || showsLeave else { return }
+        // Tools still owed wait for the current warning accepted and saved (B2b round 2, finding 1).
+        recoverTools()
+        guard background == .enabled else {
+            // Without its background item the starter does not run: what it last said is no longer evidence.
+            if snapshot != nil { take(nil) }
+            tickSetup()
+            advanceLeave()
+            return
+        }
+        sendToStarter(.snapshot) { [weak self] reply, asked in
+            guard let self else { return }
+            self.take(reply?.snapshot, asked: asked)
+            self.advanceLeave()
+        }
+        tickSetup()
+        advanceLeave()
+    }
+
+    /// Every request to the starter goes through here, and gets the next number as it is sent.
+    private func sendToStarter(_ r: HostRequest, reply: @escaping (HostReply?, Int) -> Void) {
+        asked += 1
+        let n = asked
+        if let made = outside.send { return made(r) { reply($0, n) } }
+        reached.insert("starter")
+        client.send(r) { reply($0, n) }
+    }
+
+    private func held(_ executable: String?) -> Bool? {
+        if let made = outside.heldByBriglia { return made(executable) }
+        reached.insert("power")
+        return KeepAwake.heldByBriglia(executable: executable)
+    }
+
+    /// What this model reached of the system itself (launchd, the starter, the process table, power, an opening, the
+    /// CLI, a quit), by kind. Only the app itself ever does: any other model has a stand-in for each (tests check it).
+    var reached: Set<String> = []
+    /// The app's own sign-in child while it runs (Beta B design §5.1), the attempt it belongs to, and its record (only that
+    /// record is ever removed with it).
+    var signInSession: SignInSession?
+    var signInSessionAttempt = 0
+    var signInChildRecord: SignInChildRecord?
+    /// The number of the latest sign-in attempt begun (every answer is bound to its own; B3b round 1, finding 3).
+    var signInAttempt = 0
+    /// An earlier child seen gone at the read with this number: what it left is said only from a read begun after it.
+    var earlierChildGoneSeq: Int?
+    /// An earlier running Briglia's attempt is being asked about; its next look is already armed.
+    var earlierDaemonAsking = false
+    var earlierDaemonPollArmed = false
+    /// Once the recorded attempt was asked to cancel by name, further looks are status reads only.
+    var earlierDaemonNamed: DaemonSignInRecord?
+    /// The running Briglia's earlier attempt whose ending was already judged in this launch (once each).
+    var earlierDaemonSettled: DaemonSignInRecord?
+    /// [Start again] confirmed the cancel of this attempt while the list was not fresh: the new attempt begins on that
+    /// sheet once a read succeeds (B3b round 2, finding 1). Bound to the attempt, so a sheet closed meanwhile never starts.
+    var signInRestartWanted: Int?
+    /// An ending nobody was shown, to be said from a read of the providers numbered after `seq` (B3b round 2, finding 3);
+    /// `sayEnded`: say neutrally that it ended when ChatGPT is not signed in then.
+    var earlierEnding: (seq: Int, sayEnded: Bool)?
+
+    /// A snapshot (or none) as the starter's reply to the request numbered `asked`; without a number, as the reply to a
+    /// request sent now (the app's own evidence that nothing answers, or a test's). It is shown only when it is newer
+    /// than the one shown: from the same starter, by the number of its pass; otherwise, by the order the requests were
+    /// sent. No clock decides.
+    func take(_ new: Snapshot?, asked given: Int? = nil) {
+        let n: Int
+        if let given { n = given } else { asked += 1; n = asked }
+        noteLeaveBaseline(new, asked: n)
+        if let new, let old = snapshot, let id = new.starter, id == old.starter, let p = new.pass, let q = old.pass {
+            if p < q { return }
+        } else if n < shownAsk {
+            return
+        }
+        shownAsk = max(shownAsk, n)
+        if let new, new.view != lastView { lastView = new.view; viewSince = Date() }
+        snapshot = new
+        refreshSettings()
+        reactToView()
+    }
+
+    func request(_ r: HostRequest, then: ((HostReply?) -> Void)? = nil) {
+        sendToStarter(r) { [weak self] reply, asked in
+            if let s = reply?.snapshot { self?.take(s, asked: asked) }
+            then?(reply)
+        }
+    }
+
+    // MARK: the main window
+
+    /// An operation the starter ended with a reason becomes the matching question, about that
+    /// operation: its kind and its target, not whatever the window shows a moment later.
+    private func reactToView() {
+        guard question == nil, let o = snapshot?.outcome, o.id != handledOutcome else { return }
+        // Setup asked for a move and has not heard the starter's reply yet: the outcome may be that move's.
+        // It is kept for when the reply (or its absence) has said whose it is.
+        if needsSetup, setupMoveAsked, o.kind == "move" { return }
+        // The outcome of the move setup itself asked for is heard whenever it is seen (the Mac may have slept meanwhile).
+        if needsSetup, let mine = setupMove, o.kind == "move", o.id == mine || mine == "?" { handledOutcome = o.id; setupOutcome(o); return }
+        let now = Int(Date().timeIntervalSince1970)
+        guard o.at >= appStarted - 1, now - o.at < 60 else { handledOutcome = o.id; return }
+        handledOutcome = o.id
+        if needsSetup { setupOutcome(o); return }
+        present(view: o.view, detail: o.detail, kind: o.kind, instance: o.targetInstance)
+    }
+
+    /// During setup the screens say it themselves. A move that the starter recorded and Briglia then
+    /// refused (a task had started) comes back to the move step with its choice, by the operation's id.
+    private func setupOutcome(_ o: Snapshot.Outcome) {
+        guard o.kind == "move", let mine = setupMove, o.id == mine || mine == "?" else { return }
+        setupMove = nil
+        switch o.view {
+        case "busy_ask":
+            setup = .move(busy: true, problem: nil)
+        case "stale", "another_owner", "supervised":
+            afterEmail()                                        // what was shown is gone: decide again from what is there now
+        case "needs", "could_not_save", "not_known", "needs_attention":
+            setup = .move(busy: false, problem: o.detail ?? o.view)
+        default:
+            if case .move = setup { finishScreen() }            // it went through
+        }
+    }
+
+    private func present(view: String, detail: String?, kind: String, instance: String?, anyway: String? = nil) {
+        guard !needsSetup || showsLeave else { return } // setup's own screens say it (a leave's are the main window's)
+        switch (view, detail) {
+        case ("needs", "channel"?): question = Questions.noChannel(l)
+        case ("needs", "not_known"?): question = Questions.notKnown(l)
+        case ("needs", "permissions"?): onboarding.setupCompleted = false; setup = permissionsScreen(); save()
+        case ("needs", "consent"?): question = Questions.firstStart(l)
+        case ("busy_ask", _):
+            // A Stop's busy question, during a leave, is the leave's Off asked: saved as asked before it is shown, so a
+            // decline stays a decline (also when the question comes from a Stop the starter had already recorded).
+            if kind == "stop" { guard leaveOffNoted() else { return }; question = Questions.busy(l, instance: instance) }
+            else if kind == "move", let instance { question = Questions.moveBusy(l, instance: instance) }
+        case ("could_not_save", _):
+            // A Stop is asked again only bound to what it was about: the pending operation ("Turn off anyway"),
+            // or the Briglia the refused Stop named. Without either, nothing can be confirmed from here. During a leave,
+            // this question is the leave's Off asked as well.
+            if kind == "stop", anyway != nil || instance != nil {
+                guard leaveOffNoted() else { return }
+                question = Questions.couldNotSave(l, instance: instance, anyway: anyway)
+            }
+            else { question = Questions.notSaved(l, again: kind == "start" ? .start : nil) }
+        case ("tool_folders", _):
+            question = Questions.toolFolders(l)
+        case ("no_answer", _):
+            question = Questions.noAnswer(l)
+        default: break
+        }
+    }
+
+    /// A request whose refusal the user must see. A refusal of an operation that was recorded
+    /// arrives with the snapshot (its outcome); one that never became an operation is presented here.
+    private func ask(_ r: HostRequest, kind: String, instance: String?, anyway: String? = nil, done: (() -> Void)? = nil) {
+        request(r) { [weak self] reply in
+            done?()
+            guard let self, self.question == nil else { return }
+            // No reply at all (the starter is not there, or the message was lost): that is said too.
+            guard let reply else { return self.present(view: "no_answer", detail: nil, kind: kind, instance: instance) }
+            if reply.code == "refused" || reply.code == "error", let view = reply.refusal {
+                self.present(view: view, detail: reply.refusalDetail, kind: kind, instance: instance, anyway: anyway)
+            }
+        }
+    }
+
+    /// The consent is stored before the request it belongs to; a consent that could not be stored is said, and nothing follows.
+    private func withConsent(kind: String, then: @escaping () -> Void) {
+        request(.setConsent) { [weak self] reply in
+            guard let self else { return }
+            guard let reply else { return self.present(view: "no_answer", detail: nil, kind: kind, instance: nil) }
+            guard reply.code == "ok" else { return self.present(view: reply.refusal ?? "could_not_save", detail: reply.refusalDetail, kind: kind, instance: nil) }
+            then()
+        }
+    }
+
+    public func perform(_ action: Action) {
+        guard !placing || action == .openAgain else { return }
+        switch action {
+        case .none:
+            break
+        case .showUpdate:
+            if let offered = updateOffered(), let serial = updateNotice?.serial {
+                question = Questions.update(l, version: offered.version, digest: offered.digest, serial: serial)
+            }
+        case .installUpdate(let digest, _):
+            installUpdate(digest)
+        case .openAgain:
+            if let copyToOpen, openingTimeout == nil { openInstalledApp(copyToOpen) }
+        case .start:
+            pressOn()
+        case .stop(let instance, let confirmed):
+            guard leaveOffNoted() else { return }
+            sendStop(.stop(instance: instance, confirmed: confirmed), instance: instance)
+        case .askBusy(let instance):
+            guard leaveOffNoted() else { return }
+            question = Questions.busy(l, instance: instance)
+        case .turnOffAnyway(let id):
+            guard leaveOffNoted() else { return }
+            sendStop(.stopAnyway(id: id), instance: nil, anyway: id)
+        case .cancel(let id):
+            request(.cancel(id: id))
+        case .retry:
+            request(.retry)
+        case .setUpToolsAgain:
+            retryTools()
+        case .pair:
+            // The pairing window (Beta B design §6): the view layer opens it.
+            pairingWanted = true
+        case .addProvider:
+            // Settings › Providers, with the "Add a provider" sheet (plan §21.5).
+            settings.pane = .providers
+            settingsWanted = true
+            loadProviders { [weak self] _ in
+                guard let self, self.settings.providers.status?.canSave == true else { return }
+                if self.settings.providers.sheet == nil { self.provider(.add) }
+            }
+        case .showDetails, .openFullSettings:
+            action == .showDetails ? showLog() : openFullSettings()
+        case .move(let instance):
+            question = Questions.move(l, instance: instance)
+        case .moveWhenIdle(let instance):
+            withConsent(kind: "move") { [weak self] in self?.ask(.beginMove(instance: instance, whenIdle: true), kind: "move", instance: instance) }
+        case .openLoginItems, .giveAccess, .openDocumentsSettings:
+            // One table says which page each opens: the lab's script refuses by the same one.
+            if let page = Outside.systemSettingsPage(of: action) { open(.link(page)) }
+        case .allowDocuments:
+            askDocuments()
+        case .keepAwake(let on):
+            setKeepAwake(on)
+        case .openSetup:
+            onboarding.setupCompleted = false
+            save()
+        case .registerAgain:
+            registerAgain()
+        case .stopUsingApp:
+            beginLeave()
+        case .leaveTryAgain:
+            leaveTryAgain()
+        case .leaveCancel:
+            cancelLeave()
+        case .leaveCheckAgain:
+            if leaveNotKnown { readLeave() } else if leave?.phase == .failed { moveLeave(to: .verifying) }
+        case .showLeaveResult:
+            showLeaveResult()
+        case .leaveQuit:
+            if finishLeave() { quitApp() }
+        case .leaveSetUpAgain:
+            if finishLeave() { lookForBriglia() }
+        }
+    }
+
+    /// Every Stop request goes through here, so that a leave knows its Off is on its way.
+    private func sendStop(_ r: HostRequest, instance: String?, anyway: String? = nil) {
+        if leave?.phase == .stopping { leaveStopInFlight = true }
+        ask(r, kind: "stop", instance: instance, anyway: anyway) { [weak self] in self?.leaveStopInFlight = false }
+    }
+
+    /// While a leave waits for Off, every Off asked (by the leave itself, or by the user's own press of the power
+    /// button, a question's answer, Turn off anyway) is saved as asked before it is sent or its question shown: a
+    /// declined question then stays declined, and only [Try again] asks again. Nothing is asked when that cannot be
+    /// saved. Without a leave waiting for Off, nothing is noted.
+    private func leaveOffNoted() -> Bool {
+        guard var record = leave, record.phase == .stopping, !leaveNotKnown else { return true }
+        if record.offAsked { return true }
+        record.offAsked = true
+        guard JSONFile.write(record, to: leaveFile) else { leaveNotSaved = true; refreshSettings(); return false }
+        leave = record
+        return true
+    }
+
+    // MARK: pairing from the app (Beta B design §6)
+
+    /// The pairing window's screen while it is open; nil while it is closed.
+    @Published public private(set) var pairingScreen: PairingScreen?
+    /// Something asked for the pairing window (the view layer opens it, then sets this back).
+    @Published public var pairingWanted = false
+    /// The Settings window is to be opened (the view layer opens it).
+    @Published public var settingsWanted = false
+    /// Provider requests whose outcome is being asked for right now, and those whose own `apply` is still running here
+    /// (Beta B design §5.1, H11); a count of changes sent or settled, so that only a list read after them is fresh.
+    var providerAsking: Set<String> = []
+    var providerInFlight: Set<String> = []
+    /// Changes whose final outcome is known here (applied, cancelled, refused, …), whether or not the app's record of
+    /// them could be updated: a later "still waiting" for one of them is older than that outcome and says nothing
+    /// (B3a round 4, finding 1).
+    var providerSettled: Set<String> = []
+    /// Changes said as "could not confirm" whose record could not be tidied: asked about again only at a read the user
+    /// begins (the pane opened, Read again), never by the read that follows that answer itself (B3a round 5: no loop).
+    var providerUncertain: Set<String> = []
+    var providerChanges = 0
+    /// Reads of the providers, numbered as they begin; the highest whose answer was used (round 2, finding 1).
+    var providerReadSeq = 0
+    var providerReadApplied = 0
+    /// The pairing window's flow ended at the user's choice: the view layer closes the window, then sets this back.
+    @Published public var pairingDismissWanted = false
+    private var pairingFlow: PairingFlow?
+
+    /// What Briglia talks through, on the pairing window's first page (design §6.5), while the window is open.
+    @Published public private(set) var channelsPage: ChannelsPage?
+    /// The list and its removals: owned here, so that a removal under way outlives the window.
+    private(set) lazy var channelDesk: ChannelDesk = {
+        let desk = ChannelDesk(port: .init(
+            snapshot: { [weak self] in self?.snapshot },
+            phone: { [weak self] action, socket, then in
+                guard let self else { return then(nil) }
+                self.phone(action, on: socket, then: then)
+            },
+            apply: { [weak self] body, operation, then in
+                guard let self else { return then(nil) }
+                self.apply(body, operation: operation, then: then)
+            },
+            status: { [weak self] then in
+                guard let self else { return then(nil) }
+                self.apply([:], operation: "status", limit: 30, then: then)
+            },
+            discover: { [weak self] then in
+                guard let self else { return then(nil) }
+                self.apply([:], operation: "discover", limit: 15) { reply in
+                    then(reply.flatMap { try? JSONSerialization.data(withJSONObject: $0) }.flatMap(Discovered.decode))
+                }
+            },
+            cancel: { [weak self] id in self?.perform(.cancel(id: id)) },
+            stop: { [weak self] instance, confirmed in self?.perform(.stop(instance: instance, confirmed: confirmed)) },
+            start: { [weak self] in self?.perform(.start) },
+            now: { Int(Date().timeIntervalSince1970) }))
+        desk.changed = { [weak self, weak desk] in
+            guard let self, let desk, self.channelsPage != nil else { return }
+            self.channelsPage = ChannelsPage(list: desk.list, screen: desk.screen, busy: desk.busy)
+        }
+        return desk
+    }()
+
+    /// What the user does on the list.
+    public func channel(_ event: ChannelEvent) {
+        channelDesk.handle(event)
+    }
+
+    /// The pairing window opened: a new flow, from the choice.
+    public func pairingOpened() {
+        channelsPage = ChannelsPage(list: channelDesk.list, screen: channelDesk.screen, busy: channelDesk.busy)
+        channelDesk.visible = true
+        pairingFlow?.close()
+        let flow = PairingFlow(port: .init(
+            starter: { [weak self] r, then in
+                guard let self else { return then(nil) }
+                self.request(r) { then($0) }
+            },
+            phone: { [weak self] action, socket, then in
+                guard let self else { return then(nil) }
+                self.phone(action, on: socket, then: then)
+            },
+            snapshot: { [weak self] in self?.snapshot },
+            now: { Int(Date().timeIntervalSince1970) },
+            ledger: ledger,
+            session: { [weak self] deliver, ended in self?.telegramSession(deliver, ended) },
+            open: { [weak self] url in self?.open(.link(url)) }))
+        flow.changed = { [weak self, weak flow] in
+            guard let self, let flow, self.pairingFlow === flow else { return }
+            self.pairingScreen = flow.screen
+        }
+        flow.finished = { [weak self, weak flow] in
+            guard let self, let flow, self.pairingFlow === flow else { return }
+            self.pairingDismissWanted = true
+        }
+        pairingFlow = flow
+        pairingScreen = flow.screen
+        // A Telegram pairing the starter keeps (not finished, or still handing over) is taken up where it is.
+        flow.resumeStored()
+        pairingScreen = flow.screen
+    }
+
+    /// The Telegram token as it is typed (the pairing window's field). It goes to the session's input when submitted and
+    /// is cleared then, and when the window closes; it is never stored or logged.
+    @Published public var telegramToken = ""
+
+    private func telegramSession(_ deliver: @escaping @MainActor (TelegramPairMessage) -> Void,
+                                 _ ended: @escaping @MainActor (Int32?) -> Void) -> TelegramSession? {
+        if let made = outside.telegram { return made(deliver, ended) }
+        guard let executable = snapshot?.adoption?.executable, Finder.pathProblem(executable, home: home) == nil else { return nil }
+        reached.insert("cli")
+        // The session's keeper is the starter's own program, in this app's bundle.
+        let keeper = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/BrigliaHost").path
+        return TelegramPairChild.start(keeper: keeper, executable: executable, environment: cliEnvironment(), queue: .main,
+                                       deliver: { message in MainActor.assumeIsolated { deliver(message) } },
+                                       ended: { code in MainActor.assumeIsolated { ended(code) } })
+    }
+
+    /// What this app issued for pairing that no window follows any more (codes, pairing starts): withdrawn and seen
+    /// through, from the poll, for as long as the app runs (`PairingLedger`).
+    private(set) lazy var ledger = PairingLedger(port: .init(
+        starter: { [weak self] r, then in
+            guard let self else { return then(nil) }
+            self.request(r) { then($0) }
+        },
+        phone: { [weak self] action, socket, then in
+            guard let self else { return then(nil) }
+            self.phone(action, on: socket, then: then)
+        },
+        phoneNow: { [weak self] action, socket in self?.phoneNow(action, on: socket) },
+        now: { Int(Date().timeIntervalSince1970) }))
+    static let cancelRetryEvery = TimeInterval(PairingLedger.retryEvery)
+
+    /// The pairing starts whose withdrawal no starter has confirmed yet (tests).
+    var cancelsAwaitingConfirmation: Set<String> { Set(ledger.starts) }
+
+    /// The app is ending (Quit, a logout): the pairing window's attempt ends, every code still owed is withdrawn before
+    /// the app goes (each answer awaited, bounded), each pairing start's cancel goes once more, and a copied code is
+    /// taken off the pasteboard if it is still there.
+    func prepareToQuit() {
+        guard !placing else { return }
+        // A sign-in ends with the app (plan §21.5.2), by its owner: the app's own child gets a polite stop (it answers
+        // "cancelled"); a running Briglia's attempt is cancelled with an answer awaited before the app exits (bounded).
+        // One whose cancellation is not confirmed stays recorded, and is asked about at the next launch.
+        quitSignIn()
+        signInSession?.cancel()
+        signInSession = nil
+        channelDesk.quitting()
+        pairingFlow?.close()
+        pairingFlow = nil
+        ledger.quitting()
+        uncopyCode()
+        // The app ends its own children when it quits (plan §21.7, B2b round 1, note 9): the tools child is asked to end;
+        // the CLI finishes or undoes its pack work, and the tools, still owed, are asked for again at the next launch.
+        toolsQuitting = true
+        // A start under way is given a moment to hand over the child it may be making, which is then ended (round 3,
+        // note); one that makes no child in that time makes none after the quit was seen.
+        toolsLaunch?.end(waiting: 2)
+        toolsChild?.end()
+        toolsChild = nil
+    }
+
+    /// The pairing window closed: whatever it began is withdrawn.
+    public func pairingClosed() {
+        channelDesk.visible = false
+        channelsPage = nil
+        pairingFlow?.close()
+        pairingFlow = nil
+        pairingScreen = nil
+        pairingDismissWanted = false
+        telegramToken = ""
+    }
+
+    public func pairing(_ event: PairingEvent) {
+        guard let flow = pairingFlow else { return }
+        if event == .copyCode {
+            if let code = flow.currentCode { copyCode(code) }
+            return
+        }
+        if event == .tg(.submitToken) {
+            // The token leaves the model here, for the session's input only.
+            let token = telegramToken
+            telegramToken = ""
+            return flow.submitTelegramToken(token)
+        }
+        flow.handle(event)
+    }
+
+    /// A `phone` request to whatever answers on the socket. Only the app itself reaches it; any other model has a stand-in.
+    private func phone(_ action: [String: Any], on socket: URL, then: @escaping ([String: Any]?) -> Void) {
+        if let made = outside.phone { return made(action, socket, then) }
+        reached.insert("briglia")
+        var object = action
+        object["type"] = "phone"
+        let ref = "pair-\(UInt32.random(in: 0 ..< .max))"
+        DispatchQueue.global().async {
+            var answer: [String: Any]?
+            if case .success(let reply) = AppSocket.request(object, on: socket, expecting: "phone_result", ref: ref, limit: 10) { answer = reply }
+            DispatchQueue.main.async { then(answer) }
+        }
+    }
+
+    /// The same request, answered before it returns: only as the app quits. Bounded, so quitting is never held up long.
+    private func phoneNow(_ action: [String: Any], on socket: URL) -> [String: Any]? {
+        if let made = outside.phoneNow { return made(action, socket) }
+        reached.insert("briglia")
+        var object = action
+        object["type"] = "phone"
+        if case .success(let reply) = AppSocket.request(object, on: socket, expecting: "phone_result",
+                                                         ref: "quit-\(UInt32.random(in: 0 ..< .max))", limit: 1.5) { return reply }
+        return nil
+    }
+
+    /// The pasteboard's count right after this app put a code on it: it is still the app's own copy while the count is
+    /// unchanged.
+    private var copiedCount: Int?
+
+    /// The code as text, for an iPhone without a camera: marked concealed (clipboard history leaves it out), and taken
+    /// off the pasteboard when it runs out or the app quits, if it is still what the pasteboard holds.
+    private func copyCode(_ code: PairingCode) {
+        if let made = outside.copy { return made(code.payload, code.expiresAt) }
+        reached.insert("pasteboard")
+        let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+        let board = NSPasteboard.general
+        board.clearContents()
+        board.declareTypes([.string, concealed], owner: nil)
+        board.setString(code.payload, forType: .string)
+        board.setString("", forType: concealed)
+        let count = board.changeCount
+        copiedCount = count
+        let left = max(0, Double(code.expiresAt) - Date().timeIntervalSince1970)
+        DispatchQueue.main.asyncAfter(deadline: .now() + left) { [weak self] in
+            if NSPasteboard.general.changeCount == count { NSPasteboard.general.clearContents() }
+            if self?.copiedCount == count { self?.copiedCount = nil }
+        }
+    }
+
+    private func uncopyCode() {
+        if let made = outside.uncopy { return made() }
+        guard let count = copiedCount else { return }
+        reached.insert("pasteboard")
+        if NSPasteboard.general.changeCount == count { NSPasteboard.general.clearContents() }
+        copiedCount = nil
+    }
+
+    // MARK: Stop using the app (Beta B design §7.1)
+
+    /// Settings › Advanced: the question first, over the main window.
+    func askStopUsingApp() {
+        guard leave == nil, !leaveNotKnown, !needsSetup, snapshot?.adoption != nil else { return }
+        question = Questions.stopUsingApp(l)
+    }
+
+    /// What the window shows of a leave.
+    var leaveFace: LeaveFace? {
+        if leaveNotKnown { return LeaveFace(phase: nil) }
+        guard let leave else { return nil }
+        return LeaveFace(phase: leave.phase, stuck: leaveStuck, waitingForStarter: leave.phase == .stopping && snapshot == nil,
+                         cannotTell: leaveCannotTell, notSaved: leaveNotSaved, left: LeaveRules.describe(leave.left, l: l))
+    }
+
+    /// The Off this leave asked for ended without Off (a busy question cancelled, a refusal, a lost reply), or was
+    /// asked before the app last quit: only [Try again] asks again.
+    var leaveStuck: Bool {
+        guard let leave, leave.phase == .stopping, leave.offAsked, !leaveStopInFlight, question == nil,
+              snapshot?.pending?.kind != "stop" else { return false }
+        return !(leaveSnapshotFresh && LeaveRules.offSettled(snapshot, leave: leave))
+    }
+
+    /// The Briglia the starter looked at is the leave's own installation (and the leave knows which one that is): the pass
+    /// looked at it (`observed`), so its owner facts are that installation's, not an earlier one's.
+    var leaveInstallationMatches: Bool {
+        guard let leave, let s = snapshot, s.observed == true, let a = s.adoption else { return false }
+        return LeaveRules.installation(a, is: leave)
+    }
+
+    /// Off cannot be asked or decided for this leave: its record does not say which installation it is for, or a pass
+    /// since the leave looked at another one (or at none).
+    var leaveCannotTell: Bool {
+        guard let leave, leave.phase == .stopping else { return false }
+        return leave.dataRoot == nil || (leaveSnapshotFresh && !leaveInstallationMatches)
+    }
+
+    /// The snapshot shown comes from a pass the starter began after the leave was recorded (or [Try again] was pressed):
+    /// its number is higher than the passes its starter had begun when it answered a request sent after that moment.
+    var leaveSnapshotFresh: Bool {
+        guard let s = snapshot, let id = s.starter, let pass = s.pass, let begun = leaveBegun[id] else { return false }
+        return pass > begun
+    }
+
+    /// From now on, Off is decided only on passes begun after a request sent from now on has been answered.
+    private func leaveObserveAfresh() {
+        leaveAsked = asked
+        leaveBegun = [:]
+    }
+
+    /// A reply to a request sent after the leave (or [Try again]) says how many passes its starter had begun: each of
+    /// those may have looked before that moment.
+    private func noteLeaveBaseline(_ s: Snapshot?, asked n: Int) {
+        guard n > leaveAsked, let s, let id = s.starter, let begun = s.begun else { return }
+        leaveBegun[id] = min(leaveBegun[id] ?? begun, begun)
+    }
+
+    private func readLeave() {
+        switch JSONFile.read(LeaveRecord.self, at: leaveFile) {
+        case .absent: leave = nil; leaveNotKnown = false
+        case .value(let record): leave = record; leaveNotKnown = false
+        case .notKnown: leaveNotKnown = true
+        }
+        refreshSettings()
+    }
+
+    /// The confirmed press: recorded first, with the adopted Briglia's path, then Off, decided on what the starter
+    /// observes from now on.
+    private func beginLeave() {
+        guard leave == nil, !leaveNotKnown, let adoption = snapshot?.adoption else { return }
+        let now = Date()
+        let record = LeaveRecord(phase: .stopping, started: now, phaseAt: now, executable: adoption.executable, dataRoot: adoption.dataRoot)
+        guard JSONFile.write(record, to: leaveFile) else { question = Questions.leaveNotSaved(l); return }
+        leave = record
+        leaveNotSaved = false
+        leaveObserveAfresh()
+        refreshSettings()
+        advanceLeave()
+    }
+
+    /// [Try again]: Off may be asked once more (saved first), on what the starter observes from now on.
+    private func leaveTryAgain() {
+        leaveNotSaved = false
+        guard var record = leave else { return }
+        if record.phase == .stopping, record.offAsked {
+            record.offAsked = false
+            guard JSONFile.write(record, to: leaveFile) else { leaveNotSaved = true; return }
+            leave = record
+        }
+        leaveObserveAfresh()
+        advanceLeave()
+    }
+
+    /// One step, when its time has come. Called on every poll, and after each answer.
+    func advanceLeave() {
+        guard var record = leave, !leaveNotKnown, !leaveNotSaved else { return }
+        switch record.phase {
+        case .stopping:
+            // Nothing is decided on an observation from before the leave (or [Try again]): the starter is asked
+            // afresh on every poll, and its next pass answers.
+            guard leaveSnapshotFresh else { return }
+            if LeaveRules.offSettled(snapshot, leave: record) { return moveLeave(to: .unregistering) }
+            // Off is asked for once, the normal way: saved as asked first, so that a quit app does not ask again by
+            // itself. Not while a Stop is under way, or a question is open.
+            guard !record.offAsked, !leaveStopInFlight, question == nil, snapshot?.pending?.kind != "stop" else { return }
+            // Off is asked only of the leave's own installation: never of another one adopted meanwhile.
+            guard leaveInstallationMatches else { return }
+            guard leaveOffNoted() else { return }
+            let owner = snapshot?.owner
+            if owner?.taskActive == true { question = Questions.busy(l, instance: owner?.instanceID); return }
+            sendStop(.stop(instance: owner?.instanceID, confirmed: false), instance: owner?.instanceID)
+        case .unregistering:
+            unregisterForLeave()
+        case .verifying:
+            verifyLeave()
+        case .done, .failed:
+            break
+        }
+    }
+
+    /// The next phase is saved before it is acted on; a phase that cannot be saved stops the leave where it is.
+    private func moveLeave(to phase: LeaveRecord.Phase, left: [String] = [], unregisterUnconfirmed: Bool? = nil) {
+        guard var record = leave else { return }
+        record.phase = phase
+        record.phaseAt = Date()
+        record.left = left
+        if let unregisterUnconfirmed { record.unregisterUnconfirmed = unregisterUnconfirmed }
+        guard JSONFile.write(record, to: leaveFile) else { leaveNotSaved = true; return }
+        leave = record
+        refreshSettings()
+        if (phase == .done || phase == .failed), question == nil { showLeaveResult() }
+        advanceLeave()
+    }
+
+    /// Unregistering, bounded: an answer that does not come within the bound counts as unconfirmed, and verification
+    /// looks at what is actually there.
+    private func unregisterForLeave() {
+        if let started = leaveUnregisterStarted {
+            if Date().timeIntervalSince(started) >= leaveVerifyBound {
+                leaveUnregisterStarted = nil
+                moveLeave(to: .verifying, unregisterUnconfirmed: true)
+            }
+            return
+        }
+        let began = Date()
+        leaveUnregisterStarted = began
+        let done: (Bool) -> Void = { [weak self] ok in
+            // An answer to an unregister already given up on changes nothing. One that comes before the next poll gives
+            // up on it is a real answer, and is taken.
+            guard let self, self.leaveUnregisterStarted == began else { return }
+            self.leaveUnregisterStarted = nil
+            // Whatever macOS answered, verification looks at what is actually there and names what is left.
+            if self.leave?.phase == .unregistering { self.moveLeave(to: .verifying, unregisterUnconfirmed: !ok) }
+        }
+        unregister(done)
+    }
+
+    private func unregister(_ done: @escaping (Bool) -> Void) {
+        if let made = outside.unregister { return made(done) }
+        // Only the app itself reaches launchd.
+        guard live else { return done(false) }
+        reached.insert("launchd")
+        agent.unregister { error in DispatchQueue.main.async { done(error == nil) } }
+    }
+
+    /// One look at a time, each bounded: a look that does not come back within the bound counts as "could not tell"
+    /// for all three, and the leave says so with [Check again].
+    private func verifyLeave() {
+        guard let record = leave, record.phase == .verifying else { return }
+        if let started = leaveVerifyStarted {
+            if Date().timeIntervalSince(started) >= leaveVerifyBound {
+                leaveVerifyStarted = nil
+                moveLeave(to: .failed, left: ["label?", "starter?", "briglia?"] + (record.unregisterUnconfirmed ? ["unregister"] : []))
+            }
+            return
+        }
+        let began = Date()
+        leaveVerifyStarted = began
+        // Only the app itself looks at launchd and the process table; a model without stand-ins learns nothing ("not known").
+        let checks: LeaveChecks
+        if let made = outside.leaveChecks { checks = made }
+        else if live { reached.insert("processes"); checks = LeaveRules.live(executable: record.executable) }
+        else { checks = LeaveChecks(labelLoaded: { nil }, starterRunning: { nil }, brigliaRunning: { nil }) }
+        DispatchQueue.global().async { [weak self] in
+            let label = checks.labelLoaded(), starter = checks.starterRunning(), briglia = checks.brigliaRunning()
+            DispatchQueue.main.async { [weak self] in
+                // A look already given up on changes nothing. One that comes before the next poll gives up on it is a
+                // real answer, and is taken.
+                guard let self, self.leaveVerifyStarted == began else { return }
+                self.leaveVerifyStarted = nil
+                guard let now = self.leave, now.phase == .verifying, now.phaseAt == record.phaseAt else { return }
+                let left = LeaveRules.left(label: label, starter: starter, briglia: briglia)
+                if left.isEmpty { self.moveLeave(to: .done) }
+                else if Date().timeIntervalSince(now.phaseAt) >= self.leaveVerifyBound {
+                    self.moveLeave(to: .failed, left: left + (now.unregisterUnconfirmed ? ["unregister"] : []))
+                }
+            }
+        }
+    }
+
+    private func showLeaveResult() {
+        guard let leave else { return }
+        switch leave.phase {
+        case .done: question = Questions.leaveDone(l, path: leave.executable)
+        case .failed: question = Questions.leaveLeft(l, left: leave.left)
+        default: break
+        }
+    }
+
+    /// Only while Off is still being asked for: nothing has been unregistered yet.
+    private func cancelLeave() {
+        guard leave?.phase == .stopping else { return }
+        guard removeLeaveFile() else { leaveNotSaved = true; return }
+        leave = nil
+        leaveNotSaved = false
+        refreshSettings()
+    }
+
+    /// A finished leave is forgotten: first setup is due again (from adoption; the terms stay accepted), and only once
+    /// that is saved does the record go. A step that fails keeps the leave on screen, with its actions, to try again;
+    /// a launch that finds the record finishes it again.
+    @discardableResult
+    private func finishLeave() -> Bool {
+        guard leave?.phase == .done || leave?.phase == .failed else { return false }
+        let wasCompleted = onboarding.setupCompleted
+        onboarding.setupCompleted = false
+        guard save() else {
+            onboarding.setupCompleted = wasCompleted
+            leaveNotSaved = true
+            if question == nil { question = Questions.leaveNotFinished(l) }
+            return false
+        }
+        guard removeLeaveFile() else {
+            leaveNotSaved = true
+            if question == nil { question = Questions.leaveNotFinished(l) }
+            return false
+        }
+        leave = nil
+        leaveNotSaved = false
+        if onboarding.termsAccepted >= Onboarding.termsVersion { setup = .fullAccess(found: .looking, understood: false) }
+        refreshSettings()
+        return true
+    }
+
+    private func removeLeaveFile() -> Bool { unlink(leaveFile.path) == 0 || errno == ENOENT }
+
+    /// [Register again] (§4.2): one registration by hand, then the status as macOS reports it. A user who turned
+    /// the item off in System Settings sees `.requiresApproval` instead, and only ever "Open Login Items".
+    func registerAgain() {
+        refreshBackground()
+        guard background == .notRegistered else { return }
+        // Only the app itself (no stand-in for the background item) reaches launchd.
+        if let register = outside.register { register() }
+        else if live { reached.insert("launchd"); do { try agent.register() } catch { notice = "background item: \(error.localizedDescription)" } }
+        refreshBackground()
+    }
+
+    /// A nil answer is the secondary button, including [Later] and [Quit].
+    public func answer(_ action: Action?) {
+        let asked = question
+        question = nil
+        guard let action else {
+            // [Later] on the update notice hides it until a later check.
+            if case .installUpdate(_, let serial)? = asked?.action { updateLater(serial: serial) }
+            if asked?.action == .openAgain { quitApp() }
+            return
+        }
+        switch action {
+        case .start:
+            // "Turn on": the consent, then the start itself.
+            withConsent(kind: "start") { [weak self] in self?.start() }
+        case .move(let instance):
+            withConsent(kind: "move") { [weak self] in self?.ask(.beginMove(instance: instance, whenIdle: false), kind: "move", instance: instance) }
+        default:
+            _ = asked
+            perform(action)
+        }
+    }
+
+    /// A press of On (plan §21.2.3): until the install is established, the prompt comes first.
+    private func pressOn() {
+        if snapshot?.adoption?.hostedEstablished == true { return start() }
+        question = Questions.firstStart(l)
+    }
+
+    private func start() { ask(.start, kind: "start", instance: nil) }
+
+    // MARK: opening things
+
+    /// A lab build refuses every opening (see `Outside`); a test may ask for the same refusal.
+    private var refusesOpenings: Bool { Flavor.isLab || outside.lab }
+    /// Told of every opening the model refused (a lab build's script writes it into its log).
+    public var refusedOpening: ((Opening) -> Void)?
+
+    /// Whether this opening is refused here; a refusal is reported.
+    private func refuses(_ opening: Opening) -> Bool {
+        guard Outside.mayOpen(opening, lab: refusesOpenings) else {
+            refusedOpening?(opening)
+            return true
+        }
+        return false
+    }
+
+    /// Everything the app opens outside itself: System Settings, the browser, Terminal, Finder.
+    @discardableResult
+    func open(_ opening: Opening, launched: ((Bool) -> Void)? = nil) -> Bool {
+        if refuses(opening) { return false }
+        if let made = outside.workspace {
+            let opened = made(opening)
+            if opened, let launched, let reply = outside.applicationReply { reply(launched) }
+            else { launched?(opened) }
+            return opened
+        }
+        reached.insert("workspace")
+        return Outside.bySystem(opening, launched: launched)
+    }
+
+    private func quitApp() {
+        if let quit = outside.quit { quit() } else if live { reached.insert("quit"); NSApp.terminate(nil) }
+    }
+
+    func open(_ url: String) { if let u = URL(string: url) { open(.link(u)) } }
+
+    /// The starter's log. A model made outside the app names one in its own private folder: nothing of the app's real
+    /// support folder is looked at.
+    var starterLog: URL { AppModel.starterLog(live: live, home: home, support: supportFolder) }
+
+    static func starterLog(live: Bool, home: URL, support: URL) -> URL {
+        live ? HostPaths.standard(home: home).starterLog
+             : support.appendingPathComponent("logs", isDirectory: true).appendingPathComponent("starter.log", isDirectory: false)
+    }
+
+    public func showLog() {
+        open(.reveal(starterLog))
+    }
+
+    /// The browser menu: the running Briglia's own link, or `briglia menu` in a Terminal window when it is off.
+    public func openFullSettings() {
+        guard let adoption = snapshot?.adoption else { return }
+        if snapshot?.owner != nil {
+            let socket = DataRoot(adoption.dataRoot).socket
+            let opened: (URL?) -> Void = { [weak self] link in
+                guard let self else { return }
+                if let link, self.open(.link(link)) { return }
+                if self.question == nil { self.question = Questions.couldNotOpen(self.l) }
+            }
+            if let made = outside.menuLink { opened(made()); return }
+            reached.insert("briglia")
+            DispatchQueue.global().async {
+                let link = MenuLink.ask(on: socket)
+                DispatchQueue.main.async { opened(link) }
+            }
+            return
+        }
+        let script = FileManager.default.temporaryDirectory.appendingPathComponent("Briglia settings.command")
+        // A lab build writes no script either: run by Terminal, it would start the CLI outside the lab's own roots.
+        if refuses(.terminal(script)) { return }
+        let quoted = "'" + adoption.executable.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        try? "#!/bin/zsh\nexec \(quoted) menu\n".write(to: script, atomically: true, encoding: .utf8)
+        chmod(script.path, 0o700)
+        open(.terminal(script))
+    }
+
+    // MARK: settings that go through the CLI (`setup-api apply`, the secret on stdin only)
+
+    func cliEnvironment() -> [String: String] {
+        var env = ["HOME": home.path, "USER": NSUserName(), "LOGNAME": NSUserName(), "TMPDIR": NSTemporaryDirectory(),
+                   "LANG": "en_US.UTF-8", "PATH": ToolFolders.systemFolders.joined(separator: ":"), "BRIGLIA_HOST": Flavor.hostContract]
+        for (k, v) in Flavor.privateRoots(home: home) { env[k] = v }
+        return env
+    }
+
+    /// The CLI's answer when a call was not started because its process was not the code the call is pinned to: nothing
+    /// was sent (B3a round 3, finding 4).
+    static let notThatCLI: [String: Any] = ["ok": false, "schema": 2,
+                                            "error": ["code": "cli_changed", "message": "Briglia changed meanwhile; nothing was sent."]]
+
+    /// Runs `setup-api apply` (or another `setup-api` operation) with the request on stdin. The answer is the parsed object, or nil.
+    /// With a `pin`, the process is started suspended and its code (its CDHash, read from its image before it has run one
+    /// instruction, and only when that image is the adopted file itself) is learned, or must be the pinned one; a process
+    /// of other code is ended unrun and never sees the request: the answer is then `notThatCLI` (B3a round 3, finding 4;
+    /// round 4, finding 2).
+    func apply(_ body: [String: Any], operation: String = "apply", limit: Double = 60, pin: CodePin? = nil,
+               then: @escaping ([String: Any]?) -> Void) {
+        // A launcher can pass the image check and hand the request on. Check the answer too when the learning
+        // read promised it. A save may already have taken effect, so it cannot be called a refusal.
+        let answered: ([String: Any]?) -> Void = { reply in
+            // A lost save reply still needs the ordinary lookup by request id.
+            guard let reply, let pin, pin.checkResponder else { return then(reply) }
+            guard let code = CodePin.responder(in: reply), code == pin.cdhash else {
+                if operation == "probe" { return then(Self.notThatCLI) }
+                return then(["ok": false, "error": ["code": "uncertain"]])
+            }
+            then(reply)
+        }
+        if let made = outside.cli {
+            if let pin, !pin.admits(outside.cliCode?() ?? nil) { return then(Self.notThatCLI) }
+            return made(body, operation, answered)
+        }
+        reached.insert("cli")
+        guard let executable = snapshot?.adoption?.executable, Finder.pathProblem(executable, home: home) == nil,
+              let input = try? JSONSerialization.data(withJSONObject: body) else { return then(nil) }
+        let env = cliEnvironment()
+        DispatchQueue.global().async {
+            var refused = false
+            let result: (status: Int32, output: Data)?
+            if let pin {
+                result = Spawn.captureChecked(executable: executable, arguments: ["setup-api", operation], environment: env, input: input,
+                                              limit: limit) { image in
+                    // Only the code of the adopted file itself counts (round 4, finding 2), never a launcher's interpreter.
+                    let admitted = pin.admits(Spawn.cdhash(of: image, runningFile: executable))
+                    refused = !admitted
+                    return admitted
+                }
+            } else {
+                result = Spawn.capture(executable: executable, arguments: ["setup-api", operation], environment: env, input: input, limit: limit)
+            }
+            if refused { return DispatchQueue.main.async { then(Self.notThatCLI) } }
+            let object = result.flatMap { (try? JSONSerialization.jsonObject(with: $0.output)) as? [String: Any] }
+            DispatchQueue.main.async { answered(object) }
+        }
+    }
+
+    /// One `setup-api` call answered before this returns, bounded by `limit`: only for the app's last moments (quitting).
+    func applyNow(_ body: [String: Any], operation: String, limit: Double = 5) -> [String: Any]? {
+        if let made = outside.cliNow { return made(body, operation) }
+        reached.insert("cli")
+        guard let executable = snapshot?.adoption?.executable, Finder.pathProblem(executable, home: home) == nil,
+              let input = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+        let result = Spawn.capture(executable: executable, arguments: ["setup-api", operation], environment: cliEnvironment(), input: input, limit: limit)
+        return result.flatMap { (try? JSONSerialization.jsonObject(with: $0.output)) as? [String: Any] }
+    }
+
+    public func setKeepAwake(_ on: Bool) {
+        guard !keepAwakeSaving else { return }
+        let before = settings.keepAwake
+        keepAwakeSaving = true
+        settings.keepAwake = on
+        // The switch shows what is being saved; power management and the last screen go by the confirmed choice only.
+        keepAwakeProposed = on
+        savingProblem = nil
+        if case .permissions(var p) = setup { p.keepAwake = on; p.keepAwakeState = "checking"; p.problem = nil; setup = .permissions(p) }
+        apply(["keep_awake": ["enabled": on]]) { [weak self] answer in
+            guard let self else { return }
+            self.keepAwakeSaving = false
+            self.keepAwakeProposed = nil
+            if answer?["ok"] as? Bool == true {
+                // Saved: this is the confirmed choice now, also before the next snapshot repeats it. Without the
+                // starter's snapshot there is no adopted Briglia to check against, and nothing is confirmed.
+                if self.snapshot?.adoption != nil {
+                    self.setupKeepAwake = on
+                    self.keepAwakeConfirmedAt = Date()
+                }
+                self.updateSetupAssertion()
+                self.request(.sessionEnded(id: "settings"))
+            } else {
+                // Not saved (also: nothing adopted yet). The switch goes back to what is stored, and the screen says so.
+                self.settings.keepAwake = before
+                self.savingProblem = "could_not_save"
+                self.keepAwakeNotSavedUntil = Date().addingTimeInterval(10)
+                self.settings.keepAwakeState = "not_saved"
+            }
+        }
+    }
+
+    /// The key is checked with the CLI's own AgentMail probe first: `apply` would save a key
+    /// AgentMail refuses. `stillWanted` is asked after the check: an edit the user has left
+    /// (Skip, Cancel, another pane, the window closed) saves nothing. From `committing` on, the
+    /// save itself runs and can no longer be withdrawn. A first key is a change the running
+    /// assistant takes at its next idle point; the CLI says which happened, and the window repeats it.
+    private func saveAgentMail(key: String, stillWanted: @escaping () -> Bool, committing: @escaping () -> Void, then: @escaping (String) -> Void) {
+        apply(["kind": "agentmail", "api_key": key], operation: "probe", limit: 45) { [weak self] probe in
+            guard let self, let probe else { return then("failed") }
+            guard probe["ok"] as? Bool == true else { return then(probe["reason_code"] as? String == "refused" ? "rejected" : "failed") }
+            guard stillWanted() else { return then("cancelled") }
+            committing()
+            self.apply(["email_calendar": ["provider": "agentmail", "api_key": key, "install_cli": true], "accept_pending": true], limit: 600) { [weak self] answer in
+                self?.request(.sessionEnded(id: "settings"))
+                guard let answer, answer["ok"] as? Bool == true else { return then("failed") }
+                // Two facts, both kept. The CLI checks the key once more as it saves: if AgentMail could not be
+                // reached then, the key is saved all the same and the CLI says so. And a running assistant
+                // may take the change only at its next idle point.
+                let warnings = answer["warnings"] as? [String] ?? []
+                let unchecked = warnings.contains(where: { $0.hasPrefix("agentmail: could not") })
+                let pending = answer["state"] as? String == "pending"
+                then(unchecked ? (pending ? "saved_unchecked_idle" : "saved_unchecked") : (pending ? "saved_idle" : "saved_now"))
+            }
+        }
+    }
+
+    // MARK: the Settings window
+
+    private func refreshSettings() {
+        settings.name = name
+        settings.appVersion = Flavor.releaseSequence == 0 ? Flavor.build : Flavor.releaseVersion
+        settings.update = updateNotice
+        settings.updateChecking = updateChecking
+        settings.updateInstalling = installing
+        settings.updateReopening = reopening
+        settings.updateCouldNotCheck = updateCheckFailed
+        let offered = updateOffered()
+        settings.updateOffered = offered?.version
+        settings.updateDigest = offered?.digest
+        settings.leaving = leaveNotKnown ? "not_known" : leave?.phase.rawValue
+        settings.canLeave = leave == nil && !leaveNotKnown && snapshot?.adoption != nil
+        guard let s = snapshot else { return }
+        let owner = s.owner
+        settings.version = s.adoption?.cliVersion
+        settings.laptop = laptop
+        if keepAwakeSaving {
+            // The switch shows the choice being saved until the CLI has answered.
+        } else if let owner {
+            let wanted = owner.keepAwakeWanted
+            if let wanted { settings.keepAwake = wanted }
+            settings.keepAwakeState = wanted == nil ? "could_not_check" : wanted == false ? "off" : (owner.keepAwakeConfirmed == "yes" && owner.keepAwakeHeld ? "working"
+                : (owner.keepAwakeConfirmed == "no" ? "failed" : "could_not_check"))
+        } else if let saved = s.stored?.keepAwake {
+            settings.keepAwake = saved
+            settings.keepAwakeState = saved ? "starts_when_on" : "off"
+        }
+        if Date() < keepAwakeNotSavedUntil { settings.keepAwakeState = "not_saved" }
+        let email = owner?.email ?? s.stored?.email
+        if !settings.agentMail.editing {
+            settings.agentMail.known = email != nil
+            settings.agentMail.last4 = email?.last4
+            settings.agentMail.inbox = email?.inbox
+        }
+        settings.agentMail.assistantOn = owner != nil
+        settings.background = background
+        settings.toolFolders = s.toolFolders
+        settings.toolFoldersChanged = s.toolFoldersChanged
+        settings.canRestart = s.ownerIsOwnChild
+        if let probe { settings.access = probe.state; settings.unavailable = probe.unavailable }
+        settings.documents = documentsShown
+    }
+
+    public func settings(_ event: SettingsEvent) {
+        guard !placing else { return }
+        switch event {
+        case .checkForUpdates:
+            checkForUpdates()
+        case .installUpdate(let digest):
+            // The release Settings showed, if it is still the one offered.
+            if updateOffered()?.digest == digest { installUpdate(digest) }
+        case .pane(let pane):
+            if pane != .keys { leaveAgentMailEdit() }
+            settings.pane = pane
+            if pane == .providers { loadProviders() }
+            if pane == .permissions {
+                request(.probeAccess) { [weak self] r in self?.probe = r?.probe; self?.refreshSettings() }
+                refreshDocuments()
+            }
+        case .closed:
+            leaveAgentMailEdit()
+            // A sign-in on the sheet is cancelled by its owner as the window goes (plan §21.5.2), also while it starts or
+            // finishes (B3b round 2, note): only a provider save in flight keeps the sheet, to show its outcome.
+            if let sheet = settings.providers.sheet {
+                let signingIn = sheet.signIn.attempt != 0 && ["starting", "waiting", "finishing", "cancelling"].contains(sheet.signIn.phase ?? "")
+                let saving = ["checking", "saving", "looking"].contains(sheet.status ?? "")
+                if signingIn || !saving { abandonSignIn() }
+                if !saving { settings.providers.sheet = nil }
+            }
+        case .provider(let event):
+            provider(event)
+        case .opened:
+            // The Settings window came back: what the providers pane shows is read again, and no change is offered on
+            // the list it still shows until that read answers (round 2, finding 1).
+            if settings.pane == .providers { loadProviders() }
+        case .keepAwake(let on): setKeepAwake(on)
+        case .language(let code): lang = code; onboarding.language = code.rawValue; save()
+        case .agentMailEdit:
+            guard !mailBusy else { return }
+            mailEdit += 1
+            settings.agentMail.editing = true; settings.agentMail.key = ""; settings.agentMail.status = nil
+        case .agentMailKey(let key):
+            guard !mailBusy else { return }
+            settings.agentMail.key = String(key.prefix(200))
+        case .agentMailCancel:
+            leaveAgentMailEdit()
+        case .agentMailSave:
+            guard settings.agentMail.editing, settings.agentMail.status != "checking", !mailBusy else { return }
+            let key = settings.agentMail.key
+            let edit = mailEdit
+            settings.agentMail.status = "checking"
+            saveAgentMail(key: key,
+                          stillWanted: { [weak self] in self?.mailEdit == edit && self?.settings.agentMail.editing == true },
+                          committing: { [weak self] in self?.settings.agentMail.status = "saving" }) { [weak self] status in
+                guard let self else { return }
+                let left = self.mailLeftWhileSaving
+                self.mailLeftWhileSaving = false
+                if status.hasPrefix("saved") {
+                    // The save ran: it is said, whatever the user looks at now.
+                    self.mailEdit += 1
+                    self.settings.agentMail.editing = false; self.settings.agentMail.key = ""; self.settings.agentMail.status = status
+                } else if left {
+                    // The pane or the window was left while the save ran, and it failed: the key does not stay behind.
+                    self.mailEdit += 1
+                    self.settings.agentMail.editing = false; self.settings.agentMail.key = ""; self.settings.agentMail.status = status
+                } else if self.mailEdit == edit, status != "cancelled" {
+                    self.settings.agentMail.status = status
+                }
+            }
+        case .agentMailRemove:
+            guard !mailBusy, !settings.agentMail.editing else { return }
+            settings.agentMail.status = "removing"
+            apply(["email_calendar": ["provider": "none", "remove_credentials": true], "accept_pending": true]) { [weak self] answer in
+                // A running assistant may take the removal only at its next idle point: then the old inbox is still in use, and that is what is said.
+                let ok = answer?["ok"] as? Bool == true
+                self?.settings.agentMail.status = !ok ? "failed" : (answer?["state"] as? String == "pending" ? "removed_idle" : "removed")
+                self?.request(.sessionEnded(id: "settings"))
+            }
+        case .openAgentMail: open("https://agentmail.to")
+        case .openPrivacySettings: perform(.giveAccess)
+        case .openLoginItems: perform(.openLoginItems)
+        case .allowDocuments: perform(.allowDocuments)
+        case .openDocumentsSettings: perform(.openDocumentsSettings)
+        case .readShell:
+            request(.readShellPath) { [weak self] r in
+                // "Read" is said only when the reading was stored.
+                self?.settings.shellResult = r?.code == "ok" ? (r?.shellResult ?? "failed") : (r?.refusal == "could_not_save" ? "not_saved" : "failed")
+            }
+        case .restart:
+            if let instance = snapshot?.owner?.instanceID { request(.beginRestart(instance: instance, whenIdle: true)) }
+        case .openFullSettings: openFullSettings()
+        case .showLog: showLog()
+        case .stopUsingApp: askStopUsingApp()
+        }
+    }
+
+    /// The save itself runs (or a removal): it can no longer be withdrawn, and nothing else is begun meanwhile.
+    private var mailBusy: Bool { settings.agentMail.status == "saving" || settings.agentMail.status == "removing" }
+
+    /// Cancel, another pane, the window closed: an unsubmitted key does not stay in the model, and a
+    /// check still under way saves nothing when it returns.
+    private func leaveAgentMailEdit() {
+        guard !mailBusy else {
+            if settings.agentMail.status == "saving" { mailLeftWhileSaving = true }
+            return
+        }
+        mailEdit += 1
+        if settings.agentMail.editing || !settings.agentMail.key.isEmpty {
+            settings.agentMail.editing = false; settings.agentMail.key = ""; settings.agentMail.status = nil
+        }
+    }
+
+    // MARK: setup (Beta A: adoption only)
+
+    public var setupSteps: Int { 5 }
+    public var setupStep: Int {
+        switch setup {
+        case .welcome: return 0
+        case .fullAccess, .reinstall, .installing: return 1
+        case .permissions: return 2
+        case .email, .move: return 3
+        case .done: return 4
+        }
+    }
+
+    /// D1: files only, then `briglia --version`, which writes nothing and probes no tool.
+    private func copyText(_ text: String) {
+        if let made = outside.copyText { return made(text) }
+        reached.insert("pasteboard")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    /// The install the evidence of §18 N2 was taken for: the only one adopted after interference (B2a round 2, finding 2).
+    var verifiedCLI: InstalledFingerprint?
+    /// The number of the latest install run (Beta B design §2.4): a step or ending of an earlier run changes nothing.
+    var installRun = 0
+    /// The tools' child this app started (ended at a normal quit; plan §21.7, B2b round 1, note 9), and the start under
+    /// way, whose child a quit ends even before the window knows it (round 2, note).
+    private var toolsChild: SetupChildHandle?
+    private var toolsLaunch: ToolsLaunch?
+    private var toolsQuitting = false
+    /// The look at the warning's file for owed tools, at most every 5 s in the app itself.
+    private var toolsRecoveryCheckedAt = Date.distantPast
+    /// The install D1 found and the consent shows (its bundle-check runs after the consent).
+    private var foundCLI: String?
+    /// The tools' start is under way, its waits for a writer included: the next screen waits for its decision.
+    private(set) var toolsStarting = false
+    private var toolsTries = 0
+    private var toolsRecoveryLooked = false
+    private var freeSpaceLooking = false
+    /// A save of the current acceptance succeeded in this launch (see `warningLasting`).
+    private var acceptanceLasting = false
+    /// The app looks at most every 5 s (the system's figure counts purgeable space, which takes a moment to compute).
+    private var freeSpaceLookedAt = Date.distantPast
+    /// The setup tools asked for after the install (nil: not asked): `starting`; `waiting` (another install holds the
+    /// placement lock); `running`; `ready`; `failed` (marked, a tool failed; or no answer); `marker_failed` (the CLI could
+    /// not record the setup layer as wanted); `not_started`; `handed_over` (a later launch found the install changed).
+    @Published var toolsSetup: String?
+
+    /// The starter's adoption counts for setup only when, after interference, it is the install the evidence was taken
+    /// for: adopted by this app's own request in the current attempt, and the starter's record names that very path (B2a
+    /// round 3, finding 4). Without evidence, any adoption counts, as before.
+    var adoptionCounts: Bool {
+        guard let adoption = snapshot?.adoption else { return false }
+        guard let bound = verifiedCLI else { return true }
+        return adoptedPath == bound.binary && adoption.executable == bound.binary
+    }
+
+    /// Every adoption attempt still on its way is given up (its answers do nothing).
+    private func newAdoptAttempt() {
+        adoptGeneration += 1
+        adopting = false
+        adoptedPath = nil
+    }
+
+    /// The temporary folder by its real path (`/var` is a link to `/private/var`).
+    static func realTemporaryDirectory() -> URL {
+        let tmp = FileManager.default.temporaryDirectory
+        guard let real = realpath(tmp.path, nil) else { return tmp }
+        defer { free(real) }
+        return URL(fileURLWithPath: String(cString: real), isDirectory: true)
+    }
+
+    /// Where the app's own install of the CLI keeps its journal: the app's real support folder only for the app itself.
+    var installPaths: HostPaths { live ? HostPaths.standard(home: home) : HostPaths(support: supportFolder.appendingPathComponent("host")) }
+
+    /// [Check again] on the reinstall screen (§3.5): Beta A's discovery again; a healthy install goes on to its adoption.
+    /// After interference in the app's own install (this screen's reason, or its journal abandoned), only with the
+    /// evidence of one release: the binary and every bundle file are, file by file, the authenticated archive of the
+    /// version it reports (§18 N2). Otherwise the screen stays, with what differs in its details.
+    private func checkReinstalled() {
+        guard case .reinstall(let shown) = setup else { return }
+        let places = Finder.fixedPlaces(home: home)
+        let env = cliEnvironment()
+        let home = self.home
+        let find = outside.findBriglia
+        let paths = installPaths
+        let byReason = shown.reason == .interference
+        let verify = outside.verifyInstall ?? { candidate in
+            await CLIInstaller.production(paths: paths, home: home).evidence(binary: candidate.path, version: candidate.version ?? "")
+        }
+        verifiedCLI = nil
+        newAdoptAttempt()
+        Task.detached {
+            // The journal is read here, off the window's thread, and never waits on anything but a plain file (B2a round 2,
+            // finding 7).
+            let needsEvidence = byReason || CLIInstaller.needsEvidence(paths, home: home)
+            let found = find?() ?? Finder.find(places: places, home: home, minimumVersion: CLIRelease.minimumVersion, environment: env)
+            let good = found.first(where: { $0.rejected == nil && !$0.tooOld })
+            var evidence: InstalledEvidence?
+            if let good, needsEvidence { evidence = await verify(good) }
+            // A binary that does not answer is still broken (§3.5); its bundle-check, when it answers, waits for the
+            // second consent (B2b round 2, note).
+            let broken = needsEvidence ? nil : Self.brokenAfterD1(found)
+            await MainActor.run {
+                guard case .reinstall(var r) = self.setup, r.checking else { return }
+                if let broken {
+                    r.checking = false; r.stillBroken = true; r.details = broken; self.setup = .reinstall(r)
+                    return
+                }
+                self.foundCLI = good?.path
+                switch (good, evidence) {
+                case (.some(let g), .none):
+                    self.setup = .fullAccess(found: .installed(version: g.version ?? ""), understood: false)
+                case (.some(let g), .some(.oneRelease(_, let fingerprint))):
+                    // Adopted later only as exactly this install (B2a round 2, finding 2).
+                    self.verifiedCLI = fingerprint
+                    self.setup = .fullAccess(found: .installed(version: g.version ?? ""), understood: false)
+                case (_, .some(.differs(let what))):
+                    r.checking = false; r.stillBroken = true; r.details = what; self.setup = .reinstall(r)
+                case (_, .some(.notKnown(let why))):
+                    r.checking = false; r.stillBroken = true; r.details = [why]; self.setup = .reinstall(r)
+                default:
+                    r.checking = false; r.stillBroken = true; self.setup = .reinstall(r)
+                }
+            }
+        }
+    }
+
+    /// The broken state of §3.5 that D1 itself tells (B2b round 1, note 5): with none to take and none too old, a binary
+    /// that does not answer `--version` at all. nil: not broken this way (the details otherwise).
+    nonisolated static func brokenAfterD1(_ found: [Finder.Candidate]) -> [String]? {
+        if found.contains(where: { ($0.rejected == nil && !$0.tooOld) || $0.tooOld }) { return nil }
+        if let mute = found.first(where: { $0.rejected == "no_version" }) { return ["\(mute.path) did not answer"] }
+        return nil
+    }
+
+    /// The broken state only the install's own `bundle-check` tells, looked at after the second consent (B2b round 2,
+    /// note): it fails, or does not answer. nil: not broken this way.
+    nonisolated static func brokenAfterConsent(_ path: String, bundleCheck: (String) -> Bool?) -> [String]? {
+        switch bundleCheck(path) {
+        case true?: return nil
+        case false?: return ["\(path): its bundle-check failed"]
+        case nil: return ["\(path): its bundle-check did not answer"]
+        }
+    }
+
+    private func lookForBriglia() {
+        let places = Finder.fixedPlaces(home: home)
+        let env = cliEnvironment()
+        let home = self.home
+        let paths = installPaths
+        let bound = verifiedCLI != nil
+        // A model made outside the app looks only through its stand-ins: no test ever runs a program it finds, or looks at
+        // the real home folder.
+        let find = outside.findBriglia
+        // A build for tests never offers the install (B2b round 1, note 7): it does not look at the real home folder.
+        let clean: () -> CleanCheck.Result = refusesInstall ? { .notKnown("a test build of this app does not install Briglia") }
+            : outside.cleanCheck ?? { CleanCheck.look(home: home) }
+        let free = freeSpace
+        DispatchQueue.global().async {
+            // The resume rule (§2.6): an install of this app's own that did not finish is carried on or undone (§3.5).
+            let record: InstallJournalFile.State = bound ? .nothing : InstallJournalFile.state(paths, home: home)
+            // After interference in the app's own install, only an install with the evidence of one release is adopted:
+            // without it, the friendly screen asks for it (§18 N2).
+            let needsEvidence = record != .unfinished && !bound && CLIInstaller.needsEvidence(paths, home: home)
+            let found = needsEvidence || record == .unfinished ? [] : (find?() ?? Finder.find(places: places, home: home, minimumVersion: "0.2.76", environment: env))
+            // Nothing found: only a Mac with no trace of Briglia is installed on (§3.1, §18 N1).
+            let check: CleanCheck.Result? = record == .nothing && !needsEvidence && found.isEmpty ? clean() : nil
+            let space = check == .clean ? free() : nil
+            let broken = Self.brokenAfterD1(found)
+            DispatchQueue.main.async {
+                guard case .fullAccess(_, let understood) = self.setup else { return }
+                if record == .unfinished {
+                    // Carried on or undone only once the current warning is accepted and saved (B2b round 1, finding 1).
+                    self.setup = self.warningLasting() ? .installing(.init(problem: "interrupted"))
+                                                   : .fullAccess(found: .resume(problem: nil), understood: understood)
+                    return
+                }
+                if needsEvidence {
+                    self.setup = .reinstall(.init(command: ReinstallCommand.line, reason: .interference))
+                    return
+                }
+                if let broken {
+                    // A binary that does not answer, or whose bundle-check fails: the friendly screen (§3.5).
+                    self.setup = .reinstall(.init(command: ReinstallCommand.line, reason: .broken, details: broken))
+                    return
+                }
+                let result: SetupScreen.Found
+                if let good = found.first(where: { $0.rejected == nil && !$0.tooOld }) {
+                    self.foundCLI = good.path
+                    result = .installed(version: good.version ?? "")
+                }
+                else if let old = found.first(where: { $0.tooOld }) { result = .tooOld(version: old.version ?? "") }
+                else if let bad = found.first { result = .unmanageable(path: bad.path, reason: bad.rejected ?? "") }
+                else {
+                    switch check ?? .notKnown("not looked at") {
+                    case .clean: result = .install(toolsBytes: CLIRelease.setupToolsBytes, freeBytes: space)
+                    case .traces(let what):
+                        // Briglia, or its predecessor, left something here: never installed over (the friendly screen).
+                        self.setup = .reinstall(.init(command: ReinstallCommand.line, reason: .broken, details: what))
+                        return
+                    case .notKnown(let why):
+                        self.setup = .reinstall(.init(command: ReinstallCommand.line, reason: .broken, details: [why]))
+                        return
+                    }
+                }
+                self.setup = .fullAccess(found: result, understood: understood)
+            }
+        }
+    }
+
+    /// The adopted install's own `bundle-check`, run after the second consent (B2b round 2, note; before it only `--version`
+    /// runs): a failing or silent one goes to the friendly screen (§3.5), a passing one on to adoption. An install taken
+    /// with the evidence of one release (which compares every file) needs none.
+    private func checkFoundBundle(version: String) {
+        let proceed = { [weak self] in
+            guard let self else { return }
+            // The acceptance saved, or the consent again with what went wrong (B2b round 3, finding): nothing is adopted,
+            // and no owed tools are released, on an answer that was not saved.
+            guard self.recordWarning() else {
+                return self.setup = .fullAccess(found: .installed(version: version, problem: "could_not_save"), understood: true)
+            }
+            self.registerBackgroundItem()
+            self.newAdoptAttempt()
+            self.setup = self.permissionsScreen()
+            self.adoptWhenTheStarterAnswers(attempt: 0)
+        }
+        guard verifiedCLI == nil, let path = foundCLI else { return proceed() }
+        setup = .fullAccess(found: .looking, understood: true)
+        let env = cliEnvironment()
+        let bundleCheck = outside.bundleCheck ?? { Finder.bundleCheck($0, environment: env) }
+        DispatchQueue.global().async { [weak self] in
+            let broken = Self.brokenAfterConsent(path, bundleCheck: bundleCheck)
+            DispatchQueue.main.async {
+                guard let self, case .fullAccess(.looking, true) = self.setup else { return }
+                if let broken { return self.setup = .reinstall(.init(command: ReinstallCommand.line, reason: .broken, details: broken)) }
+                proceed()
+            }
+        }
+    }
+
+    /// The free space of the home folder's volume (nil: not known).
+    var freeSpace: () -> Int64? {
+        if let made = outside.freeBytes { return made }
+        let home = self.home
+        return { (try? home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage }
+    }
+
+    // MARK: installing the CLI on a clean Mac (Beta B design §2.4, §3.3, §3.5)
+
+    /// The current warning is accepted, and that acceptance is saved: read back from its file (B2b round 1, finding 1).
+    var warningSaved: Bool {
+        onboarding.warningAccepted >= Onboarding.warningVersion
+            && (JSONFile.read(Onboarding.self, at: onboardingFile).value?.warningAccepted ?? 0) >= Onboarding.warningVersion
+    }
+
+    /// The current warning accepted, and saved. When the save fails, nothing is taken as accepted (the poll, the install).
+    private func recordWarning() -> Bool {
+        let before = onboarding.warningAccepted
+        onboarding.warningAccepted = Onboarding.warningVersion
+        if save(), warningSaved { acceptanceLasting = true; return true }
+        onboarding.warningAccepted = before
+        return false
+    }
+
+    /// The current warning accepted and saved, and that save known to last: a save of the app's small file in this
+    /// launch succeeded, its folder flushed (B2b round 4). An acceptance only read from disk, perhaps left by a save whose
+    /// folder flush failed before the app was quit, is saved again first; until that succeeds, nothing that needs the
+    /// acceptance runs (an install, a Repair, the tools), and it is tried again later.
+    func warningLasting() -> Bool {
+        guard warningSaved else { return false }
+        if acceptanceLasting { return true }
+        guard save() else { return false }
+        acceptanceLasting = warningSaved
+        return acceptanceLasting
+    }
+
+    /// A build of the app for tests (the lab or the tester flavour) never installs Briglia, nor offers to (B2b round 1,
+    /// note 7): its private home folder is not there yet, and the real one is not its to install in.
+    var refusesInstall: Bool { Flavor.isLab || outside.lab }
+
+    /// One install run at a time; every step and ending belongs to its run. Nothing runs without the current warning
+    /// accepted and saved (B2b round 1, finding 1): the window goes back to the consent.
+    private func startInstall() {
+        guard case .installing(var i) = setup, !i.running else { return }
+        guard warningLasting(), !refusesInstall else {
+            setup = .fullAccess(found: .looking, understood: false)
+            return lookForBriglia()
+        }
+        installRun += 1
+        let run = installRun
+        i.running = true; i.problem = nil; i.details = []; i.step = nil; i.done = []
+        setup = .installing(i)
+        let paths = installPaths, home = self.home
+        let install: (_ progress: @escaping @Sendable (CLIInstallStep) -> Void) async -> CLIInstallOutcome
+        if refusesInstall {
+            install = { _ in .notKnown("a test build of this app does not install Briglia") }
+        } else if let made = outside.installCLI {
+            install = made
+        } else {
+            reached.insert("install")
+            install = { progress in await CLIInstaller.production(paths: paths, home: home).run(progress: progress) }
+        }
+        Task { [weak self] in
+            let outcome = await install { step in Task { @MainActor [weak self] in self?.installStep(step, run) } }
+            self?.installEnded(outcome, run)
+        }
+    }
+
+    private func installStep(_ step: CLIInstallStep, _ run: Int) {
+        guard run == installRun, case .installing(var i) = setup, i.running else { return }
+        let order: [CLIInstallStep] = [.downloading, .checking, .installing]
+        if let previous = i.step, previous != step {
+            let at = order.firstIndex(of: step) ?? 0, was = order.firstIndex(of: previous) ?? 0
+            if at < was {
+                // Back to an earlier step within the run (a superseded release fetched again): the steps from it on are
+                // not done (B2b round 1, note 8).
+                i.done.removeAll { (order.firstIndex(of: $0) ?? 0) >= at }
+            } else if !i.done.contains(previous) {
+                i.done.append(previous)
+            }
+        }
+        i.step = step
+        setup = .installing(i)
+    }
+
+    private func installEnded(_ outcome: CLIInstallOutcome, _ run: Int) {
+        guard run == installRun, case .installing(var i) = setup else { return }
+        i.running = false
+        switch outcome {
+        case .installed(let version, let sequence):
+            i.installed = true; i.step = nil; i.done = [.downloading, .checking, .installing]
+            setup = .installing(i)
+            // The tools carry on in the background (plan §21.7): asked for now, of the release just placed and checked,
+            // and of nothing else (B2b round 1, finding 2).
+            toolsTries = 0
+            startTools(PlacedRelease(version: version, sequence: sequence), fresh: true)
+            advanceAfterInstall(run)
+        case .writerBusy:
+            // Another program holds Briglia's install lock: this app waits, and tries again by itself.
+            i.problem = "writer_busy"
+            setup = .installing(i)
+            retryInstall(run, when: "writer_busy")
+        case .failed(let code):
+            let free = freeSpace()
+            i.problem = CLIInstallProblem.of(code, freeBytes: free)
+            i.freeBytes = free
+            i.details = [code]
+            setup = .installing(i)
+            if i.problem == "offline" { retryInstall(run, when: "offline") }
+        case .notClean(let found):
+            setup = .reinstall(.init(command: ReinstallCommand.line, reason: .broken, details: found))
+        case .notKnown(let why):
+            setup = .reinstall(.init(command: ReinstallCommand.line, reason: .broken, details: [why]))
+        case .interference(let found):
+            setup = .reinstall(.init(command: ReinstallCommand.line, reason: .interference, details: found))
+        }
+    }
+
+    /// Tried again by itself after the wait, only while the screen still shows that run stopped for that reason.
+    private func retryInstall(_ run: Int, when problem: String) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + (outside.installRetry ?? 30)) { [weak self] in
+            guard let self, run == self.installRun, case .installing(let i) = self.setup, !i.running, i.problem == problem else { return }
+            self.startInstall()
+        }
+    }
+
+    /// The next screen follows by itself once "installed" was shown a moment and the tools' start is decided: a change
+    /// found there goes to the interference screen instead (B2b round 1, finding 2). The starter then adopts this
+    /// install, as on a Mac that already had one.
+    private func advanceAfterInstall(_ run: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + (outside.installAdvance ?? 1.2)) { [weak self] in
+            guard let self, run == self.installRun, case .installing(let shown) = self.setup, shown.installed else { return }
+            if self.toolsStarting { return self.advanceAfterInstall(run) }
+            self.registerBackgroundItem()
+            self.newAdoptAttempt()
+            self.setup = self.permissionsScreen()
+            self.adoptWhenTheStarterAnswers(attempt: 0)
+        }
+    }
+
+    /// How often the tools' start tries again while a writer holds the placement lock, before the tools are left owed
+    /// for the next launch.
+    static let toolsTriesLimit = 3
+
+    /// `packs.setup` (no fields) on the CLI this app's own install placed and checked, and on nothing else (B2b round 1,
+    /// finding 2): it records the setup layer as wanted, so that Briglia's first start finishes what an interrupted run
+    /// leaves, and installs it. `fresh`: the install completed in this launch (a change found then is interference);
+    /// otherwise a later launch asks again for tools still owed (note 4), and a changed install hands them over.
+    private func startTools(_ release: PlacedRelease, fresh: Bool) {
+        guard !toolsStarting, toolsChild == nil, !toolsQuitting else { return }
+        // Only with the current warning accepted and saved, for every start, a retry and a later launch's included (B2b
+        // round 2, finding 1): otherwise the tools stay owed.
+        guard warningLasting() else { toolsSetup = "not_started"; return }
+        toolsStarting = true
+        toolsSetup = "starting"
+        let launch = ToolsLaunch()
+        toolsLaunch = launch
+        let start = toolsStarter(launch)
+        DispatchQueue.global().async { [weak self] in
+            let started = start(release)
+            // A quit while the child was being made ends it here, before the window ever has it (round 2, note); a quit
+            // waits for this, bounded (round 3, note).
+            if let child = started.child { launch.made(child) } else { launch.finished() }
+            DispatchQueue.main.async { self?.toolsStarted(started.outcome, started.child, release, fresh: fresh) }
+            guard let child = started.child, started.outcome == .started else { return }
+            let reply = child.waitForReply()
+            DispatchQueue.main.async { self?.toolsEnded(reply, child, release) }
+        }
+    }
+
+    /// The bound start of `packs.setup` (tests stand in; a build for tests starts nothing).
+    private func toolsStarter(_ launch: ToolsLaunch) -> @Sendable (PlacedRelease) -> (outcome: PlacedStart, child: SetupChildHandle?) {
+        if refusesInstall { return { _ in (.notKnown("a test build of this app does not install Briglia"), nil) } }
+        if let made = outside.startTools { return made }
+        reached.insert("tools")
+        let installer = CLIInstaller.production(paths: installPaths, home: home)
+        let env = cliEnvironment()
+        return { release in
+            var child: SetupChild?
+            let outcome = installer.startPlaced(release) { path in
+                // A quit seen here makes no child (round 3, note).
+                guard !launch.isEnded else { return false }
+                child = SetupChild.start(executable: path, operation: "packs.setup", body: [:], environment: env)
+                return child != nil
+            }
+            return (outcome, outcome == .started ? child : nil)
+        }
+    }
+
+    private func toolsStarted(_ outcome: PlacedStart, _ child: SetupChildHandle?, _ release: PlacedRelease, fresh: Bool) {
+        toolsLaunch = nil
+        if toolsQuitting {
+            // Quitting: nothing more is started, and a child made meanwhile was ended (still owed, for the next launch).
+            child?.end()
+            toolsStarting = false
+            return
+        }
+        switch outcome {
+        case .started:
+            toolsStarting = false
+            toolsChild = child
+            toolsSetup = "running"
+        case .busy:
+            // Another install holds the placement lock: tried again by itself, a few times; then the tools stay owed,
+            // and the next launch asks for them again.
+            guard toolsTries < Self.toolsTriesLimit else { toolsStarting = false; toolsSetup = "not_started"; return }
+            toolsTries += 1
+            toolsSetup = "waiting"
+            DispatchQueue.main.asyncAfter(deadline: .now() + (outside.toolsRetry ?? 5)) { [weak self] in
+                guard let self, self.toolsStarting, !self.toolsQuitting else { return }
+                self.toolsStarting = false
+                self.startTools(release, fresh: fresh)
+            }
+        case .changed(let found):
+            toolsStarting = false
+            toolsSetup = "not_started"
+            if fresh {
+                // Not the install this app just completed: nothing is asked of it, and the change goes to the interference
+                // screen, whose [Check again] adopts only with the evidence of one release (§18 N2).
+                noteChangedAfterInstall(release)
+                if case .installing(let shown) = setup, shown.installed {
+                    setup = .reinstall(.init(command: ReinstallCommand.line, reason: .interference, details: found))
+                }
+            } else {
+                // A later launch: the install was updated or installed over since. Its tools are its own business, as for
+                // any install the app adopts.
+                toolsSetup = "handed_over"
+                recordTools(.handedOver, release)
+            }
+        case .notKnown:
+            toolsStarting = false
+            toolsSetup = "not_started"                  // still owed: asked for again at the next launch
+        }
+    }
+
+    /// The tools child ended. Once the CLI said it recorded the setup layer as wanted, Briglia's first start finishes
+    /// whatever is left and this app's part is over (plan §21.7). A mark the CLI could not write is told apart from a
+    /// tool that failed (B2b round 1, note 4); either way the tools stay owed until a mark is confirmed.
+    private func toolsEnded(_ reply: [String: Any]?, _ child: SetupChildHandle, _ release: PlacedRelease) {
+        if toolsChild === child { toolsChild = nil }
+        let code = (reply?["error"] as? [String: Any])?["code"] as? String
+        if reply?["marked"] as? Bool == true {
+            toolsSetup = reply?["ok"] as? Bool == true ? "ready" : "failed"
+            recordTools(.marked, release)
+        } else if code == "setup_marker_failed" {
+            toolsSetup = "marker_failed"
+        } else {
+            toolsSetup = "failed"
+        }
+    }
+
+    /// Tools this app still owes for its own install (plan §21.7, B2b round 1, note 4): asked for again, of that release
+    /// only, once per launch.
+    private func recoverTools() {
+        guard !toolsRecoveryLooked, !refusesInstall, !toolsQuitting, onboarding.warningAccepted >= Onboarding.warningVersion,
+              Date().timeIntervalSince(toolsRecoveryCheckedAt) >= (live ? 5 : 0) else { return }
+        toolsRecoveryCheckedAt = Date()
+        // Deferred while the acceptance is not saved; looked at again at the next poll (B2b round 2, finding 1).
+        guard warningLasting() else { return }
+        toolsRecoveryLooked = true
+        askOwedTools()
+    }
+
+    /// [Try again] on the tools banner (B2b round 2, note): the tools still owed, asked for again through the same bound
+    /// start.
+    func retryTools() {
+        guard toolsChild == nil, !toolsStarting else { return }
+        askOwedTools()
+    }
+
+    private func askOwedTools() {
+        let paths = installPaths, home = self.home
+        DispatchQueue.global().async { [weak self] in
+            guard case .value(let release) = CLIInstaller.toolsOwed(paths, home: home) else { return }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.toolsTries = 0
+                self.startTools(release, fresh: false)
+            }
+        }
+    }
+
+    private func recordTools(_ duty: ToolsDuty, _ release: PlacedRelease) {
+        let paths = installPaths, home = self.home
+        DispatchQueue.global().async { CLIInstaller.noteTools(duty, of: release, paths, home: home) }
+    }
+
+    private func noteChangedAfterInstall(_ release: PlacedRelease) {
+        let installer = CLIInstaller.production(paths: installPaths, home: home)
+        DispatchQueue.global().async { installer.noteChangedAfterCompletion(release) }
+    }
+
+    /// The free space on the consent screen, measured again while it shows (B2b round 1, note 6): space freed as the
+    /// screen asks opens the install, and space used up meanwhile closes it. One look at a time.
+    private func refreshFreeSpace() {
+        guard case .fullAccess(.install(let tools, _, let problem), _) = setup, !freeSpaceLooking,
+              Date().timeIntervalSince(freeSpaceLookedAt) >= (live ? 5 : 0) else { return }
+        freeSpaceLooking = true
+        freeSpaceLookedAt = Date()
+        let free = freeSpace
+        DispatchQueue.global().async { [weak self] in
+            let now = free()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.freeSpaceLooking = false
+                guard case .fullAccess(.install(tools, let was, problem), let understood) = self.setup, was != now else { return }
+                self.setup = .fullAccess(found: .install(toolsBytes: tools, freeBytes: now, problem: problem), understood: understood)
+            }
+        }
+    }
+
+    private func permissionsScreen() -> SetupScreen {
+        let adopted = adoptionCounts
+        return .permissions(.init(access: probe?.state, unavailable: probe?.unavailable ?? [], background: background,
+                                  keepAwake: keepAwakeProposed ?? setupKeepAwake ?? false,
+                                  keepAwakeState: keepAwakeProposed == nil && setupKeepAwake == false ? "off" : "checking",
+                                  laptop: laptop, adopted: adopted, problem: adopted ? savingProblem : adoptProblem, documents: documentsShown))
+    }
+
+    /// The setup window came to the front, or left it (closed, or setup finished).
+    public func setupWindow(visible: Bool) {
+        guard !placing else { return }
+        setupVisible = visible
+        // The window was closed on the email step: a check under way saves nothing when it returns, and the
+        // key that was typed does not stay in the model. Only the save itself, once it runs, is waited for.
+        if !visible, case .email(var e) = setup {
+            if e.status == "saving" {
+                e.key = ""                                      // the save has its input already; it is waited for
+            } else {
+                mailEdit += 1
+                e.key = ""; e.status = e.status?.hasPrefix("saved") == true ? e.status : nil
+            }
+            setup = .email(e)
+        }
+        updateSetupAssertion()
+    }
+
+    /// During setup the app holds the keep-awake request itself, and only: while its window is in
+    /// front of the user, after the second consent, when the saved choice is known to be "on", and
+    /// while no process of the adopted Briglia holds one.
+    private func updateSetupAssertion() {
+        let wanted = needsSetup && setupVisible && onboarding.warningAccepted >= Onboarding.warningVersion && setupKeepAwake == true
+            && held(snapshot?.adoption?.executable) != true
+        if wanted { takeSetupAssertion() } else { releaseSetupAssertion() }
+    }
+
+    /// The setup window's own tick: the adoption, the access probe, the background item, the keep-awake row, the last screen.
+    private func tickSetup() {
+        // The saved choice, once the adopted Briglia has said it. A change being saved is not overwritten.
+        // The confirmed choice is what the adopted Briglia says is saved, now. Without the starter's answer (or
+        // with one that cannot say) it is not known, and nothing is held on a remembered value. A choice just
+        // saved stands for a moment, until the snapshot has caught up with it.
+        let saved = snapshot?.owner?.keepAwakeWanted ?? snapshot?.stored?.keepAwake
+        let justConfirmed = Date().timeIntervalSince(keepAwakeConfirmedAt) < 3
+        if snapshot == nil || saved == nil {
+            // Also while a save runs, and also right after one: nothing is held on what cannot be checked.
+            setupKeepAwake = nil
+        } else if let saved, !keepAwakeSaving, !justConfirmed {
+            setupKeepAwake = saved
+        }
+        updateSetupAssertion()
+        guard needsSetup else { return }
+        switch setup {
+        case .permissions(var p):
+            p.documents = documentsShown
+            request(.probeAccess) { [weak self] r in
+                guard let self, let report = r?.probe else { return }
+                self.probe = report
+                if case .permissions(var p) = self.setup { p.access = report.state; p.unavailable = report.unavailable; self.setup = .permissions(p) }
+            }
+            p.background = background
+            p.adopted = adoptionCounts
+            if p.adopted {
+                adoptProblem = nil
+                p.problem = savingProblem
+            } else {
+                p.problem = background == .requiresApproval ? "background" : adoptProblem
+                // Adoption is tried again by itself (Login Items approved meanwhile, the starter up now), not more than every five seconds.
+                // Not while the starter keeps another install it adopted (only the verified one may be adopted, and its
+                // discovery would run every candidate again; B2a round 4, finding 1): the reinstall screen said so.
+                if !adopting, background == .enabled, Date().timeIntervalSince(lastAdoptTry) >= 5,
+                   !(verifiedCLI != nil && snapshot?.adoption != nil) { adoptWhenTheStarterAnswers(attempt: 0) }
+            }
+            if let proposed = keepAwakeProposed {
+                p.keepAwake = proposed                          // being saved: nothing is claimed yet
+                p.keepAwakeState = "checking"
+            } else if let awake = setupKeepAwake {
+                let held = held(snapshot?.adoption?.executable)
+                p.keepAwake = awake
+                p.keepAwakeState = !awake ? "off" : ((held == true || setupAssertion != 0) ? "working" : (setupVisible ? "failed" : "checking"))
+            } else {
+                p.keepAwake = false
+                p.keepAwakeState = "checking"
+            }
+            setup = .permissions(p)
+        case .move(_, "no_answer"?):
+            // The move whose reply was lost shows up as the starter's pending operation: it is under way.
+            if let p = snapshot?.pending, p.kind == "move" { setupMove = p.id; finishScreen() }
+        case .done(var d):
+            // The last screen says what is, now: a move that was asked for is "moving" until it is done.
+            d.state = doneState()
+            d.keepAwake = setupKeepAwake                        // nil when it is not known: the screen then says nothing about sleep
+            d.noChannel = knownWithoutChannel()                 // a channel connected meanwhile turns it into a plain "Done"
+            setup = .done(d)
+        default:
+            break
+        }
+    }
+
+    /// Whether the app holds its own keep-awake request right now.
+    var holdsSetupAssertion: Bool { setupAssertion != 0 }
+
+    private func takeSetupAssertion() {
+        guard setupAssertion == 0 else { return }
+        if let made = outside.power { setupAssertion = 1; made(true); return }
+        reached.insert("power")
+        var id: IOPMAssertionID = 0
+        if IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleSystemSleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                       "Briglia setup" as CFString, &id) == kIOReturnSuccess { setupAssertion = id }
+    }
+    private func releaseSetupAssertion() {
+        if let made = outside.power { if setupAssertion != 0 { setupAssertion = 0; made(false) }; return }
+        if setupAssertion != 0 { IOPMAssertionRelease(setupAssertion); setupAssertion = 0 }
+    }
+
+    private func afterPermissions() {
+        // The step is offered when it is known that no key is saved. Unknown is not "none": the step is
+        // then left for later (Settings has the same row), and it is not marked as seen.
+        if !onboarding.emailStepSeen, let email = snapshot?.owner?.email ?? snapshot?.stored?.email, email.last4 == nil {
+            mailEdit += 1
+            setup = .email(.init())
+            return
+        }
+        afterEmail(seen: false)
+    }
+
+    private func afterEmail(seen: Bool = true) {
+        if seen { onboarding.emailStepSeen = true; save() }
+        if let owner = snapshot?.owner, snapshot?.ownerIsOwnChild == false, owner.ownerKind != "supervised" {
+            setup = .move(busy: owner.taskActive, problem: nil)
+            return
+        }
+        finishScreen()
+    }
+
+    private func doneState() -> String {
+        if snapshot?.ownerIsOwnChild == true { return "on" }
+        if let p = snapshot?.pending, p.kind == "move" { return "moving" }
+        if snapshot?.owner != nil { return "terminal" }
+        return snapshot?.view == "starting" ? "moving" : "off"
+    }
+
+    private func finishScreen() {
+        setup = .done(.init(state: doneState(), keepAwake: setupKeepAwake, laptop: laptop, noChannel: knownWithoutChannel()))
+    }
+
+    /// It is known that the adopted install has no working channel (design §7.1 check `channel`, §20.6): no Telegram,
+    /// and no paired phone with the saved switch on. The facts are the running Briglia's, else the stored ones, as
+    /// the window's banner reads them. Not known is not "none": then this is false.
+    func knownWithoutChannel() -> Bool {
+        let owner = snapshot?.owner
+        let telegram: Bool? = owner != nil ? owner?.telegram : snapshot?.stored?.telegram
+        let phones: Int? = owner != nil ? owner?.phonesPaired : snapshot?.stored?.phonesPaired
+        let saved: Bool? = owner != nil ? owner?.phoneSwitchSaved : snapshot?.stored?.phoneSwitchSaved
+        guard let telegram, let phones, let saved else { return false }
+        return !telegram && !(phones >= 1 && saved)
+    }
+
+    public func setup(_ event: SetupEvent) {
+        guard !placing else { return }
+        switch (event, setup) {
+        case (.language(let code), _):
+            lang = code; onboarding.language = code.rawValue; save()
+        case (.acceptTerms(let on), .welcome):
+            setup = .welcome(accepted: on)
+        case (.openTerms, _):
+            open("https://briglia.dev/terms")
+        case (.next, .welcome(true)):
+            onboarding.termsAccepted = Onboarding.termsVersion; save()
+            setup = .fullAccess(found: .looking, understood: false)
+            lookForBriglia()
+        case (.understood(let on), .fullAccess(let found, _)):
+            setup = .fullAccess(found: found, understood: on)
+        case (.back, .fullAccess):
+            setup = .welcome(accepted: true)
+        case (.next, .fullAccess(.installed(let version, _), true)):
+            // The second consent. Only now is anything of Briglia's asked or registered, its bundle-check included (B2b
+            // round 2, note: before the consent, only `--version` runs). The acceptance is saved once that check passed,
+            // and only a saved one goes on (round 3): the consent stays until then.
+            checkFoundBundle(version: version)
+        case (.back, .permissions):
+            newAdoptAttempt()
+            setup = .fullAccess(found: .looking, understood: true)
+            lookForBriglia()
+        case (.openPrivacySettings, _):
+            perform(.giveAccess)
+        case (.openLoginItems, _):
+            perform(.openLoginItems)
+        case (.allowDocuments, _):
+            perform(.allowDocuments)
+        case (.openDocumentsSettings, _):
+            perform(.openDocumentsSettings)
+        case (.keepAwake(let on), .permissions):
+            setKeepAwake(on)
+        case (.lessAccess, .permissions(var p)):
+            p.lessAccessSheet = true; setup = .permissions(p)
+        case (.lessAccessCancelled, .permissions(var p)):
+            p.lessAccessSheet = false; setup = .permissions(p)
+        case (.lessAccessConfirmed, .permissions(var p)):
+            p.lessAccessSheet = false; setup = .permissions(p)
+            recordPermissions("less")
+        case (.next, .permissions(let p)):
+            recordPermissions(p.access == .full ? "full" : "partial")
+        case (.emailYes, .email(var e)):
+            e.entering = true; setup = .email(e)
+        case (.emailKey(let key), .email(var e)):
+            e.key = String(key.prefix(200)); e.status = nil; setup = .email(e)
+        case (.openAgentMail, _):
+            open("https://agentmail.to")
+        case (.emailSave, .email(var e)):
+            guard e.status != "checking", e.status != "saving" else { return }
+            let edit = mailEdit
+            e.status = "checking"; setup = .email(e)
+            saveAgentMail(key: e.key,
+                          stillWanted: { [weak self] in
+                              // Skip or Back during the check: nothing is saved.
+                              guard let self, self.mailEdit == edit, case .email = self.setup else { return false }
+                              return true
+                          },
+                          committing: { [weak self] in
+                              guard let self, case .email(var e) = self.setup else { return }
+                              e.status = "saving"; self.setup = .email(e)
+                          }) { [weak self] status in
+                guard let self, status != "cancelled" else { return }
+                guard case .email(var e) = self.setup, self.mailEdit == edit else { return }
+                if status == "saved_now" || status == "saved_idle" {
+                    e.key = ""; self.setup = .email(e); self.afterEmail()
+                } else if status.hasPrefix("saved") {
+                    // Saved, and AgentMail could not be reached to check it once more: that is said before the next step.
+                    e.key = ""; e.status = status; self.setup = .email(e)
+                } else {
+                    // The save failed. If the window was closed meanwhile, the key does not stay behind in the model.
+                    if !self.setupVisible { e.key = ""; e.status = nil } else { e.status = status }
+                    self.setup = .email(e)
+                }
+            }
+        case (.install, .fullAccess(let found, true)):
+            switch found {
+            case .install(let tools, let free, _) where found.canContinue:
+                // The consent on a clean Mac: only now is anything installed, and only once the acceptance is saved (B2b
+                // round 1, finding 1).
+                guard recordWarning() else {
+                    return setup = .fullAccess(found: .install(toolsBytes: tools, freeBytes: free, problem: "could_not_save"), understood: true)
+                }
+                setup = .installing(.init(freeBytes: free))
+                startInstall()
+            case .resume:
+                // This app's own install that did not finish: its [Repair] is offered once the current warning is accepted
+                // and saved (B2b round 1, finding 1).
+                guard recordWarning() else { return setup = .fullAccess(found: .resume(problem: "could_not_save"), understood: true) }
+                setup = .installing(.init(problem: "interrupted"))
+            default:
+                return
+            }
+        case (.tryAgain, .installing), (.repair, .installing):
+            startInstall()
+        case (.toggleDetails, .installing(var i)):
+            i.showDetails.toggle(); setup = .installing(i)
+        case (.copyCommand, .reinstall(var r)):
+            copyText(r.command)
+            r.copied = true; setup = .reinstall(r)
+        case (.toggleDetails, .reinstall(var r)):
+            r.showDetails.toggle(); setup = .reinstall(r)
+        case (.checkAgain, .reinstall(var r)):
+            guard !r.checking else { return }
+            r.checking = true; r.stillBroken = false; setup = .reinstall(r)
+            checkReinstalled()
+        case (.emailSkip, .email(let e)):
+            guard e.status != "saving" else { return }       // the save itself runs: it is waited for
+            mailEdit += 1
+            afterEmail()
+        case (.back, .email(let e)):
+            guard e.status != "saving" else { return }
+            mailEdit += 1
+            setup = permissionsScreen()
+        case (.moveNow, .move), (.moveWhenIdle, .move):
+            guard let instance = snapshot?.owner?.instanceID else { return afterEmail() }
+            let whenIdle = event == .moveWhenIdle
+            request(.setConsent) { [weak self] consent in
+                guard let self else { return }
+                guard consent?.code == "ok" else { self.setup = .move(busy: whenIdle, problem: "could_not_save"); return }
+                self.setupMoveAsked = true
+                self.request(.beginMove(instance: instance, whenIdle: whenIdle)) { [weak self] reply in
+                    guard let self else { return }
+                    self.setupMoveAsked = false
+                    // Whatever is decided here, an outcome that arrived before this reply is looked at again.
+                    defer { self.reactToView() }
+                    switch (reply?.code, reply?.refusal) {
+                    case ("recorded"?, _), ("nothing"?, _):
+                        // "Moving" until the snapshot shows it done. Briglia may still refuse (a task started
+                        // meanwhile): that outcome comes back to this step by the operation's id, or, when the
+                        // operation has ended by the time of the reply, as the move's outcome whatever its id.
+                        self.setupMove = reply?.snapshot?.pending?.id ?? "?"
+                        self.finishScreen()
+                    case ("refused"?, "busy_ask"?):
+                        self.setup = .move(busy: true, problem: nil)
+                    case ("refused"?, "stale"?), ("refused"?, "another_owner"?), ("refused"?, "supervised"?):
+                        self.afterEmail()                                   // what was shown is gone: decide again from what is there now
+                    default:
+                        // No reply at all: the starter may have recorded the move. Its outcome is still setup's to
+                        // hear, whatever its id turns out to be, and nothing is claimed meanwhile.
+                        if reply == nil { self.setupMove = "?" }
+                        self.setup = .move(busy: whenIdle, problem: reply == nil ? "no_answer" : (reply?.refusalDetail ?? reply?.refusal ?? "starter"))
+                    }
+                }
+            }
+        case (.notNow, .move):
+            finishScreen()
+        case (.finish, .done):
+            completeSetup()
+        case (.openFullSettings, .done):
+            // "One step left" (no working channel): setup ends, and Briglia's own settings open, where Telegram is connected.
+            if completeSetup() { openFullSettings() }
+        case (.pair, .done):
+            // "One step left": setup ends, and the pairing window opens.
+            if completeSetup() { pairingWanted = true }
+        default:
+            break
+        }
+    }
+
+    /// Setup is complete only for an install the starter has adopted, with its permissions decision stored.
+    @discardableResult
+    private func completeSetup() -> Bool {
+        guard adoptionCounts, let adoption = snapshot?.adoption, adoption.permissionsPassed != nil else { setup = permissionsScreen(); return false }
+        onboarding.setupCompleted = true; save()
+        updateSetupAssertion()
+        return true
+    }
+
+    /// The permissions decision is stored by the starter, for an adopted install; the next step follows only then.
+    private func recordPermissions(_ value: String) {
+        guard adoptionCounts else { return }                    // the screen says why; its buttons are off
+        // Every decision is bound to one install: the one this window shows, which after interference is the verified one
+        // (`adoptionCounts`). The starter refuses it for a record naming another (round 4, finding 2), and only a reply for
+        // the current attempt, whose adoption is that same install, moves on (round 5, finding 2).
+        let generation = adoptGeneration
+        guard let target = snapshot?.adoption?.executable else { return }
+        request(.setPermissionsFor(value, adoption: AdoptionDigest.of(target))) { [weak self] reply in
+            guard let self, generation == self.adoptGeneration else { return }
+            // The window, too, still shows that install (a newer poll may show another; round 6 note).
+            if reply?.code == "ok", self.adoptionCounts, reply?.snapshot?.adoption?.executable == target,
+               self.snapshot?.adoption?.executable == target {
+                self.savingProblem = nil
+                self.afterPermissions()
+            } else {
+                self.savingProblem = reply == nil ? "starter" : "could_not_save"
+                if case .permissions(var p) = self.setup { p.problem = self.savingProblem; self.setup = .permissions(p) }
+            }
+        }
+    }
+
+    /// Design §8.1: the starter looks for the executable itself and the app only names its choice.
+    /// What comes back is kept: an install that could not be adopted is said on the screen, and the
+    /// steps after it stay closed.
+    private func adoptWhenTheStarterAnswers(attempt: Int, generation given: Int? = nil, bound captured: InstalledFingerprint?? = nil) {
+        // Each attempt keeps the number and the evidence it began with, through its retries (B2a round 3, finding 3).
+        let generation = given ?? adoptGeneration
+        let bound = captured ?? verifiedCLI
+        guard generation == adoptGeneration else { return }
+        adopting = true
+        lastAdoptTry = Date()
+        request(.findBriglia) { [weak self] reply in
+            guard let self, generation == self.adoptGeneration else { return }
+            guard let candidates = reply?.candidates else {
+                // The starter is not up yet (launchd has just been told about it).
+                if attempt < 30 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        self.adoptWhenTheStarterAnswers(attempt: attempt + 1, generation: generation, bound: .some(bound))
+                    }
+                } else {
+                    self.adopting = false
+                    self.adoptProblem = "starter"
+                }
+                return
+            }
+            // After interference, only the install whose evidence was taken (B2a round 2, finding 2).
+            guard let index = candidates.firstIndex(where: { $0.rejected == nil && !$0.tooOld && (bound == nil || $0.path == bound?.binary) }) else {
+                self.adopting = false
+                self.adoptProblem = "not_found"
+                return
+            }
+            let path = candidates[index].path
+            let adopt = { [weak self] in
+                guard let self, generation == self.adoptGeneration else { return }
+                self.request(.adopt(index: index, replace: false)) { [weak self] reply in
+                    guard let self, generation == self.adoptGeneration else { return }
+                    self.adopting = false
+                    self.lastAdoptTry = Date()
+                    self.adoptProblem = reply?.code == "ok" ? nil : (reply?.refusalDetail ?? reply?.refusal ?? "starter")
+                    if reply?.code == "ok" { self.adoptedPath = path }
+                    // The starter keeps another install it adopted: the verified one cannot be adopted from here, and
+                    // nothing is tried again by itself (round 4, finding 1). The reinstall screen says so.
+                    if let bound, reply?.refusal == "another_owner" {
+                        self.newAdoptAttempt()
+                        self.setup = .reinstall(.init(command: ReinstallCommand.line, reason: .interference, stillBroken: true,
+                                                      details: [self.l("Briglia for Mac is still set up for another Briglia on this Mac, so \(bound.binary) was not taken. Check again.",
+                                                                       "Briglia per Mac è ancora configurato per un altro Briglia su questo Mac, quindi \(bound.binary) non è stato preso. Controlla di nuovo.")]))
+                    }
+                }
+            }
+            guard let bound else { return adopt() }
+            // Taken again now: an install that changed since its evidence is not adopted, and the evidence is asked again.
+            let take = self.outside.fingerprintCLI ?? { CLIInstaller.fingerprint(binary: $0) }
+            Task.detached {
+                let now = take(bound.binary)
+                await MainActor.run {
+                    guard generation == self.adoptGeneration else { return }
+                    guard now == bound else {
+                        self.newAdoptAttempt()
+                        self.verifiedCLI = nil
+                        self.setup = .reinstall(.init(command: ReinstallCommand.line, reason: .interference, stillBroken: true,
+                                                      details: [self.l("Briglia changed after it was checked. Check again.",
+                                                                       "Briglia è cambiato dopo il controllo. Controlla di nuovo.")]))
+                        return
+                    }
+                    adopt()
+                }
+            }
+        }
+    }
+}
+
+/// The system's own list of power requests, by process (design §10): whether
+/// a process of the adopted Briglia executable holds an idle-sleep request.
+public enum KeepAwake {
+    /// true or false when the system could be asked; nil when it could not.
+    public static func heldByBriglia(executable: String?) -> Bool? {
+        guard let executable else { return false }
+        var unmanaged: Unmanaged<CFDictionary>?
+        guard IOPMCopyAssertionsByProcess(&unmanaged) == kIOReturnSuccess, let byProcess = unmanaged?.takeRetainedValue() as? [NSNumber: [[String: Any]]] else { return nil }
+        let wanted = (executable as NSString).resolvingSymlinksInPath
+        for (pid, assertions) in byProcess {
+            guard let path = Proc.executable(of: pid.int32Value), path == wanted || path == executable else { continue }
+            if assertions.contains(where: { ($0[kIOPMAssertionTypeKey] as? String) == (kIOPMAssertPreventUserIdleSystemSleep as String) }) { return true }
+        }
+        return false
+    }
+}

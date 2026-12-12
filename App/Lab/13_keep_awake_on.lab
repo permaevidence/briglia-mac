@@ -1,0 +1,9 @@
+# Settings: keep-awake on again (the runner checks `pmset -g assertions` after this story).
+wait 20 row=6
+settings open
+sleep 1
+settings general
+settings keepAwakeOn
+wait 30 awake=working
+shot settings-01-keep-awake-working
+quit

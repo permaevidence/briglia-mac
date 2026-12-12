@@ -1,0 +1,35 @@
+# A Mac that already has Briglia (the stand-in), off, Telegram configured: setup, On, Off.
+wait 10 setup=welcome
+shot 01-welcome
+setup acceptTerms
+setup next
+wait 15 found=installed
+setup understood
+shot 02-already-on-this-mac
+setup next
+wait 30 background=enabled
+wait 30 adopted=yes
+wait 15 access=not_detected
+shot 03-permissions
+setup lessAccess
+shot 03b-less-access-sheet
+setup lessAccessConfirmed
+wait 10 setup=email
+shot 04-own-email
+setup emailSkip
+wait 10 setup=done
+shot 05-done
+setup finish
+wait 10 row=15
+shot 06-off
+press start
+wait 5 question=yes
+shot 07-first-start-question
+answer yes start
+wait 40 row=6
+shot 08-on
+sleep 2
+press stop
+wait 40 row=15
+shot 09-off-again
+quit

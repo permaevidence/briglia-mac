@@ -1,0 +1,22 @@
+# A Mac that already has Briglia (the stand-in), off, Telegram configured, and full access (staged with
+# `scripts/lab.sh probe full` before this run): setup to the end, then off. With full access no "Give access"
+# banner is on screen, so story 04's move banner can be.
+wait 10 setup=welcome
+setup acceptTerms
+setup next
+wait 15 found=installed
+setup understood
+setup next
+wait 30 background=enabled
+wait 30 adopted=yes
+wait 15 access=full
+shot 01-permissions-full
+setup next
+wait 10 setup=email
+setup emailSkip
+wait 10 setup=done
+shot 02-done
+setup finish
+wait 10 row=15
+shot 03-off
+quit

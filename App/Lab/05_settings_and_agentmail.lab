@@ -1,0 +1,30 @@
+# Settings while Briglia runs: keep-awake, the AgentMail key (a fixed fake one the stand-in accepts), the tool folders.
+wait 20 row=6
+settings open
+sleep 1
+shot settings-01-general
+settings keys
+wait 5 mail=none
+shot settings-02-keys-none
+settings agentMailEdit
+settings agentMailKey not-a-key
+settings agentMailSave
+wait 20 mail=rejected
+shot settings-03-key-refused
+settings agentMailKey am_lab_fixture_key_9Zq4
+shot settings-04-key-typed
+settings agentMailSave
+wait 30 mail=saved
+shot settings-05-key-saved
+settings agentMailRemove
+wait 20 mail=removed
+shot settings-06-key-removed
+settings advanced
+shot settings-07-advanced
+settings general
+settings keepAwakeOff
+wait 15 awake=off
+shot settings-08-keep-awake-off
+settings keepAwakeOn
+wait 15 awake=working
+quit

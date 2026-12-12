@@ -1,0 +1,87 @@
+import assert from "node:assert/strict";
+import { join, resolve } from "node:path";
+import { chmodSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync, readdirSync } from "node:fs";
+import { expectedFiles, bundle, starter, requirement, sha256 } from "./config.mjs";
+import { run, inventory, appPath, hostPath, scratch, cdhash, Refused } from "./bundle.mjs";
+
+// A failed invocation (missing tool, crash, missing input) isn't evidence
+// that the verifier rejected a forgery.
+export function pair(name, good, forged, check) {
+  check(good);
+  try { check(forged); }
+  catch (error) {
+    if (error instanceof Refused) return;
+    throw error;
+  }
+  throw new Error("forgery accepted by " + name);
+}
+
+function equal(actual, expected) {
+  if (actual !== expected) throw new Refused("candidate mismatch");
+}
+
+export function verifyApp(app, record, tool = run) {
+  scratch(dir => {
+    const forged = join(dir, "Briglia.app");
+    cpSync(app, forged, { recursive: true });
+    const plist = path => join(path, "Contents/Info.plist");
+    chmodSync(plist(forged), 0o600);
+    const readField = (path, field) => tool("plutil", "-extract", field, "raw", plist(path));
+    for (const [field, value] of Object.entries({ CFBundleShortVersionString: record.version,
+      CFBundleVersion: String(record.sequence), CFBundleIdentifier: bundle, LSMinimumSystemVersion: "14.0" })) {
+      tool("plutil", "-replace", field, "-string", "forged", plist(forged));
+      pair(field, app, forged, path => equal(readField(path, field), value));
+    }
+    pair("release configuration", app, forged, path => tool("scripts/release_config_check.sh", path, "release", "--unsigned"));
+    pair("bundle inventory", app, forged, path => equal(inventory(path), record.inventory));
+    // Keep the paths but invalidate both code objects and the stapled ticket.
+    for (const file of [appPath, hostPath]) {
+      chmodSync(join(forged, file), 0o700);
+      writeFileSync(join(forged, file), "forged");
+    }
+    rmSync(join(forged, "Contents/CodeResources"), { force: true });
+    for (const [id, hash, file] of [[bundle, record.app_cdhash, ""], [starter, record.starter_cdhash, hostPath]]) {
+      const check = (name, fn) => pair(name + " " + id, join(app, file), join(forged, file), fn);
+      check("signature", path => tool("codesign", "--verify", "--deep", "--strict", path));
+      check("requirement", path => tool("codesign", "--verify", "--strict", "-R=" + requirement(id), path));
+      check("CDHash", path => equal(cdhash(tool, path), hash));
+      // An unreadable executable alone can't detect a dropped requirement
+      // or a skipped comparison. Also forge the claims on valid code.
+      const signed = join(app, file);
+      pair("identity claim", id, id + ".other", claimed =>
+        tool("codesign", "--verify", "--strict", "-R=" + requirement(claimed), signed));
+      pair("CDHash claim", hash, hash.replace(/^./, c => c === "0" ? "1" : "0"),
+        claimed => equal(cdhash(tool, signed), claimed));
+    }
+    pair("Gatekeeper", app, forged, path => {
+      const result = tool("spctl", "--assess", "--type", "execute", "-vv", path);
+      if (!/^source=Notarized Developer ID$/m.test(result)) throw new Refused("not notarized");
+    });
+    pair("app ticket", app, forged, path => tool("xcrun", "stapler", "validate", path));
+  });
+}
+
+export function verifyCandidate(record, tool = run) {
+  scratch(dir => {
+    const [zip, dmg] = expectedFiles(record.version).map(name => {
+      const good = resolve("candidate", name), forged = join(dir, name);
+      const bytes = readFileSync(good);
+      assert.equal(bytes.length, record.files[name].size);
+      bytes[0] ^= 1;
+      writeFileSync(forged, bytes);
+      pair(name, good, forged, path => equal(sha256(readFileSync(path)), record.files[name].sha256));
+      return { good, forged };
+    });
+    writeFileSync(dmg.forged, "forged");
+    pair("DMG signature", dmg.good, dmg.forged, path => tool("codesign", "--verify", "--strict", path));
+    pair("DMG ticket", dmg.good, dmg.forged, path => tool("xcrun", "stapler", "validate", path));
+    const unpacked = join(dir, "unpacked"), mount = join(dir, "mount");
+    tool("ditto", "-x", "-k", zip.good, unpacked);
+    assert.deepEqual(readdirSync(unpacked), ["Briglia.app"]);
+    verifyApp(join(unpacked, "Briglia.app"), record, tool);
+    mkdirSync(mount);
+    tool("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, dmg.good);
+    try { verifyApp(join(mount, "Briglia.app"), record, tool); }
+    finally { tool("hdiutil", "detach", mount); }
+  });
+}

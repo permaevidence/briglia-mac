@@ -1,0 +1,12 @@
+name: "CI"
+on: {"push":{},"pull_request":{}}
+permissions: {"contents":"read"}
+jobs:
+  ci:
+    if: "github.repository == 'permaevidence/briglia-mac-private'"
+    runs-on: "macos-15"
+    permissions: {"contents":"read"}
+    steps:
+      - {"uses":"actions/checkout@v4","with":{"persist-credentials":false}}
+      - {"uses":"actions/setup-node@v4","with":{"node-version":"24"}}
+      - {"run":"scripts/release/build.sh --ci"}

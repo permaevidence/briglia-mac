@@ -1,0 +1,9 @@
+# An established install, on and idle: Off, then On again (no first-start question once established).
+wait 20 row=6
+press stop
+wait 60 row=15
+shot 01-off
+press start
+wait 120 row=6
+shot 02-on-again
+quit

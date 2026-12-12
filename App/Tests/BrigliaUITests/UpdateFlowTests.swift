@@ -1,0 +1,323 @@
+import XCTest
+@testable import BrigliaUI
+@testable import HostKit
+
+extension UpdateWindowTests {
+    func testTheSecondCheckRunsUnderTheLockRightBeforeTheSwap() async throws {
+        let entered = Switch(), swapped = Switch(), gate = Gate()
+        gate.arm()
+        defer { gate.open() }
+        let w = world(change: { u in
+            let paths = u.paths!
+            u.finalCheck = { digest, held in
+                XCTAssertEqual(digest, Self.digest)
+                XCTAssertNil(UpdateLockHold.take(paths, limit: 0))
+                XCTAssertEqual(held.paths, paths)
+                XCTAssertEqual(UpdateNoticeStore.view(held)?.checkSerial, 3)
+                entered.on = true
+                gate.pass()
+                return Self.offer()
+            }
+            u.swap = { staged, hold in
+                XCTAssertTrue(entered.on)
+                XCTAssertEqual(staged.manifest.digest, Self.digest)
+                XCTAssertNil(UpdateLockHold.take(paths, limit: 0))
+                guard hold.claim(for: paths) else { XCTFail("another lock"); return .failed("lock") }
+                hold.unclaim()
+                swapped.on = true
+                return .failed("exchange")
+            }
+        })
+        let m = try await offering(w)
+        m.lang = .en
+        m.installUpdate(Self.digest)
+        try await settle { entered.on }
+        XCTAssertTrue(entered.on)
+        XCTAssertFalse(swapped.on)
+        XCTAssertEqual(m.face.footer, "Installing the update…")
+        XCTAssertNil(m.face.footerAction)
+        XCTAssertTrue(m.settings.updateInstalling)
+        XCTAssertNil(m.settings.updateDigest)
+        m.lang = .it
+        XCTAssertEqual(m.face.footer, "Installazione dell'aggiornamento…")
+        m.installUpdate(Self.digest)
+        m.settings(.installUpdate(digest: Self.digest))
+        gate.open()
+        try await settle { !m.updateInstalling }
+        XCTAssertTrue(swapped.on)
+        XCTAssertEqual(w.stages.staged.count, 1)
+        XCTAssertEqual(w.stored?.serial, 3)
+        XCTAssertFalse(m.settings.updateInstalling)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: w.stages.folder.path))
+    }
+
+    func testAReleaseWithdrawnBeforeTheSecondCheckReplacesNothing() async throws {
+        let contention = Box<UpdateLockHold>(), withdrawn = Switch(), asked = Switch()
+        defer { contention.value?.release() }
+        let w = world(change: { u in
+            let stage = u.stage, paths = u.paths!
+            u.stage = { manifest in
+                let staged = await stage(manifest)
+                contention.value = UpdateLockHold.take(paths, limit: 0)
+                return staged
+            }
+            u.finalCheck = { digest, _ in
+                XCTAssertEqual(digest, Self.digest)
+                asked.on = true
+                if !withdrawn.on { return Self.offer() }
+                return UpdateCheckReport(outcome: .couldNotCheck(.notEligible("withdrawn")), clockBehind: false, checkedAt: Self.t0)
+            }
+            u.swap = { _, _ in XCTFail("withdrawn"); return .failed("withdrawn") }
+        })
+        let m = try await offering(w)
+        w.checks.answer = { $0 == nil ? Self.upToDate() : Self.offer() }
+        w.checks.hold = true
+        m.installUpdate(Self.digest)
+        try await settle { contention.value != nil }
+        XCTAssertNotNil(contention.value)
+        XCTAssertFalse(asked.on)
+        withdrawn.on = true
+        contention.value?.release()
+        try await settle { w.checks.waiting == 1 }
+        XCTAssertTrue(asked.on)
+        XCTAssertEqual(w.stages.staged.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: w.stages.folder.path))
+        XCTAssertEqual(w.stored?.failure, "not_eligible:withdrawn")
+        XCTAssertNil(m.face.footerAction)
+        XCTAssertNil(m.question)
+        w.checks.release()
+        try await settle { m.updateNotice?.kind == .upToDate }
+        XCTAssertEqual(m.updateNotice?.kind, .upToDate)
+    }
+
+    func testAVerifiedSwapOpensTheNewWindowAndQuits() async throws {
+        var opened: [Opening] = [], quit = false
+        var o = AppOutside()
+        o.workspace = { opened.append($0); return true }
+        o.quit = { XCTAssertEqual(opened.count, 1); quit = true }
+        let w = world(outside: o, change: { u in u.swap = { _, _ in .verified(txn: "verified") } })
+        let m = try await offering(w)
+        m.settings(.installUpdate(digest: Self.digest))
+        try await settle { !m.updateInstalling }
+        XCTAssertEqual(w.checks.bound, [nil, Self.digest, Self.digest])
+        XCTAssertNil(m.question)
+        XCTAssertEqual(opened, Flavor.isLab ? [] : [.application(w.paths.support.appendingPathComponent("Installed/Briglia.app"))])
+        XCTAssertEqual(quit, !Flavor.isLab)
+        XCTAssertTrue(m.reached.isEmpty)
+    }
+
+    func testAFailedOpeningOffersOnlyOpenAgainAndQuit() async throws {
+        try XCTSkipIf(Flavor.isLab, "A lab build refuses the opening before it reaches the workspace.")
+        var opened: [Opening] = [], quits = 0
+        var o = AppOutside()
+        o.workspace = { opened.append($0); return false }
+        o.quit = { quits += 1 }
+        let w = world(outside: o, change: { u in u.swap = { _, _ in .verified(txn: "verified") } })
+        let m = try await offering(w)
+        m.lang = .en
+        m.settings(.installUpdate(digest: Self.digest))
+        try await settle { !m.updateInstalling }
+        let app = Opening.application(w.paths.support.appendingPathComponent("Installed/Briglia.app"))
+        XCTAssertEqual(opened, [app])
+        let question = try XCTUnwrap(m.question)
+        XCTAssertEqual(question.title, "Briglia for Mac was updated.")
+        XCTAssertEqual(question.text, "Open it again to finish.")
+        XCTAssertEqual(question.confirm, "Open again")
+        XCTAssertEqual(question.cancel, "Quit")
+        XCTAssertEqual(question.action, .openAgain)
+        XCTAssertNil(m.face.footerAction)
+        XCTAssertNil(m.settings.updateDigest)
+        XCTAssertNil(m.settings.updateOffered)
+        XCTAssertTrue(m.settings.updateReopening)
+        m.perform(.showUpdate)
+        m.settings(.checkForUpdates)
+        m.settings(.installUpdate(digest: Self.digest))
+        m.installUpdate(Self.digest)
+        XCTAssertFalse(m.updateChecking)
+        XCTAssertFalse(m.updateInstalling)
+        XCTAssertEqual(m.question, question)
+        m.answer(question.action)
+        XCTAssertEqual(opened, [app, app])
+        XCTAssertEqual(w.stages.staged.count, 1)
+        XCTAssertEqual(w.checks.bound, [nil, Self.digest, Self.digest])
+        XCTAssertEqual(m.question, question)
+        XCTAssertEqual(quits, 0)
+        m.answer(nil)
+        XCTAssertEqual(quits, 1)
+        XCTAssertTrue(m.reached.isEmpty)
+    }
+
+    func testAnOpeningErrorOrTenSecondsOfSilenceAllowsAnotherTry() async throws {
+        try XCTSkipIf(Flavor.isLab, "A lab build refuses the opening before it reaches the workspace.")
+        var replies: [(Bool) -> Void] = [], quits = 0
+        var o = AppOutside()
+        o.workspace = { _ in true }
+        o.applicationReply = { replies.append($0) }
+        o.quit = { quits += 1 }
+        let w = world(outside: o, change: { u in u.swap = { _, _ in .verified(txn: "verified") } })
+        let m = try await offering(w)
+        m.lang = .it
+        m.installUpdate(Self.digest)
+        try await settle { !replies.isEmpty }
+        XCTAssertNil(m.question)
+        XCTAssertEqual(quits, 0)
+        let first = try XCTUnwrap(replies.first)
+        first(false)
+        let question = try XCTUnwrap(m.question)
+        XCTAssertEqual(question.title, "Briglia per Mac è stato aggiornato.")
+        XCTAssertEqual(question.text, "Riaprilo per completare l'operazione.")
+        XCTAssertEqual(question.confirm, "Riapri")
+        XCTAssertEqual(question.cancel, "Esci")
+        m.answer(question.action)
+        XCTAssertEqual(replies.count, 2)
+        let slow = try XCTUnwrap(replies.last)
+        w.clock.now.addTimeInterval(9)
+        m.poll()
+        XCTAssertNil(m.question)
+        w.clock.now.addTimeInterval(1)
+        m.poll()
+        XCTAssertEqual(m.question, question)
+        XCTAssertNil(m.updateOffered())
+        m.answer(question.action)
+        XCTAssertEqual(replies.count, 3)
+        slow(true)
+        first(false)
+        XCTAssertEqual(quits, 0)
+        XCTAssertNil(m.question)
+        replies.last?(true)
+        XCTAssertEqual(quits, 1)
+        w.clock.now.addTimeInterval(11)
+        m.poll()
+        XCTAssertNil(m.question)
+        XCTAssertTrue(m.reached.isEmpty)
+    }
+
+    func testALabRefusesTheInstalledAppToo() async throws {
+        var o = AppOutside()
+        o.lab = true
+        o.workspace = { _ in XCTFail(); return false }
+        o.quit = { XCTFail() }
+        let w = world(outside: o, change: { u in u.swap = { _, _ in .verified(txn: "lab") } })
+        let m = try await offering(w)
+        var refused: Opening?
+        m.refusedOpening = { refused = $0 }
+        m.installUpdate(Self.digest)
+        try await settle { !m.updateInstalling }
+        XCTAssertEqual(refused, .application(w.paths.support.appendingPathComponent("Installed/Briglia.app")))
+        w.clock.now.addTimeInterval(11)
+        m.poll()
+        XCTAssertNil(m.question)
+    }
+
+    func testAFailedProofSaysTheCurrentVersionKeepsWorking() async throws {
+        let w = world(change: { u in u.swap = { _, _ in .rolledBack("proof_b") } })
+        let m = try await offering(w)
+        m.lang = .en
+        m.installUpdate(Self.digest)
+        try await settle { !m.updateInstalling }
+        XCTAssertEqual(m.updateFailure, "proof_b")
+        XCTAssertEqual(m.question?.title, "The update could not be installed.")
+        XCTAssertEqual(m.question?.text, "Your current version keeps working.")
+        XCTAssertEqual(m.face.footerAction, .showUpdate)
+    }
+
+    func testADamagedTransactionIsSaidWithTheDownloadAdvice() async throws {
+        let w = world(change: { u in u.swap = { _, _ in .damaged } })
+        let m = try await offering(w)
+        m.lang = .en
+        m.installUpdate(Self.digest)
+        try await settle { !m.updateInstalling }
+        XCTAssertEqual(m.question?.title, "The app's update was interrupted and could not be finished.")
+        XCTAssertEqual(m.question?.text, "Download Briglia for Mac again from briglia.dev.")
+        XCTAssertEqual(m.question?.action, Action.none)
+        XCTAssertNil(m.face.footerAction)
+
+        let checked = Checks()
+        let other = world(change: { u in
+            u.windowPass = { _ in checked.noteIO(); return .damaged }
+        })
+        other.model.lang = .it
+        other.model.startUpdates()
+        try await settle { other.model.updateNotice != nil }
+        XCTAssertTrue(checked.allOffMain)
+        XCTAssertEqual(other.model.question?.text, "Scarica di nuovo Briglia per Mac da briglia.dev.")
+        XCTAssertEqual(other.model.question?.cancel, "Chiudi")
+        XCTAssertEqual(other.model.question?.confirm, "")
+    }
+
+    func testRollbackUnregistersThenRegistersBeforeOpeningThePreviousWindow() async throws {
+        var events: [String] = []
+        var item = BackgroundItem.enabled
+        var o = AppOutside()
+        o.background = { item }
+        o.unregister = { done in events.append("unregister"); item = .notRegistered; done(true) }
+        o.register = { events.append("register"); item = .enabled }
+        o.workspace = { _ in events.append("open"); return true }
+        o.quit = { events.append("quit") }
+        let w = world(outside: o, change: { u in
+            u.windowPass = { starter in
+                let restored = await starter.restore()
+                XCTAssertTrue(restored)
+                return .reopen
+            }
+        })
+        w.model.startUpdates()
+        try await settle { events.count == (Flavor.isLab ? 2 : 4) }
+        XCTAssertEqual(events, Flavor.isLab ? ["unregister", "register"] : ["unregister", "register", "open", "quit"])
+        XCTAssertTrue(w.model.reached.isEmpty)
+    }
+
+    func testRetryAfterRollbackOpensTheRestoredCopyWithoutAnotherSwitch() async throws {
+        try XCTSkipIf(Flavor.isLab, "A lab build refuses the opening before it reaches the workspace.")
+        var opened: [Opening] = [], quits = 0
+        var o = AppOutside()
+        o.workspace = { opened.append($0); return opened.count == 2 }
+        o.quit = { quits += 1 }
+        let switched = Switch()
+        let w = world(outside: o, change: { u in
+            u.windowPass = { _ in
+                XCTAssertFalse(switched.on)
+                switched.on = true
+                return .reopen
+            }
+        })
+        let m = w.model
+        m.lang = .en
+        m.startUpdates()
+        try await settle { m.question != nil }
+        XCTAssertEqual(m.question?.title, "The previous version of Briglia for Mac was restored.")
+        XCTAssertEqual(quits, 0)
+        m.answer(m.question?.action)
+        let app = Opening.application(w.paths.support.appendingPathComponent("Installed/Briglia.app"))
+        XCTAssertEqual(opened, [app, app])
+        XCTAssertEqual(quits, 1)
+        XCTAssertTrue(w.checks.bound.isEmpty)
+        XCTAssertTrue(m.reached.isEmpty)
+    }
+
+    func testTheSwitchResumesAfterRegisterAgain() async throws {
+        var item = BackgroundItem.notRegistered
+        var o = AppOutside()
+        o.background = { item }
+        o.register = { item = .enabled }
+        let resumed = Switch()
+        let w = world(outside: o, change: { u in
+            u.windowPass = { starter in
+                guard await starter.enabled() else { return .waiting }
+                resumed.on = true
+                return .done
+            }
+        })
+        let m = w.model
+        m.onboarding.setupCompleted = true
+        m.startUpdates()
+        try await settle { m.updateNotice != nil }
+        XCTAssertEqual(m.face.banner?.action, .registerAgain)
+        XCTAssertFalse(resumed.on)
+        m.perform(.registerAgain)
+        m.poll()
+        try await settle { resumed.on && !m.settings.updateInstalling }
+        XCTAssertTrue(resumed.on)
+        XCTAssertEqual(item, .enabled)
+    }
+}

@@ -1,0 +1,4 @@
+# Only a look: the main window as it is now (daily checks; nothing is pressed).
+sleep 8
+shot 01-main
+quit

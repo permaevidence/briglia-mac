@@ -1,0 +1,14 @@
+{
+  "name": "briglia-update-authority",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Briglia update authority (Cloudflare Worker + Durable Object), Perma Evidence SA",
+  "scripts": {
+    "test": "node --test test/",
+    "breaks": "node tools/break-test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "4.162.0"
+  }
+}

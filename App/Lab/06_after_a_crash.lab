@@ -1,0 +1,5 @@
+# The hosted Briglia was killed from outside (the lab did it, before this run) while its helpers ran:
+# the starter cleans up after it and starts it again by itself.
+wait 60 row=6
+shot 01-on-again-after-a-crash
+quit

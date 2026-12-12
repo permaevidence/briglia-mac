@@ -1,0 +1,15 @@
+# Briglia runs under the starter with a task in progress (set by the lab before this run).
+wait 15 row=5
+shot 01-busy
+press askBusy
+wait 5 question=yes
+shot 02-asked-before-off
+answer no
+sleep 2
+wait 5 row=5
+press askBusy
+wait 5 question=yes
+answer yes stop
+wait 40 row=15
+shot 03-off
+quit

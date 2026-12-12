@@ -1,0 +1,1290 @@
+import Foundation
+import Darwin
+import StarterCore
+
+public struct DriverConfig: Sendable {
+    public var paths: HostPaths
+    public var home: URL
+    /// The fixed places the starter looks for Briglia in.
+    public var places: [String]
+    public var minimumVersion: String
+    /// Lab and test builds only: private storage roots for the child.
+    public var extraEnvironment: [String: String]
+    /// This starter's own executable, for the access probe's fresh child.
+    public var starterExecutable: String
+    public var socketLimit: Double = 2
+    public var forcedKillAfter: Double = 20
+    /// How long one pass of the sweep waits for what it ended to be gone before it looks again.
+    public var sweepSettle: Double = 2
+    /// The only data root this starter may adopt (a lab or tester build's own); nil: whatever `discover` reports.
+    public var expectedDataRoot: String?
+    /// The child's PATH gets the standard folders that exist (release builds only; see `Flavor.addsStandardFolders`).
+    public var standardFolders = true
+    /// "Read from my shell" is allowed (release builds only).
+    public var readsShell = true
+    /// Asked before every pass and every request: a lab or tester build whose root, or a folder it uses, has become
+    /// a link acts on nothing (see `Flavor.rootProblem`). nil: nothing to check (a release build).
+    public var rootCheck: (@Sendable () -> String?)?
+    public var exitStarter: @Sendable () -> Void
+
+    public init(paths: HostPaths, home: URL, places: [String], minimumVersion: String, extraEnvironment: [String: String] = [:],
+                starterExecutable: String, exitStarter: @escaping @Sendable () -> Void = { exit(0) }) {
+        self.paths = paths; self.home = home; self.places = places; self.minimumVersion = minimumVersion
+        self.extraEnvironment = extraEnvironment; self.starterExecutable = starterExecutable; self.exitStarter = exitStarter
+    }
+
+    /// The configuration of the real starter (and, in a lab build, of the lab's).
+    public static func standard(starterExecutable: String) -> DriverConfig {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let extra = Flavor.privateRoots(home: home)
+        var config = DriverConfig(paths: .standard(home: home), home: home, places: Finder.fixedPlaces(home: home),
+                                  minimumVersion: "0.2.76", extraEnvironment: extra, starterExecutable: starterExecutable)
+        config.expectedDataRoot = Flavor.expectedDataRoot(home: home)
+        config.standardFolders = Flavor.addsStandardFolders
+        config.readsShell = Flavor.readsShell
+        if Flavor.isLab { config.rootCheck = { Flavor.rootProblem(home: home) } }
+        return config
+    }
+}
+
+/// The starter's engine: it reads the stored records, observes, runs one
+/// pass of the rules and carries out what the pass asks, in order. An effect
+/// that fails stops the rest; the next pass decides again from what is then
+/// stored. Every method runs on `queue`, except `snapshot`.
+public final class Driver: @unchecked Sendable {
+    public let config: DriverConfig
+    public let queue = DispatchQueue(label: "briglia.host.driver")
+
+    private var timers = Timers()
+    private var spawnedHere = Set<Int32>()
+    private var forcedSince: [Int32: Date] = [:]
+    private var exitSources: [Int32: DispatchSourceProcess] = [:]
+    private var shuttingDown = false
+    private var lastError: String?
+    private var sweepNotExamined = 0
+    private var sweepFailedAt: Date?
+    private var discovered: (at: Date, value: Discovered?)?
+    /// Unique ids of what the living daemon has started (design §20, containment), per launch nonce.
+    /// Tests only: called between the spawn of a suspended child and the last look before it is let run.
+    var beforeResume: (() -> Void)?
+    /// Tests only: called when a pass has looked at the owner and the lease, before anything is decided or published.
+    var afterLook: (() -> Void)?
+    /// Tests only: a suspended child the test spawned itself counts as spawned by this starter.
+    func noteSpawnedHere(_ pid: Int32) { spawnedHere.insert(pid) }
+    /// The instance the current launch's child last answered `host_status` with (finding 4 of review round 2).
+    private var ownAnswered: (nonce: String, instance: String)?
+    /// When the app last said its pairing window is open, noted as the message arrives (any thread), so that a
+    /// launch that is being prepared on the driver's queue can still see it.
+    /// The latest `pairingAlive` per operation, stamped once on arrival from the monotonic clock (Beta B design §6.1 item 3).
+    private var pairingAliveAt: [String: Double] = [:]
+    /// The first heartbeat's arrival per operation, on the clock of the operation's `at` (seconds since 1970): an
+    /// acknowledgement counts only when the first one came within its limit of `at`, the same deadline the rules end an
+    /// unacknowledged start by, also across a restart.
+    private var firstBeatAt: [String: Int] = [:]
+    /// The operations a `cancel` arrived for, noted on arrival (§6.1 item 2). Sticky for this process.
+    private var withdrawnOps: Set<String> = []
+    /// The withdrawals this process noted, in arrival order (the newest last): stored in that order, so trimming the store
+    /// never drops the newest.
+    private var withdrawnOrder: [String] = []
+    /// Tests only: every store of the withdrawals fails before anything is written (the stored file stays as it was).
+    var withdrawalStoresFail = false
+    /// The stored withdrawals could not be read: every pairing start counts as withdrawn until they can (never "none").
+    private var withdrawalsUnreadable = false
+    /// A withdrawal is known here but could not be stored yet: the store is tried again (next cancel, next pass).
+    private var withdrawalsNotStored = false
+    /// One step at a time against a withdrawal (Beta B design §6.1 item 2): `noteWithdrawn` takes it, and so does each
+    /// irreversible step of a pairing start together with its last check (the hand-over's `quit`, the resume of its
+    /// child, the promotion's intent write). A withdrawal that arrives during such a step is ordered after it.
+    private let actionGate = NSLock()
+    /// Tests only: called inside the gate, after a step's last check and before its action.
+    var afterLastCheck: (() -> Void)?
+    /// Tests only: called in a pairing hand-over's `send`, after the look for a supervisor and before the gate is taken.
+    var afterSupervisorLook: (() -> Void)?
+    /// The last operation a pass ended, with the state it ended in.
+    private var lastOutcome: Snapshot.Outcome?
+    private var ownerOutdated = false
+    private let flagLock = NSLock()
+    private var terminatingFlag = false
+    private var candidates: [Finder.Candidate] = []
+    private var lastAppContact = Date.distantPast
+    private var timer: DispatchSourceTimer?
+    private let snapshotLock = NSLock()
+    private var published = Snapshot.empty(at: 0)
+    /// This starter process, as the app tells starters apart.
+    public let starterID = String(format: "%016llx", UInt64.random(in: 0 ... .max))
+    /// Passes whose observation has begun, under `snapshotLock`. The first is 1.
+    private var passesBegun = 0
+    private var log: (String) -> Void
+
+    public init(config: DriverConfig, log: @escaping (String) -> Void = { _ in }) {
+        self.config = config
+        self.log = log
+        // Withdrawals stored by an earlier starter process are still withdrawals (sticky across a crash).
+        switch JSONFile.read([String].self, at: config.paths.withdrawn) {
+        case .absent: withdrawnOps = []
+        case .value(let ids): withdrawnOps = Set(ids); withdrawnOrder = Array(ids.suffix(64))
+        case .notKnown: withdrawalsUnreadable = true
+        }
+    }
+
+    // MARK: reading
+
+    func now() -> Int { Int(Date().timeIntervalSince1970) }
+
+    func readRecords() -> Records {
+        var adoption = JSONFile.read(Adoption.self, at: config.paths.adoption)
+        // A lab or tester build manages only its own install, also on a record it did not just write (a stale or
+        // copied one): an adoption that names another data root or another executable is not acted on.
+        if let a = adoption.value, !adoptionIsOwn(a) { adoption = .notKnown }
+        return Records(adoption: adoption,
+                       launch: JSONFile.read(LaunchRecord.self, at: config.paths.launch),
+                       pending: JSONFile.read(PendingOperation.self, at: config.paths.pending))
+    }
+
+    /// Always true in a release build (no expected data root); in a lab or tester build, its own root and executable only.
+    func adoptionIsOwn(_ a: Adoption) -> Bool {
+        guard let expected = config.expectedDataRoot else { return true }
+        return Flavor.dataRootFits(a.dataRoot, expected: expected) && config.places.contains(a.executable)
+    }
+
+    /// A signal goes to a recorded process only when it is this starter's own launch, as the sweep decides it: it runs
+    /// the adopted executable, which still passes the path rules (a plain file, for a lab or tester build exactly its
+    /// own), and it started with this launch's marker. A launch record that names another program, the same program
+    /// started some other way (in Terminal, by its own script) or a PID taken by another program is never acted on.
+    func isThisLaunch(_ p: ProcessIdentity) -> Bool {
+        let records = readRecords()
+        guard let adoption = records.adoption.value, Finder.pathProblem(adoption.executable, home: config.home) == nil,
+              let nonce = records.launch.value?.nonce, !nonce.isEmpty,
+              let running = Proc.executable(of: p.pid), running == Driver.resolved(adoption.executable),
+              Proc.environment(of: p.pid)?["BRIGLIA_HOST_NONCE"] == nonce else { return false }
+        return true
+    }
+
+    /// Every signal of the starter to its own launch: the image is read, the launch is checked, the same image is read
+    /// again, and the signal is delivered to that image only (as the sweep's). A group has no image: its leader is the
+    /// process just checked, and `Proc.signal` checks its identity once more.
+    @discardableResult
+    /// `quiet`: a failed check is not reported (the follow-up to a signal its group already received).
+    func signalRecorded(_ p: ProcessIdentity, _ sig: Int32, group: Bool = false, quiet: Bool = false) -> Bool {
+        guard let image = Proc.image(of: p.pid), isThisLaunch(p), Proc.state(of: p).isAlive, Proc.image(of: p.pid) == image else {
+            // A child that has already ended is not a refusal. Only a live process that fails the checks is.
+            if !quiet, Proc.state(of: p).isAlive { log("not signalled: pid \(p.pid) is not this starter's own launch") }
+            return false
+        }
+        return group ? Proc.signal(p, sig, group: true) : Proc.signal(image, sig)
+    }
+
+    /// The stored tool folders. Unreadable is not "none": nothing is launched, captured over or rewritten on it.
+    func storedToolFolders() -> Stored<ToolFolders> { JSONFile.read(ToolFolders.self, at: config.paths.toolFolders) }
+
+    /// For the helper calls that only ask Briglia something (`--version`, `discover`): the standard folders do.
+    func toolFolders() -> ToolFolders { storedToolFolders().value ?? ToolFolders() }
+
+    static func resolved(_ path: String) -> String {
+        realpath(path, nil).map { p -> String in defer { free(p) }; return String(cString: p) } ?? path
+    }
+
+    /// True from the moment the starter was told to end (any thread).
+    public var terminating: Bool {
+        flagLock.lock()
+        defer { flagLock.unlock() }
+        return terminatingFlag
+    }
+
+    /// The small environment of design §1, without `PATH`.
+    func baseEnvironment() -> [String: String] {
+        let own = ProcessInfo.processInfo.environment
+        var env: [String: String] = [:]
+        env["HOME"] = config.home.path
+        env["USER"] = own["USER"] ?? NSUserName()
+        env["LOGNAME"] = own["LOGNAME"] ?? NSUserName()
+        env["TMPDIR"] = own["TMPDIR"] ?? NSTemporaryDirectory()
+        env["LANG"] = own["LANG"] ?? "en_US.UTF-8"
+        for (k, v) in config.extraEnvironment { env[k] = v }
+        return env
+    }
+
+    func environment(for adoption: Adoption, nonce: String?, folders: ToolFolders? = nil) -> [String: String] {
+        var env = baseEnvironment()
+        env["PATH"] = (folders ?? toolFolders()).assemble(executable: adoption.executable, home: config.home.path, standard: config.standardFolders)
+        env["BRIGLIA_HOST"] = Flavor.hostContract
+        if let nonce { env["BRIGLIA_HOST_NONCE"] = nonce }
+        return env
+    }
+
+    func hostStatus(_ root: DataRoot) -> OwnerStatus? {
+        let ref = "hs-\(UInt32.random(in: 0 ..< .max))"
+        switch AppSocket.request(["type": "host_status"], on: root.socket, expecting: "host_status_result", ref: ref, limit: config.socketLimit) {
+        case .success(let reply):
+            ownerOutdated = false
+            return OwnerStatus.decode(reply)
+        case .failure(let failure):
+            // A Briglia that answers "I do not know this request" is running, and too old to be managed (plan §21.4 row 12).
+            ownerOutdated = failure == .unsupported
+            return nil
+        }
+    }
+
+    /// The ids of the phones the answering owner has paired (its `phone` status), or nil: not answered, or a list
+    /// it could not read.
+    func phoneIDs(_ root: DataRoot) -> [String]? {
+        let ref = "ph-\(UInt32.random(in: 0 ..< .max))"
+        guard case .success(let reply) = AppSocket.request(["type": "phone", "action": "status"], on: root.socket, expecting: "phone_result",
+                                                            ref: ref, limit: config.socketLimit),
+              reply["ok"] as? Bool == true, let status = reply["status"] as? [String: Any], status["known"] as? Bool == true,
+              let phones = status["phones"] as? [[String: Any]] else { return nil }
+        var ids: [String] = []
+        for phone in phones {
+            guard let id = phone["id"] as? String, !id.isEmpty else { return nil }
+            ids.append(id)
+        }
+        return ids
+    }
+
+    /// `setup-api discover`. A rule that will look at the facts gets an answer at most two seconds
+    /// old; the window's own display is content with an older one.
+    func discover(_ adoption: Adoption, fresh: Bool = false, maxAge: Double = 2) -> Discovered? {
+        if !fresh, let d = discovered, Date().timeIntervalSince(d.at) < maxAge { return d.value }
+        // An executable that breaks the path rules is never run, not even to be asked.
+        if let problem = Finder.pathProblem(adoption.executable, home: config.home) {
+            lastError = "executable:\(problem)"
+            discovered = (Date(), nil)
+            return nil
+        }
+        if lastError?.hasPrefix("executable:") == true, lastError != "executable:version" { lastError = nil }
+        let result = Spawn.capture(executable: adoption.executable, arguments: ["setup-api", "discover"],
+                                   environment: environment(for: adoption, nonce: nil), limit: 10)
+        let value = result.flatMap { $0.status == 0 ? Discovered.decode($0.output) : nil }
+        discovered = (Date(), value)
+        return value
+    }
+
+    /// The search of design §5.2 for a child that was spawned suspended and never recorded.
+    func listSuspended(nonce: String, executable: String) -> SuspendedListing {
+        SuspendedSearch.list(nonce: nonce, executables: [Driver.resolved(executable), executable], table: .real)
+    }
+
+    struct Seen {
+        /// The pass's number, taken before anything was looked at.
+        var pass: Int
+        var records: Records
+        var obs: Observations
+        var owner: OwnerStatus?
+        var stored: Discovered?
+    }
+
+    /// The next pass's number, taken as its observation begins.
+    private func beginPass() -> Int {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        passesBegun += 1
+        return passesBegun
+    }
+
+    func observe(forRequest: Bool = false) -> Seen {
+        let pass = beginPass()
+        let records = readRecords()
+        var obs = Observations(now: now(), shuttingDown: shuttingDown, boot: Proc.boot)
+        guard let adoption = records.adoption.value else { return Seen(pass: pass, records: records, obs: obs, owner: nil, stored: nil) }
+        let root = DataRoot(adoption.dataRoot)
+        obs.intent = IntentFile.read(root)
+        obs.exit = JSONFile.read(ExitRecord.self, at: root.exit)
+        if let launch = records.launch.value {
+            if let p = launch.process {
+                obs.recorded = Proc.state(of: p)
+                obs.spawnedByThisStarter = spawnedHere.contains(p.pid)
+            }
+            if launch.phase == .launching { obs.suspended = listSuspended(nonce: launch.nonce, executable: adoption.executable) }
+        }
+        if let target = records.pending.value?.target, !target.owned { obs.target = Proc.state(of: target.process) }
+        if let pending = records.pending.value {
+            obs.heartbeatAge = heartbeatAge(pending.id)
+            obs.withdrawn = isWithdrawn(pending.id)
+            obs.acknowledgedInTime = acknowledgedInTime(pending.id, at: pending.at) == true
+        }
+        let ownAlive = records.launch.value?.phase == .running && obs.recorded?.isAlive == true
+        let owner = hostStatus(root)
+        obs.answering = owner?.core
+        // A pairing start with its child ready needs the child's phone ids (the baseline, then a new phone): read
+        // from the child's own `phone` status. A list it cannot read stays "not known".
+        if let pending = records.pending.value, pending.kind == .pairing, pending.phase == .code, ownAlive, obs.answering != nil {
+            obs.answering?.phoneIDs = phoneIDs(root)
+        }
+        if let launch = records.launch.value {
+            if ownAlive, let p = launch.process, let core = owner?.core, core.isProcess(p) { ownAnswered = (launch.nonce, core.instanceID) }
+            obs.ownInstance = ownAnswered?.nonce == launch.nonce ? ownAnswered?.instance : nil
+        }
+        var stored: Discovered?
+        if let owner {
+            obs.leaseHeld = true
+            // Whoever answers says whether a supervisor runs, now; what it could not read stays unknown.
+            if let supervisor = owner.supervisor { obs.supervisor = supervisor } else { obs.supervisorNotKnown = true }
+        } else {
+            if ownAlive {
+                // The starter's own child is starting or restarting in place: it holds the lease or is about
+                // to take it. The lease is not tried now, so that the try can never be what the child meets.
+                obs.leaseHeld = true
+            } else {
+                let look = Lease.look(root)
+                obs.leaseHeld = look.held
+                obs.leaseLabel = look.label
+                obs.leaseNotKnown = look.notKnown
+            }
+            // The stored facts, and whether a supervisor runs, are asked for when a rule may act on them:
+            // a request, a pending operation, a launch that may follow. For the window alone, rarely.
+            let mayLaunch = obs.intent.value?.desired == .running && !ownAlive
+            var fresh: Discovered?
+            if forRequest || records.pending.value != nil {
+                fresh = discover(adoption)
+            } else if mayLaunch {
+                fresh = discover(adoption, maxAge: records.launch.value?.hold == nil ? 5 : 60)
+            } else if Date().timeIntervalSince(lastAppContact) < 3 {
+                fresh = discover(adoption, maxAge: 15)
+            } else if let d = discovered, Date().timeIntervalSince(d.at) < 60 {
+                fresh = d.value
+            }
+            obs.facts = fresh?.facts
+            // A missing or unreadable answer is "not known", never "no supervisor".
+            if let supervisor = fresh?.supervisor { obs.supervisor = supervisor } else { obs.supervisorNotKnown = true }
+            stored = fresh ?? discovered?.value          // the window may show an older one
+        }
+        afterLook?()
+        return Seen(pass: pass, records: records, obs: obs, owner: owner, stored: stored)
+    }
+
+    func makeFresh(_ adoption: Adoption?) -> Fresh {
+        func hex() -> String { String(format: "%016llx%016llx", UInt64.random(in: 0 ... .max), UInt64.random(in: 0 ... .max)) }
+        let ms = Int(Date().timeIntervalSince1970 * 1000)
+        return Fresh(nonce: hex(), operationID: hex(), attemptID: hex(), seq: max(ms, (adoption?.lastSeq ?? 0) + 1))
+    }
+
+    // MARK: one pass
+
+    public func tick() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        // A lab or tester build acts on nothing while its root, or a folder it uses, has become a link (a restore
+        // during a run): no record is read, no socket asked, nothing launched or signalled.
+        if let problem = config.rootCheck?() {
+            if lastError != "root" { log("not acting: \(problem)") }
+            lastError = "root"
+            // The window shows "needs attention" from nothing read through the link, and the passes go on (without
+            // reading the records either), so that the starter acts again as soon as the link is gone.
+            var s = Snapshot.empty(at: now())
+            s.pass = beginPass()
+            let code = WindowState.needsAttention("root").code
+            s.view = code.name
+            s.viewDetail = code.detail
+            s.recordsReadable = false
+            s.lastError = lastError
+            s.shuttingDown = shuttingDown || terminating
+            snapshotLock.lock()
+            published = s
+            snapshotLock.unlock()
+            scheduleNext(after: Date().timeIntervalSince(lastAppContact) < 5 ? 1 : 5)
+            return
+        }
+        if lastError == "root" { lastError = nil; log("acting again: the root is plain") }
+        if terminating { return }
+        settleWithdrawals()
+        let seen = observe()
+        let result = Starter.pass(seen.records, seen.obs, timers: &timers, fresh: makeFresh(seen.records.adoption.value))
+        var failed = false
+        for effect in result.effects {
+            if !execute(effect) { failed = true; break }
+        }
+        if !failed, result.effects.contains(where: { if case .sweep = $0 { return true } else { return false } }) { sweepFailedAt = nil }
+        // An operation this pass ended is remembered with the state it ended in: the window's
+        // question or message is about that operation, also when it is shown a moment later.
+        if let before = seen.records.pending.value, readRecords().pending.value?.id != before.id {
+            let code = result.view.code
+            lastOutcome = Snapshot.Outcome(id: before.id, kind: before.kind.rawValue, whenIdle: before.whenIdle,
+                                           targetOwned: before.target?.owned, targetInstance: before.target?.instanceID,
+                                           condition: before.condition?.rawValue, view: code.name, detail: code.detail, at: now())
+        }
+        publish(view: result.view, seen: seen)
+        reschedule(busy: !result.effects.isEmpty)
+    }
+
+    private func publish(view: WindowState, seen: Seen) {
+        // What is shown is what is stored now, after the pass's effects.
+        let records = readRecords()
+        var s = Snapshot.empty(at: now())
+        s.pass = seen.pass
+        let code = view.code
+        s.view = code.name
+        s.viewDetail = code.detail
+        var intentReadable = !seen.obs.intent.isNotKnown
+        if let a = records.adoption.value {
+            s.adoption = .init(executable: a.executable, dataRoot: a.dataRoot, hostedConsent: a.hostedConsent,
+                               hostedEstablished: a.hostedEstablished, permissionsPassed: a.permissionsPassed,
+                               cliVersion: seen.owner?.version ?? seen.stored?.version)
+            let intent = Driver.intentFacts(observed: seen.obs.intent, now: IntentFile.read(DataRoot(a.dataRoot)))
+            s.desired = intent.desired
+            s.intentCounter = intent.counter
+            intentReadable = intent.readable
+        }
+        s.recordsReadable = !(records.adoption.isNotKnown || records.launch.isNotKnown || records.pending.isNotKnown) && intentReadable
+        // The owner and lease fields are this installation's only when the pass looked at it, and it is still the one
+        // adopted: a pass without an adoption looks at nothing and leaves them at their defaults.
+        if let looked = seen.records.adoption.value, let a = records.adoption.value {
+            s.observed = looked.executable == a.executable && looked.dataRoot == a.dataRoot
+        } else {
+            s.observed = false
+        }
+        if let l = records.launch.value {
+            s.launch = .init(phase: l.phase.rawValue, purpose: l.purpose.rawValue, hold: l.hold?.rawValue, crashes: l.crashes.count)
+            if let owner = seen.owner, let p = l.process, l.phase == .running { s.ownerIsOwnChild = owner.core.isProcess(p) }
+        }
+        if let p = records.pending.value {
+            var unanswered = 0
+            if let a = p.attempt, a.decision == nil, let since = timers.firstSeen["silence:\(a.id)"] { unanswered = max(0, now() - since) }
+            s.pending = .init(id: p.id, kind: p.kind.rawValue, phase: p.phase.rawValue, whenIdle: p.whenIdle, cancelling: p.cancelling,
+                              decision: p.attempt?.decision?.rawValue, unanswered: unanswered, targetOwned: p.target?.owned,
+                              acknowledged: p.acknowledged == true, baselineTaken: p.phoneBaseline != nil)
+        }
+        s.owner = seen.owner
+        s.leaseHeld = seen.obs.leaseHeld
+        s.leaseLabel = seen.obs.leaseLabel
+        s.stored = seen.stored
+        let folders = JSONFile.read(ToolFolders.self, at: config.paths.toolFolders).value
+        s.toolFolders = folders
+        s.toolFoldersChanged = folders?.changed() ?? false
+        s.sweepNotExamined = sweepNotExamined
+        s.lastError = lastError
+        s.outcome = lastOutcome
+        s.leaseNotKnown = seen.obs.leaseNotKnown
+        s.ownerOutdated = ownerOutdated
+        s.shuttingDown = shuttingDown || terminating
+        snapshotLock.lock()
+        published = s
+        snapshotLock.unlock()
+    }
+
+    /// The saved choice as a snapshot shows it: what is stored now (after the pass's effects) and whether it could be
+    /// read, both from that one read. A choice the pass itself could not read is not readable either, so "no choice
+    /// saved" is said only of a read that found none.
+    static func intentFacts(observed: Stored<Intent>, now: Stored<Intent>) -> (desired: String?, counter: Int?, readable: Bool) {
+        (now.value?.desired.rawValue, now.value?.counter, !observed.isNotKnown && !now.isNotKnown)
+    }
+
+    /// The last published view, with this starter's name and the number of passes it has begun as it is read out. Safe
+    /// from any thread; it marks the app as looking.
+    public func snapshot() -> Snapshot {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        var s = published
+        s.starter = starterID
+        s.begun = passesBegun
+        return s
+    }
+
+    /// Seconds on a clock that keeps counting during sleep and is never set (an app asleep is an app silent).
+    public static func monotonicSeconds() -> Double { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000 }
+
+    /// The app's pairing window is open (design §7.3). Safe from any thread: the starter notes it as the
+    /// message arrives, before the request waits its turn on the driver's queue, and keeps that arrival time.
+    public func notePairingAlive(_ id: String) {
+        let at = Driver.monotonicSeconds()
+        flagLock.lock()
+        pairingAliveAt[id] = at
+        if firstBeatAt[id] == nil { firstBeatAt[id] = now() }
+        if pairingAliveAt.count > 8, let oldest = pairingAliveAt.min(by: { $0.value < $1.value })?.key { pairingAliveAt[oldest] = nil }
+        if firstBeatAt.count > 8, let oldest = firstBeatAt.min(by: { $0.value < $1.value })?.key { firstBeatAt[oldest] = nil }
+        flagLock.unlock()
+    }
+
+    /// Whether the operation's first heartbeat arrived within the acknowledgement's limit of its `at` (nil: none has
+    /// arrived in this process).
+    func acknowledgedInTime(_ id: String, at: Int) -> Bool? {
+        flagLock.lock()
+        defer { flagLock.unlock() }
+        guard let first = firstBeatAt[id] else { return nil }
+        return first - at < Starter.pairingAcknowledgeLimit
+    }
+
+    /// A `cancel` arrived for this operation (§6.1 item 2). Safe from any thread, noted before the request waits its
+    /// turn, and ordered against the irreversible steps (`actionGate`): every later check sees it. It is stored as it
+    /// arrives, so that a starter that dies before its queue writes the cancel leaves it to the next one; a store that
+    /// fails is remembered and tried again, and an unreadable store is never overwritten.
+    public func noteWithdrawn(_ id: String) {
+        actionGate.lock()
+        defer { actionGate.unlock() }
+        flagLock.lock()
+        let new = !withdrawnOps.contains(id)
+        withdrawnOps.insert(id)
+        if new {
+            withdrawnOrder.append(id)
+            if withdrawnOrder.count > 64 { withdrawnOrder.removeFirst(withdrawnOrder.count - 64) }
+        }
+        let store = new || withdrawalsNotStored
+        flagLock.unlock()
+        if store { storeWithdrawals() }
+    }
+
+    /// The withdrawals, merged with what is stored and written back in arrival order (the newest last; the last 32 are
+    /// kept, so the newest never goes). Under `actionGate`, or on the driver's queue. A store that cannot be read is left
+    /// as it is: it is still "not known".
+    private func storeWithdrawals() {
+        flagLock.lock()
+        let mine = withdrawnOrder
+        let failing = withdrawalStoresFail
+        flagLock.unlock()
+        let ok: Bool
+        switch JSONFile.read([String].self, at: config.paths.withdrawn) {
+        case .notKnown:
+            ok = false
+        case .absent, .value:
+            var stored = JSONFile.read([String].self, at: config.paths.withdrawn).value ?? []
+            stored.removeAll { mine.contains($0) }
+            stored.append(contentsOf: mine)
+            if stored.count > 32 { stored.removeFirst(stored.count - 32) }
+            ok = !failing && JSONFile.write(stored, to: config.paths.withdrawn)
+        }
+        flagLock.lock()
+        withdrawalsNotStored = !ok
+        flagLock.unlock()
+    }
+
+    /// On every pass: a store that failed is tried again, and stored withdrawals that could not be read are read again.
+    private func settleWithdrawals() {
+        flagLock.lock()
+        let unreadable = withdrawalsUnreadable, notStored = withdrawalsNotStored
+        flagLock.unlock()
+        if unreadable, case .value(let ids) = JSONFile.read([String].self, at: config.paths.withdrawn) {
+            flagLock.lock()
+            withdrawnOps.formUnion(ids)
+            withdrawnOrder = Array((ids.filter { !withdrawnOrder.contains($0) } + withdrawnOrder).suffix(64))
+            withdrawalsUnreadable = false
+            flagLock.unlock()
+        } else if unreadable, case .absent = JSONFile.read([String].self, at: config.paths.withdrawn) {
+            flagLock.lock()
+            withdrawalsUnreadable = false
+            flagLock.unlock()
+        }
+        if notStored {
+            actionGate.lock()
+            storeWithdrawals()
+            actionGate.unlock()
+        }
+    }
+
+    func isWithdrawn(_ id: String) -> Bool {
+        flagLock.lock()
+        defer { flagLock.unlock() }
+        return withdrawalsUnreadable || withdrawnOps.contains(id)
+    }
+
+    /// Whether withdrawals known here could not be stored yet (tests).
+    var withdrawalsStored: Bool {
+        flagLock.lock()
+        defer { flagLock.unlock() }
+        return !withdrawalsNotStored
+    }
+
+    /// Seconds since the latest heartbeat for this operation arrived; nil when none has in this process.
+    func heartbeatAge(_ id: String) -> Int? {
+        flagLock.lock()
+        defer { flagLock.unlock() }
+        return pairingAliveAt[id].map { Int(Driver.monotonicSeconds() - $0) }
+    }
+
+    /// Tests only: the latest heartbeat for this operation arrived this many seconds earlier than it did.
+    func ageHeartbeat(_ id: String, by seconds: Double) {
+        flagLock.lock()
+        pairingAliveAt[id] = pairingAliveAt[id].map { $0 - seconds }
+        flagLock.unlock()
+    }
+
+    private func pairingAlive(_ id: String) -> Bool {
+        heartbeatAge(id).map { $0 < Starter.pairingHeartbeatLimit } ?? false
+    }
+
+    /// The app is looking: passes run every second for a while.
+    public func noteAppContact() {
+        queue.async {
+            let idle = Date().timeIntervalSince(self.lastAppContact) >= 5
+            self.lastAppContact = Date()
+            if idle, !self.shuttingDown { self.tick() }
+        }
+    }
+
+    // MARK: the clock
+
+    public func start() {
+        queue.async {
+            self.tick()
+        }
+    }
+
+    /// The next pass, without reading anything (see the root check in `tick`).
+    private func scheduleNext(after seconds: Double) {
+        timer?.cancel()
+        guard !shuttingDown else { return }
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + seconds)
+        t.setEventHandler { [weak self] in self?.tick() }
+        t.resume()
+        timer = t
+    }
+
+    private func reschedule(busy: Bool) {
+        timer?.cancel()
+        guard !shuttingDown else { return }
+        let records = readRecords()
+        let watching = Date().timeIntervalSince(lastAppContact) < 5
+        let inProgress = busy || records.pending.value != nil
+            || records.launch.value.map({ $0.phase != .ended || $0.owesSweep }) == true && published.view != "running"
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + (watching || inProgress ? 1 : 5))
+        t.setEventHandler { [weak self] in self?.tick() }
+        t.resume()
+        timer = t
+    }
+
+    private func watchExit(_ pid: Int32) {
+        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: queue)
+        source.setEventHandler { [weak self] in
+            var status: Int32 = 0
+            waitpid(pid, &status, WNOHANG)
+            self?.exitSources[pid]?.cancel()
+            self?.exitSources[pid] = nil
+            self?.forcedSince[pid] = nil
+            if self?.shuttingDown == false { self?.tick() }
+        }
+        exitSources[pid] = source
+        source.resume()
+    }
+
+    // MARK: effects
+
+    private func fail(_ what: String) -> Bool {
+        if lastError != what { log("effect failed: \(what)") }
+        lastError = what
+        return false
+    }
+
+    func execute(_ effect: Effect) -> Bool {
+        if shuttingDown || terminating { return false }
+        switch effect {
+        case .writeLaunch(let record):
+            return JSONFile.write(record, to: config.paths.launch) || fail("could_not_save")
+        case .writePending(let op):
+            if let op { return JSONFile.write(op, to: config.paths.pending) || fail("could_not_save") }
+            return JSONFile.remove(config.paths.pending) || fail("could_not_save")
+        case .writeAdoption(let adoption):
+            return JSONFile.write(adoption, to: config.paths.adoption) || fail("could_not_save")
+        case .writeIntent(let desired, let operation, let expected):
+            guard let adoption = readRecords().adoption.value else { return false }
+            // A pairing start's promotion is refused, under the intent's lock, once its withdrawal has arrived or its window
+            // has not been heard from within the limit (§6.1 items 2 and 3), and the check and the write are one step
+            // against a withdrawal (`actionGate`). Only a pairing start's: a move accepted before its cancel arrived is
+            // still carried out (design §6.3).
+            let pendingNow = readRecords().pending
+            // A running intent is written only for the operation that asks for it, read now: its own readable record.
+            // Every rule that writes one does so with that operation pending (a start, a promotion, a Stop put back). An
+            // unreadable record, none, or another operation's may hide a pairing start's, whose checks below must not be
+            // skipped; nothing is written, and the next pass decides again.
+            if desired == .running, pendingNow.value?.id != operation { return false }
+            let promotion = desired == .running && pendingNow.value?.kind == .pairing
+            let veto: () -> Bool = {
+                guard promotion else { return false }
+                let refused = self.isWithdrawn(operation) || !self.pairingAlive(operation)
+                if !refused { self.afterLastCheck?() }
+                return refused
+            }
+            if promotion { actionGate.lock() }
+            let written = IntentFile.write(DataRoot(adoption.dataRoot), desired: desired, operation: operation, expectedCounter: expected,
+                                           now: now(), veto: veto)
+            if promotion { actionGate.unlock() }
+            switch written {
+            case .write, .alreadyDone, .superseded:
+                if lastError == "could_not_save" { lastError = nil }
+                // Off is saved: a start that waited for the tool folders waits no more, and its message goes with it.
+                if desired == .stopped, lastError == "tool_folders" { lastError = nil }
+                return true
+            case .notKnown:
+                return fail("could_not_save")
+            }
+        case .launch(let purpose, let op, let nonce, let counter, let crashes):
+            return launch(purpose: purpose, op: op, nonce: nonce, counter: counter, crashes: crashes)
+        case .resume(let p):
+            guard spawnedHere.contains(p.pid), Proc.state(of: p) == .alive(stopped: true) else { return false }
+            // A child left suspended (its resume failed, or the starter was interrupted) is let run only through
+            // the same last look as any launch: a Stop decided since, or a pairing window closed since, ends it.
+            guard let records = Optional(readRecords()), let adoption = records.adoption.value, var record = records.launch.value,
+                  record.process == p else { return false }
+            // What is already decided comes first: an Off that can be read ends the child now, whatever else
+            // is not known. Only a launch that is still wanted asks about a supervisor (design §11: one may
+            // have appeared since the launch was prepared); not known, the child stays suspended and the
+            // next pass asks again.
+            func stillWanted() -> Bool {
+                launchStillWanted(adoption, purpose: record.purpose, op: record.op, counter: record.intentCounter) && !terminating
+            }
+            var wanted = stillWanted()
+            var supervisor: Bool? = false
+            if wanted {
+                supervisor = discover(adoption, fresh: true)?.supervisor
+                if supervisor == nil { return false }
+                // That look can take seconds: an Off saved meanwhile, or the starter told to end, is seen
+                // again here, right before the child is let run.
+                beforeResume?()
+            }
+            // The last look and the resume are one step against a withdrawal (`actionGate`), as for a launch.
+            actionGate.lock()
+            if wanted { wanted = stillWanted() }
+            if wanted, supervisor == false {
+                afterLastCheck?()
+                let resumed = signalRecorded(p, SIGCONT)
+                actionGate.unlock()
+                return resumed
+            }
+            actionGate.unlock()
+            signalRecorded(p, SIGKILL)
+            record.neverRan = true
+            JSONFile.write(record, to: config.paths.launch)
+            if Proc.waitGone(p, seconds: 3) {
+                record.phase = .ended
+                JSONFile.write(record, to: config.paths.launch)
+            }
+            return false
+        case .killSuspended(let p):
+            // Only ever a child that has not run one instruction.
+            guard Proc.state(of: p) == .alive(stopped: true) else { return Proc.state(of: p) == .gone }
+            signalRecorded(p, SIGKILL)
+            return Proc.waitGone(p, seconds: 3)
+        case .forcedEnd(let p):
+            return forcedEnd(p)
+        case .sweep(let nonce):
+            return sweep(nonce: nonce)
+        case .sendQuit(let attempt, let target, let stop, let condition):
+            // A `quit` to a Briglia the starter did not launch goes out only for the pending operation it belongs to, read
+            // now: an unreadable record (it may be a pairing start's) or another operation sends nothing. A pairing start's
+            // hand-over has its last check in `send`, after the look for a supervisor, held through the request.
+            let records = readRecords()
+            var pairing: String?
+            if !target.owned {
+                guard let op = records.pending.value, op.attempt?.id == attempt.id else { return false }
+                if op.kind == .pairing, op.phase == .handover { pairing = op.id }
+            }
+            send(["type": "quit", "attempt": attempt.id, "seq": attempt.seq, "instance_id": target.instanceID,
+                  "intent": stop ? "stop" : "handover", "condition": condition.rawValue],
+                 expecting: "quit_result", attempt: attempt, target: target, toCancel: false, pairing: pairing)
+            return true
+        case .sendQuitCancel(let attempt, let target):
+            send(["type": "quit_cancel", "attempt": attempt.id, "seq": attempt.seq],
+                 expecting: "quit_cancel_result", attempt: attempt, target: target, toCancel: true)
+            return true
+        case .capturePath(let target):
+            return capturePath(target)
+        case .exitStarter:
+            log("exiting for the new starter")
+            config.exitStarter()
+            return false
+        }
+    }
+
+    /// Design §5.2, steps 1 to 6.
+    private func launch(purpose: LaunchPurpose, op: String?, nonce: String, counter: Int, crashes: [CrashEntry]) -> Bool {
+        let records = readRecords()
+        guard let adoption = records.adoption.value else { return false }
+        let intent = IntentFile.read(DataRoot(adoption.dataRoot))
+        switch purpose {
+        case .ordinary:
+            guard intent.value?.desired == .running, intent.value?.counter == counter else { return false }
+        case .pairing:
+            guard let p = records.pending.value, p.kind == .pairing, p.phase == .launching, p.id == op, !p.cancelling,
+                  intent.value?.desired != .running, !intent.isNotKnown, !IntentRules.newerDecided(intent, than: p) else { return false }
+        }
+        func stillWanted() -> Bool { launchStillWanted(adoption, purpose: purpose, op: op, counter: counter) }
+        if let l = records.launch.value, l.phase != .ended { return false }
+        if let problem = Finder.pathProblem(adoption.executable, home: config.home) { return fail("executable:\(problem)") }
+        // The user's tool folders are part of what is launched: an unreadable record is not "none".
+        // The environment is built from one successful read, never from a second one that may fail.
+        var stored = storedToolFolders()
+        if stored.isNotKnown { return fail("tool_folders") }
+        // No source 1 stored yet: the CLI's own record of the folders it ran with is taken in here, whichever
+        // request led to this launch. If it exists and cannot be read or saved, nothing is launched without it.
+        if (stored.value ?? ToolFolders()).ran.at == nil {
+            guard adoptRecordedPath(adoption) else { return fail("tool_folders") }
+            stored = storedToolFolders()
+            if stored.isNotKnown { return fail("tool_folders") }
+        }
+        let env = environment(for: adoption, nonce: nonce, folders: stored.value ?? ToolFolders())
+        guard let version = Finder.version(of: adoption.executable, environment: environment(for: adoption, nonce: nil)),
+              Finder.isAtLeast(version, config.minimumVersion) else { return fail("executable:version") }
+        // Design §11 at the decision itself: nothing is launched unless it is known, now, that no supervisor runs.
+        guard let current = discover(adoption, fresh: true) else { return fail("discover") }
+        guard current.supervisor == false else { return false }
+        if lastError == "discover" || lastError == "tool_folders" { lastError = nil }
+        if terminating { return false }
+
+        var record = LaunchRecord(nonce: nonce, phase: .launching, purpose: purpose, op: op, intentCounter: counter, crashes: crashes)
+        guard JSONFile.write(record, to: config.paths.launch) else { return fail("could_not_save") }
+        rotateLog()
+        switch Spawn.suspended(executable: adoption.executable, arguments: ["daemon"], environment: env, output: config.paths.childLog,
+                               workingDirectory: config.home.path) {
+        case .failure(let failure):
+            record.phase = .ended
+            record.neverRan = true
+            JSONFile.write(record, to: config.paths.launch)
+            return fail("spawn:\(failure.what)")
+        case .success(let identity):
+            spawnedHere.insert(identity.pid)
+            watchExit(identity.pid)
+            record.phase = .spawned
+            record.process = identity
+            record.unique = Proc.unique(of: identity.pid)?.id
+            /// The child has run nothing: it is ended, and the record says so when it can be written.
+            func neverRuns(_ why: String?) -> Bool {
+                signalRecorded(identity, SIGKILL)
+                // "Never ran" is stored first, so that no later pass resumes this child. "Ended" is written only
+                // once the child is known to be gone: until then the record stays recoverable, and the next
+                // pass ends the suspended child (found by its record, or by its nonce) before it says so (§5.2).
+                record.neverRan = true
+                JSONFile.write(record, to: config.paths.launch)
+                if Proc.waitGone(identity, seconds: 3) {
+                    record.phase = .ended
+                    JSONFile.write(record, to: config.paths.launch)
+                }
+                return why.map { fail($0) } ?? false
+            }
+            guard JSONFile.write(record, to: config.paths.launch) else { return neverRuns("could_not_save") }
+            // The starter was told to end while this launch was being prepared: nothing is resumed.
+            if terminating { return neverRuns(nil) }
+            // Preparing took time (the version check, the fresh look for a supervisor): a Stop pressed in the
+            // browser, a closed pairing window or a cancel meanwhile withdraws the launch before it runs anything.
+            beforeResume?()
+            // The last look and the resume are one step against a withdrawal (`actionGate`): one that arrives during it is
+            // ordered after the resume, and the next pass ends the child.
+            actionGate.lock()
+            // That look may have waited for the intent's lock: the starter may have been told to end meanwhile.
+            guard stillWanted(), !terminating else { actionGate.unlock(); return neverRuns(nil) }
+            afterLastCheck?()
+            let resumed = signalRecorded(identity, SIGCONT)
+            actionGate.unlock()
+            guard resumed else { return fail("resume") }
+            record.phase = .running
+            guard JSONFile.write(record, to: config.paths.launch) else { return fail("could_not_save") }
+            if lastError?.hasPrefix("executable") == true || lastError?.hasPrefix("spawn") == true { lastError = nil }
+            log("launched pid \(identity.pid) purpose \(purpose.rawValue)")
+            return true
+        }
+    }
+
+    /// Whether a launch is still what was decided, looked at afresh: the intent's generation, and for a
+    /// pairing launch the operation and the app's open window. Asked at the point that lets a child run,
+    /// on every path that resumes one (the launch itself, and the recovery of a child left suspended).
+    private func launchStillWanted(_ adoption: Adoption, purpose: LaunchPurpose, op: String?, counter: Int) -> Bool {
+        let records = readRecords()
+        // An Off that is recorded and has not written `stopped` yet is a decision already: nothing is let run under it.
+        // A record that cannot be read may be one: nothing is let run on "cannot tell" either.
+        if records.pending.isNotKnown || records.pending.value?.kind == .stop { return false }
+        let intent = IntentFile.read(DataRoot(adoption.dataRoot))
+        switch purpose {
+        case .ordinary:
+            return intent.value?.desired == .running && intent.value?.counter == counter
+        case .pairing:
+            guard let p = records.pending.value, p.kind == .pairing, p.phase == .launching, p.id == op, !p.cancelling,
+                  p.acknowledged == true, !isWithdrawn(p.id),
+                  intent.value?.desired != .running, !intent.isNotKnown, !IntentRules.newerDecided(intent, than: p) else { return false }
+            return pairingAlive(p.id)
+        }
+    }
+
+    private func rotateLog() {
+        let log = config.paths.childLog
+        if let size = (try? FileManager.default.attributesOfItem(atPath: log.path))?[.size] as? Int, size > 5 << 20 {
+            let old = log.appendingPathExtension("1")
+            try? FileManager.default.removeItem(at: old)
+            try? FileManager.default.moveItem(at: log, to: old)
+        }
+    }
+
+    /// Design §6.5: SIGTERM to the child; after 20 s, SIGKILL to its group. Each after an identity check.
+    private func forcedEnd(_ p: ProcessIdentity) -> Bool {
+        guard readRecords().launch.value?.process == p, p.pid > 1 else { return false }
+        guard Proc.state(of: p).isAlive else { return true }
+        if let since = forcedSince[p.pid] {
+            if Date().timeIntervalSince(since) >= config.forcedKillAfter {
+                // The group only through its leader's checks: the leader must still be the recorded child.
+                // The leader is in that group, so it is already ending when it is signalled on its own (in case it
+                // left the group): that it is gone or going then is no refusal, and nothing is reported.
+                if signalRecorded(p, SIGKILL, group: true) { signalRecorded(p, SIGKILL, quiet: true) }
+            }
+        } else {
+            forcedSince[p.pid] = Date()
+            signalRecorded(p, SIGCONT)                          // a stopped child could not act on the request
+            signalRecorded(p, SIGTERM)
+        }
+        return true
+    }
+
+    /// Design §9. The sweep stays owed when the lease cannot be taken.
+    private func sweep(nonce: String) -> Bool {
+        let records = readRecords()
+        guard let adoption = records.adoption.value, var launch = records.launch.value, launch.nonce == nonce, launch.owesSweep else { return false }
+        if let p = launch.process, Proc.state(of: p) != .gone { return false }
+        if let failed = sweepFailedAt, Date().timeIntervalSince(failed) < 30 { return false }
+        guard let lease = Lease.take(DataRoot(adoption.dataRoot)) else { return false }
+        defer { lease.unlock() }
+        // A lab or tester build's launches all carry its own data root in the environment they started with.
+        let dataHome = config.expectedDataRoot == nil ? nil : config.extraEnvironment["XDG_DATA_HOME"]
+        let dead = Sweep.Launch(nonce: nonce, daemon: launch.process, unique: launch.unique, briglia: Driver.resolved(adoption.executable),
+                                dataHome: dataHome)
+        let outcome = Sweep.run(dead, settle: config.sweepSettle, stop: { [weak self] in self?.terminating ?? true }, table: .real)
+        if terminating { return false }
+        sweepNotExamined = outcome.notSwept
+        log("sweep of launch \(nonce.prefix(8)): ended \(outcome.ended), left alone \(outcome.notSwept) (started by it, or changed meanwhile: not this launch's by their own marker, or not examinable)\(outcome.clean ? "" : outcome.listingFailed ? ", the process listing failed" : ", not finished")")
+        guard outcome.clean else {
+            sweepFailedAt = Date()
+            return fail("sweep_failed")
+        }
+        if lastError == "sweep_failed" { lastError = nil }
+        launch.swept = true
+        return JSONFile.write(launch, to: config.paths.launch) || fail("could_not_save")
+    }
+
+    /// `pairing`: the pairing start whose hand-over this `quit` is. Its last check (a withdrawal that has arrived, a window
+    /// not heard from within the limit) comes after the look for a supervisor, and the gate (`actionGate`) is held from that
+    /// check through the request: a withdrawal that arrives meanwhile is ordered after it, and the hand-over step then
+    /// cancels what was asked (`quit_cancel`).
+    private func send(_ body: [String: Any], expecting type: String, attempt: Attempt, target: Target, toCancel: Bool,
+                      pairing: String? = nil) {
+        guard let adoption = readRecords().adoption.value, Proc.state(of: target.process).isAlive else { return }
+        // Design §11 at the decision itself: a quit goes to a Briglia the starter did not launch only when it is
+        // known, now, that no supervisor runs the assistants. Whoever answers says it; otherwise it is asked afresh.
+        if !target.owned, !toCancel {
+            let said = hostStatus(DataRoot(adoption.dataRoot))?.supervisor ?? discover(adoption, fresh: true)?.supervisor
+            guard said == false else { return }
+        }
+        if pairing != nil { afterSupervisorLook?() }
+        let gated = pairing != nil
+        if gated { actionGate.lock() }
+        defer { if gated { actionGate.unlock() } }
+        if let pairing {
+            guard !isWithdrawn(pairing), pairingAlive(pairing) else { return }
+            afterLastCheck?()
+        }
+        let ref = "q-\(UInt32.random(in: 0 ..< .max))"
+        guard case .success(let reply) = AppSocket.request(body, on: DataRoot(adoption.dataRoot).socket, expecting: type, ref: ref,
+                                                           limit: config.socketLimit),
+              reply["attempt"] as? String == attempt.id, let decision = QuitWire.decision(reply) else { return }
+        // The answer is stored against the operation as it is now.
+        guard let op = readRecords().pending.value else { return }
+        let next = Requests.decision(decision, attempt: attempt.id, toCancel: toCancel, op)
+        if next != op { JSONFile.write(next, to: config.paths.pending) }
+    }
+
+    /// Design §1.1, source 1a: the `PATH` of that one process, nothing else. False when the hand-over
+    /// must not go on: the stored folders cannot be read, the capture cannot be saved, or there is no
+    /// source at all for the folders the Briglia in Terminal used.
+    private func capturePath(_ target: Target) -> Bool {
+        let stored = storedToolFolders()
+        if stored.isNotKnown { return fail("tool_folders") }
+        var folders = stored.value ?? ToolFolders()
+        // Gone already: nothing to read; the pass sees that it is gone.
+        guard Proc.state(of: target.process).isAlive else { return true }
+        // Only the Briglia that answers on the adopted install's own socket, as this very process and instance, is read
+        // (a stale or copied operation could name any process); a lab or tester build's, only one that started with
+        // its data home.
+        guard let adoption = readRecords().adoption.value, let owner = hostStatus(DataRoot(adoption.dataRoot)),
+              owner.pid == target.process.pid, owner.instanceID == target.instanceID else {
+            return fail("tool_folders")
+        }
+        // One reading of its environment, between two readings of its image: the data home and the PATH are of
+        // the same program, the one that answered.
+        let image = Proc.image(of: target.process.pid)
+        let environment = Proc.environment(of: target.process.pid)
+        guard image != nil, Proc.image(of: target.process.pid) == image, startedWithOwnDataHome(environment) else { return fail("tool_folders") }
+        if let path = environment?["PATH"] {
+            folders.recordRan(path: path, from: "live", at: now())
+        } else if folders.ran.at == nil {
+            // Its environment cannot be read: the CLI's own record (source 1b).
+            guard let adoption = readRecords().adoption.value,
+                  let record = JSONFile.read(ToolFolders.CLIRecord.self, at: DataRoot(adoption.dataRoot).lastPath).value else {
+                return fail("tool_folders")
+            }
+            folders.recordRan(path: record.entries.joined(separator: ":"), from: "record", at: record.at)
+        } else {
+            return true                                     // an earlier capture stands
+        }
+        guard JSONFile.write(folders, to: config.paths.toolFolders) else { return fail("could_not_save") }
+        if lastError == "tool_folders" { lastError = nil }
+        return true
+    }
+
+    /// A lab or tester build: an environment a process started with carries the build's own data home. Always true
+    /// in a release build.
+    func startedWithOwnDataHome(_ environment: [String: String]?) -> Bool {
+        guard config.expectedDataRoot != nil, let home = config.extraEnvironment["XDG_DATA_HOME"] else { return true }
+        return environment?["XDG_DATA_HOME"] == home
+    }
+
+    /// Source 1b: the CLI's own record, read when a start finds no stored source 1. False when the folders
+    /// the Briglia in Terminal used may be lost by going on: the stored folders or the CLI's record cannot be
+    /// read (which is not "there is none"), or the record cannot be saved.
+    private func adoptRecordedPath(_ adoption: Adoption) -> Bool {
+        let stored = storedToolFolders()
+        if stored.isNotKnown { return false }
+        var folders = stored.value ?? ToolFolders()
+        guard folders.ran.at == nil else { return true }
+        switch JSONFile.read(ToolFolders.CLIRecord.self, at: DataRoot(adoption.dataRoot).lastPath) {
+        case .absent: return true                                   // this Briglia never wrote one: nothing to lose
+        case .notKnown: return false
+        case .value(let record):
+            folders.recordRan(path: record.entries.joined(separator: ":"), from: "record", at: record.at)
+            return JSONFile.write(folders, to: config.paths.toolFolders)
+        }
+    }
+
+    // MARK: requests (design §12)
+
+    public func handle(_ request: HostRequest) -> HostReply {
+        dispatchPrecondition(condition: .onQueue(queue))
+        lastAppContact = Date()
+        if shuttingDown || terminating { return HostReply(code: "refused", refusal: "shutting_down", snapshot: snapshot()) }
+        if config.rootCheck?() != nil { return HostReply(code: "refused", refusal: "needs_attention", refusalDetail: "root", snapshot: snapshot()) }
+        func apply(_ result: RequestResult) -> HostReply {
+            switch result {
+            case .record(let op):
+                guard JSONFile.write(op, to: config.paths.pending) else { return HostReply(code: "error", refusal: "could_not_save", snapshot: snapshot()) }
+                tick()
+                // The first pass may already have ended it with a reason the user must see now.
+                let refusals: Set<String> = ["needs", "another_owner", "supervised", "stale", "busy_ask", "could_not_save", "not_known"]
+                if let outcome = lastOutcome, outcome.id == op.id, refusals.contains(outcome.view) {
+                    return HostReply(code: "refused", refusal: outcome.view, refusalDetail: outcome.detail, snapshot: snapshot())
+                }
+                return HostReply(code: "recorded", snapshot: snapshot())
+            case .clear:
+                guard JSONFile.remove(config.paths.pending) else { return HostReply(code: "error", refusal: "could_not_save", snapshot: snapshot()) }
+                tick()
+                return HostReply(code: "recorded", snapshot: snapshot())
+            case .nothing:
+                tick()
+                return HostReply(code: "nothing", snapshot: snapshot())
+            case .refused(let why):
+                let code = why.code
+                return HostReply(code: "refused", refusal: code.name, refusalDetail: code.detail, snapshot: snapshot())
+            }
+        }
+        switch request {
+        case .snapshot:
+            return HostReply(code: "ok", snapshot: snapshot())
+        case .findBriglia:
+            candidates = Finder.find(places: config.places, home: config.home, minimumVersion: config.minimumVersion,
+                                     environment: baseEnvironment().merging(["PATH": ToolFolders.systemFolders.joined(separator: ":")]) { a, _ in a })
+            return HostReply(code: "ok", snapshot: snapshot(), candidates: candidates)
+        case .adopt(let index, let replace):
+            return adopt(index: index, replace: replace)
+        case .setConsent:
+            return updateAdoption { $0.hostedConsent = true }
+        case .setPermissionsFor(let value, let expected):
+            // Only for the install the app decided it for, always named: a record naming another one is refused, on the
+            // very read that is written (B2a round 4, finding 2; round 5, finding 2).
+            return updateAdoption(expect: expected) { $0.permissionsPassed = value }
+        case .start:
+            let seen = observe(forRequest: true)
+            let result = Requests.start(seen.records, seen.obs, fresh: makeFresh(seen.records.adoption.value))
+            // Only a start that is recorded touches the stored folders; one that would lose them is not recorded.
+            if case .record = result, let a = seen.records.adoption.value, !adoptRecordedPath(a) {
+                _ = fail("tool_folders")
+                return HostReply(code: "error", refusal: "tool_folders", snapshot: snapshot())
+            }
+            return apply(result)
+        case .retry:
+            let seen = observe(forRequest: true)
+            lastError = nil
+            sweepFailedAt = nil
+            let again = Requests.retry(seen.records, seen.obs, fresh: makeFresh(seen.records.adoption.value))
+            if case .record = again, let a = seen.records.adoption.value, !adoptRecordedPath(a) {
+                _ = fail("tool_folders")
+                return HostReply(code: "error", refusal: "tool_folders", snapshot: snapshot())
+            }
+            return apply(again)
+        case .stop(let instance, let confirmed):
+            let seen = observe(forRequest: true)
+            return apply(Requests.stop(instance: instance, condition: confirmed ? .confirmed : .idle, seen.records, seen.obs,
+                                       fresh: makeFresh(seen.records.adoption.value)))
+        case .stopAnyway(let id):
+            let seen = observe(forRequest: true)
+            return apply(Requests.stopAnyway(id: id, seen.records, seen.obs, fresh: makeFresh(seen.records.adoption.value)))
+        case .beginMove(let instance, let whenIdle):
+            let seen = observe(forRequest: true)
+            return apply(Requests.beginMove(instance: instance, whenIdle: whenIdle, seen.records, seen.obs, fresh: makeFresh(seen.records.adoption.value)))
+        case .beginTelegram, .beginPairing, .pairInstead:
+            // Not in this version (plan §21, milestone list): the first test copy has no pairing screens, and the
+            // app never sends these. The engine behind them stays below, unreachable, until those screens are
+            // built; it must be switched on again and reviewed again before any build that offers pairing.
+            guard Driver.pairingFromTheApp else {
+                return HostReply(code: "refused", refusal: "not_in_this_version", snapshot: snapshot())
+            }
+            return pairingRequest(request)
+        case .beginRestart(let instance, let whenIdle):
+            let seen = observe(forRequest: true)
+            return apply(Requests.beginRestart(instance: instance, whenIdle: whenIdle, seen.records, seen.obs, fresh: makeFresh(seen.records.adoption.value)))
+        case .beginSwitch:
+            let seen = observe(forRequest: true)
+            return apply(Requests.beginSwitch(seen.records, seen.obs, fresh: makeFresh(seen.records.adoption.value)))
+        case .sessionEnded:
+            discovered = nil
+            tick()
+            return HostReply(code: "ok", snapshot: snapshot())
+        case .pairingAlive(let id):
+            // Its arrival was noted already (`Service`); the first one for an operation is its acknowledgement, when it
+            // arrived within the limit (counted from its arrival, not from when the queue got to it).
+            let records = readRecords()
+            if let pending = records.pending.value, pending.id == id, acknowledgedInTime(id, at: pending.at) == true,
+               case .record(let op) = Requests.pairingAlive(id: id, records) {
+                guard JSONFile.write(op, to: config.paths.pending) else { return HostReply(code: "error", refusal: "could_not_save") }
+                tick()
+            }
+            return HostReply(code: "ok")
+        case .cancel(let id):
+            return apply(Requests.cancel(id: id, readRecords()))
+        case .probeAccess:
+            if let staged = AccessProbe.staged(home: config.home) { return HostReply(code: "ok", probe: AccessProbe.classify(staged)) }
+            let report = AccessProbe.run(executable: config.starterExecutable, home: config.home.path, environment: baseEnvironment())
+            return HostReply(code: "ok", probe: report)
+        case .readShellPath:
+            // A lab or tester build never runs the user's login shell (its startup files, in the real home).
+            guard config.readsShell else { return HostReply(code: "refused", refusal: "not_in_this_build", snapshot: snapshot()) }
+            // What cannot be read is never replaced by a new reading.
+            let stored = storedToolFolders()
+            if stored.isNotKnown { return HostReply(code: "error", refusal: "tool_folders", snapshot: snapshot()) }
+            let shell = ShellReading.loginShell()
+            let result = ShellReading.read(shell: shell, home: config.home.path, baseEnvironment: baseEnvironment())
+            var folders = stored.value ?? ToolFolders()
+            folders.recordShell(result, shellPath: shell, at: now())
+            guard JSONFile.write(folders, to: config.paths.toolFolders) else {
+                return HostReply(code: "error", refusal: "could_not_save", snapshot: snapshot())
+            }
+            tick()
+            return HostReply(code: "ok", snapshot: snapshot(), shellResult: folders.shell.lastResult, shellEntries: folders.shell.entries.count)
+        }
+    }
+
+    /// Pairing from the app (Beta B design §6.1): on.
+    static let pairingFromTheApp = true
+
+    /// The engine behind pairing from the app (design §7.3). Unreachable while `pairingFromTheApp` is false.
+    private func pairingRequest(_ request: HostRequest) -> HostReply {
+        func apply(_ result: RequestResult) -> HostReply {
+            switch result {
+            case .record(let op):
+                guard JSONFile.write(op, to: config.paths.pending) else { return HostReply(code: "error", refusal: "could_not_save", snapshot: snapshot()) }
+                tick()
+                return HostReply(code: "recorded", snapshot: snapshot())
+            case .clear, .nothing:
+                tick()
+                return HostReply(code: "nothing", snapshot: snapshot())
+            case .refused(let why):
+                // A stale refusal comes from this request's own look, which may be newer than the last view published:
+                // a pass first, so the reply shows what caused it (the window's intro is made again from that).
+                if why == .stale { tick() }
+                let code = why.code
+                return HostReply(code: "refused", refusal: code.name, refusalDetail: code.detail, snapshot: snapshot())
+            }
+        }
+        switch request {
+        case .beginTelegram(let instance, let seenCounter):
+            let seen = observe(forRequest: true)
+            return apply(Requests.beginTelegram(instance: instance, seenCounter: seenCounter, seen.records, seen.obs,
+                                                fresh: makeFresh(seen.records.adoption.value)))
+        case .beginPairing(let instance):
+            // No heartbeat is seeded: the operation waits for the app's first one, its acknowledgement (§6.1 item 1).
+            let seen = observe(forRequest: true)
+            return apply(Requests.beginPairing(instance: instance, seen.records, seen.obs, fresh: makeFresh(seen.records.adoption.value)))
+        case .pairInstead(let id):
+            let seen = observe(forRequest: true)
+            return apply(Requests.pairInstead(id: id, seen.records, seen.obs, fresh: makeFresh(seen.records.adoption.value)))
+        default:
+            return HostReply(code: "refused", refusal: "not_in_this_version", snapshot: snapshot())
+        }
+    }
+
+    private func updateAdoption(expect: String? = nil, _ change: (inout Adoption) -> Void) -> HostReply {
+        guard var adoption = readRecords().adoption.value else { return HostReply(code: "refused", refusal: "off", snapshot: snapshot()) }
+        // Checked again on the record that is written (the same read).
+        if let expect, AdoptionDigest.of(adoption.executable) != expect { return HostReply(code: "refused", refusal: "stale", snapshot: snapshot()) }
+        change(&adoption)
+        guard JSONFile.write(adoption, to: config.paths.adoption) else { return HostReply(code: "error", refusal: "could_not_save", snapshot: snapshot()) }
+        tick()
+        return HostReply(code: "ok", snapshot: snapshot())
+    }
+
+    /// Design §8.1 step 3: the starter checks the candidate again and writes the adoption. Nothing is launched.
+    private func adopt(index: Int, replace: Bool) -> HostReply {
+        guard candidates.indices.contains(index) else { return HostReply(code: "refused", refusal: "stale", snapshot: snapshot()) }
+        let candidate = candidates[index]
+        guard candidate.rejected == nil, !candidate.tooOld, Finder.pathProblem(candidate.path, home: config.home) == nil else {
+            return HostReply(code: "refused", refusal: "needs_repair", refusalDetail: candidate.rejected ?? "too_old", snapshot: snapshot())
+        }
+        let records = readRecords()
+        if records.adoption.isNotKnown || records.launch.isNotKnown || records.pending.isNotKnown {
+            return HostReply(code: "refused", refusal: "needs_attention", refusalDetail: "records", snapshot: snapshot())
+        }
+        if let existing = records.adoption.value {
+            if existing.executable == candidate.path { return HostReply(code: "ok", snapshot: snapshot()) }
+            // Nothing of the adopted install may be unfinished: no launch in flight, no sweep owed.
+            let unfinished = records.launch.value.map { $0.phase != .ended || $0.owesSweep } ?? false
+            guard replace, !unfinished, records.pending == .absent else {
+                return HostReply(code: "refused", refusal: "another_owner", refusalDetail: "adopted", snapshot: snapshot())
+            }
+        }
+        var probe = Adoption(executable: candidate.path, dataRoot: "")
+        guard let found = discover(probe, fresh: true), found.hostAPI >= Flavor.minimumHostAPI, let root = found.dataRoot, root.hasPrefix("/") else {
+            return HostReply(code: "refused", refusal: "needs_repair", refusalDetail: "discover", snapshot: snapshot())
+        }
+        // A lab or tester build adopts only its own install: a data root that is not the expected one is never recorded.
+        guard Flavor.dataRootFits(root, expected: config.expectedDataRoot) else {
+            return HostReply(code: "refused", refusal: "needs_repair", refusalDetail: "data_root", snapshot: snapshot())
+        }
+        probe.dataRoot = root
+        guard JSONFile.write(probe, to: config.paths.adoption) else { return HostReply(code: "error", refusal: "could_not_save", snapshot: snapshot()) }
+        // A record that cannot be taken in now does not stop the adoption: the launch itself takes it in, or refuses.
+        _ = adoptRecordedPath(probe)
+        tick()
+        return HostReply(code: "ok", snapshot: snapshot())
+    }
+
+    // MARK: the starter being ended (design §8.3)
+
+    /// The starter was told to end. Callable from any thread, and it does not wait for the pass in
+    /// flight: from this moment no effect spawns, resumes, sweeps, sends or writes, and the running
+    /// child gets its SIGTERM now, not after whatever the pass was doing.
+    public func beginShutdown() {
+        flagLock.lock()
+        terminatingFlag = true
+        flagLock.unlock()
+        if let launch = JSONFile.read(LaunchRecord.self, at: config.paths.launch).value, let p = launch.process,
+           launch.phase == .running, Proc.state(of: p).isAlive {
+            signalRecorded(p, SIGCONT)
+            signalRecorded(p, SIGTERM)
+        }
+    }
+
+    /// On the queue, after the pass in flight: waits for the child up to `seconds`. A child that was
+    /// spawned and never resumed has run nothing and is ended. Writes nothing to the intent.
+    public func shutDown(wait seconds: Double = 20) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        beginShutdown()
+        shuttingDown = true
+        timer?.cancel()
+        guard var launch = readRecords().launch.value, let p = launch.process, Proc.state(of: p).isAlive else { return }
+        switch launch.phase {
+        case .spawned:
+            if Proc.state(of: p) == .alive(stopped: true) {
+                launch.neverRan = true
+                JSONFile.write(launch, to: config.paths.launch)
+                signalRecorded(p, SIGKILL)
+                _ = Proc.waitGone(p, seconds: 3)
+            }
+        case .running:
+            signalRecorded(p, SIGCONT)
+            signalRecorded(p, SIGTERM)
+            _ = Proc.waitGone(p, seconds: seconds)
+        case .launching, .ended:
+            break
+        }
+    }
+}

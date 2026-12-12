@@ -1,0 +1,12 @@
+# A stand-in "Briglia in Terminal" runs in the lab roots (scripts/lab.sh outside start): the window shows it, and its
+# banner moves it. The install must have been adopted with full access (story 08), or "Give access" is the banner
+# on screen and `banner move` presses nothing.
+wait 20 row=10
+shot 01-in-terminal
+banner move
+wait 5 question=yes
+shot 02-move-question
+answer yes move
+wait 60 row=6
+shot 03-moved-on
+quit

@@ -1,0 +1,29 @@
+# A Briglia that is already running, started outside this app (in Terminal, or by its own start script).
+# Setup adopts it with less access (the access probe finds none: nothing was granted), skips the email step,
+# and moves it under the app's starter. Used for the virtual Mac's first install and for the test assistant.
+wait 15 setup=welcome
+shot 01-welcome
+setup acceptTerms
+setup next
+wait 30 found=installed
+setup understood
+shot 02-found
+setup next
+wait 60 background=enabled
+wait 90 adopted=yes
+wait 30 access=not_detected
+shot 03-permissions
+setup lessAccess
+setup lessAccessConfirmed
+wait 15 setup=email
+shot 04-email
+setup emailSkip
+wait 30 setup=move
+shot 05-move
+setup moveNow
+wait 90 setup=done
+shot 06-done
+setup finish
+wait 120 row=6
+shot 07-on
+quit

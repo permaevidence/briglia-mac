@@ -1,0 +1,85 @@
+name: "Release Briglia for Mac"
+on: {"push":{"tags":["v*"]}}
+permissions: {"contents":"read"}
+env: {"PRODUCT":"${{ vars.MAC_PRODUCT }}"}
+concurrency: {"group":"briglia-mac-release","cancel-in-progress":false}
+jobs:
+  authorize:
+    runs-on: "macos-15"
+    permissions: {"contents":"read"}
+    outputs: {"version":"${{ steps.step.outputs.version }}","sequence":"${{ steps.step.outputs.sequence }}","commit":"${{ steps.step.outputs.commit }}","product":"${{ steps.step.outputs.product }}"}
+    if: "github.repository == 'permaevidence/briglia-mac'"
+    steps:
+      - {"uses":"permaevidence/briglia-mac/scripts/release@main","env":{"GH_TOKEN":"${{ github.token }}","MATTEO":"${{ vars.MATTEO }}","PROMOTER":"${{ vars.PROMOTER }}","PROMOTION_APP_ID":"${{ vars.PROMOTION_APP_ID }}"}}
+      - {"uses":"actions/checkout@v4","with":{"persist-credentials":false}}
+      - {"uses":"actions/setup-node@v4","with":{"node-version":"24"}}
+      - {"id":"step","run":"node scripts/release/step.mjs authorize --execute","env":{"GH_TOKEN":"${{ github.token }}","PROMOTER":"${{ vars.PROMOTER }}"}}
+
+  build:
+    needs: "authorize"
+    runs-on: "macos-15"
+    permissions: {"contents":"read"}
+    outputs: {"record":"${{ steps.step.outputs.record }}"}
+    steps:
+      - {"uses":"actions/checkout@v4","with":{"persist-credentials":false}}
+      - {"uses":"actions/setup-node@v4","with":{"node-version":"24"}}
+      - {"id":"step","run":"scripts/release/build.sh --release","env":{"AUTHORIZED_COMMIT":"${{ needs.authorize.outputs.commit }}","BRIGLIA_STAMP":"${{ needs.authorize.outputs.sequence }}"}}
+      - {"uses":"actions/upload-artifact@v4","with":{"name":"unsigned","path":"assembly.tar","if-no-files-found":"error","compression-level":0}}
+
+  tap-1:
+    needs: ["authorize","build"]
+    runs-on: "macos-15"
+    permissions: {"contents":"read"}
+    outputs: {"record":"${{ steps.step.outputs.record }}"}
+    name: "Tap 1 of 2 — Apple signing for Briglia for Mac ${{ needs.authorize.outputs.version }}. Nothing is published yet."
+    environment: "tap-1-apple-signing"
+    steps:
+      - {"uses":"actions/checkout@v4","with":{"persist-credentials":false}}
+      - {"uses":"actions/setup-node@v4","with":{"node-version":"24"}}
+      - {"uses":"actions/download-artifact@v4","with":{"name":"unsigned","path":"."}}
+      - {"id":"step","run":"node scripts/release/step.mjs sign --execute","env":{"RECORD":"${{ needs.build.outputs.record }}","P12_BASE64":"${{ secrets.P12_BASE64 }}","P12_PASSWORD":"${{ secrets.P12_PASSWORD }}","ASC_PRIVATE_KEY":"${{ secrets.ASC_PRIVATE_KEY }}","ASC_KEY_ID":"${{ secrets.ASC_KEY_ID }}","ASC_ISSUER_ID":"${{ secrets.ASC_ISSUER_ID }}"}}
+      - {"uses":"actions/upload-artifact@v4","with":{"name":"candidate","path":"candidate/","if-no-files-found":"error","compression-level":0}}
+
+  verify-candidate:
+    needs: "tap-1"
+    runs-on: "macos-15"
+    permissions: {"contents":"read"}
+    outputs: {"record":"${{ steps.step.outputs.record }}"}
+    steps:
+      - {"uses":"actions/checkout@v4","with":{"persist-credentials":false}}
+      - {"uses":"actions/setup-node@v4","with":{"node-version":"24"}}
+      - {"uses":"actions/download-artifact@v4","with":{"name":"candidate","path":"candidate"}}
+      - {"id":"step","run":"node scripts/release/step.mjs verify --execute","env":{"RECORD":"${{ needs.tap-1.outputs.record }}"}}
+
+  publish-candidate:
+    needs: "verify-candidate"
+    runs-on: "macos-15"
+    permissions: {"contents":"write"}
+    outputs: {"record":"${{ steps.step.outputs.record }}"}
+    environment: "mac-publish"
+    steps:
+      - {"uses":"actions/checkout@v4","with":{"persist-credentials":false}}
+      - {"uses":"actions/setup-node@v4","with":{"node-version":"24"}}
+      - {"uses":"actions/download-artifact@v4","with":{"name":"candidate","path":"candidate"}}
+      - {"id":"step","run":"node scripts/release/step.mjs candidate --execute","env":{"RECORD":"${{ needs.verify-candidate.outputs.record }}","GH_TOKEN":"${{ github.token }}"}}
+
+  verify-public:
+    needs: "publish-candidate"
+    runs-on: "macos-15"
+    permissions: {"contents":"read"}
+    outputs: {"record":"${{ steps.step.outputs.record }}"}
+    steps:
+      - {"uses":"actions/checkout@v4","with":{"persist-credentials":false}}
+      - {"uses":"actions/setup-node@v4","with":{"node-version":"24"}}
+      - {"id":"step","run":"node scripts/release/step.mjs public --execute","env":{"RECORD":"${{ needs.publish-candidate.outputs.record }}"}}
+
+  tap-2:
+    needs: ["authorize","verify-public"]
+    runs-on: "macos-15"
+    permissions: {"contents":"write"}
+    name: "Tap 2 of 2 — Publish Briglia for Mac ${{ needs.authorize.outputs.version }} to users (its files passed the public check)."
+    environment: "tap-2-publish-release"
+    steps:
+      - {"uses":"actions/checkout@v4","with":{"persist-credentials":false}}
+      - {"uses":"actions/setup-node@v4","with":{"node-version":"24"}}
+      - {"id":"step","run":"node scripts/release/step.mjs publish --execute","env":{"RECORD":"${{ needs.verify-public.outputs.record }}","GH_TOKEN":"${{ github.token }}","RELEASE_KEY":"${{ secrets[env.PRODUCT == 'briglia-mac-staging' && 'STAGING_RELEASE_KEY' || 'PRODUCTION_RELEASE_KEY'] }}"}}

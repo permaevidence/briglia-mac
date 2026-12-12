@@ -1,0 +1,6 @@
+# Briglia runs under the starter, idle: Off.
+wait 20 row=6
+press stop
+wait 40 row=15
+shot 01-off
+quit

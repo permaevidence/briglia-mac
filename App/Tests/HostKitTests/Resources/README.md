@@ -1,0 +1,1 @@
+Generate ReleaseTools.json before Swift tests with `node scripts/release/test/swift-fixtures.mjs --write` from the repository root. CI does this before SwiftPM copies the resources. The file contains test-only public data.

@@ -1,0 +1,201 @@
+import Foundation
+import StarterCore
+
+/// What Briglia says about itself, decoded. Anything it reports as
+/// "not_known" stays unknown here (nil); it never becomes false or zero.
+public struct Display: Codable, Equatable, Sendable {
+    public var assistantName: String?
+    public var provider: String?
+    public var model: String?
+    public var telegramBot: String?
+    public var telegramKnown: Bool
+    public var phones: [String]?
+
+    public init(assistantName: String? = nil, provider: String? = nil, model: String? = nil, telegramBot: String? = nil,
+                telegramKnown: Bool = false, phones: [String]? = nil) {
+        self.assistantName = assistantName; self.provider = provider; self.model = model
+        self.telegramBot = telegramBot; self.telegramKnown = telegramKnown; self.phones = phones
+    }
+
+    init(_ object: [String: Any]?) {
+        func text(_ key: String) -> String? {
+            guard let s = object?[key] as? String, s != "not_known", !s.isEmpty else { return nil }
+            return s
+        }
+        assistantName = text("assistant_name"); provider = text("provider"); model = text("model")
+        telegramBot = text("telegram_bot")
+        telegramKnown = object.map { ($0["telegram_bot"] as? String) != "not_known" && $0.keys.contains("telegram_bot") } ?? false
+        phones = object?["phones"] as? [String]
+    }
+}
+
+/// What Briglia says about its own email address (AgentMail). The key itself
+/// never leaves the CLI: at most its last four characters are reported, and
+/// no more than four are ever kept here, whatever arrives.
+public struct EmailFacts: Codable, Equatable, Sendable {
+    public var provider: String?
+    public var last4: String?
+    public var inbox: String?
+    public init(provider: String? = nil, last4: String? = nil, inbox: String? = nil) { self.provider = provider; self.last4 = last4; self.inbox = inbox }
+
+    /// nil when the block is missing or its key state is "not_known".
+    static func decode(_ any: Any?) -> EmailFacts? {
+        guard let o = any as? [String: Any], o.keys.contains("agentmail_key_last4") else { return nil }
+        let raw = o["agentmail_key_last4"] as? String
+        if raw == "not_known" { return nil }
+        let inbox = o["agentmail_inbox"] as? String
+        return EmailFacts(provider: o["provider"] as? String, last4: raw.map { String($0.suffix(4)) }, inbox: inbox == "not_known" ? nil : inbox)
+    }
+}
+
+enum Tri {
+    /// A Bool, or nil for "not_known" and for anything that is not a Bool.
+    static func bool(_ any: Any?) -> Bool? {
+        if any is String { return nil }
+        if let n = any as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue }
+        return nil
+    }
+    static func int(_ any: Any?) -> Int? {
+        if any is String { return nil }
+        if let n = any as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { return n.intValue }
+        return nil
+    }
+}
+
+/// The running Briglia's own last look at its landing folder (~/Documents/Briglia, where it keeps the projects it
+/// works on), as the CLI defines it: `host_status` only, from CLI 0.2.76 on. nil is "not known": the key missing,
+/// `not_known`, or a value this app does not know.
+public enum Landing: String, Codable, Equatable, Sendable {
+    /// Its look worked (it made the folder if it was missing).
+    case available
+    /// macOS has not answered its question yet (asked more than 3 seconds ago).
+    case waiting
+    /// macOS refused (it looks again every 60 seconds).
+    case notAllowed = "not_allowed"
+}
+
+/// The reply to `host_status` (design §4.2).
+public struct OwnerStatus: Codable, Equatable, Sendable {
+    public var instanceID: String
+    public var pid: Int32
+    public var startTime: Int
+    public var ownerKind: String
+    public var tty: Bool
+    public var hostAPI: Int
+    public var version: String
+    public var mode: String
+    public var taskActive: Bool
+    public var admissionOpen: Bool
+    /// nil: the owner answered `not_known` (it could not read its store). Never "no" or "none".
+    public var telegram: Bool?
+    public var phonesPaired: Int?
+    public var phoneSwitchSaved: Bool?
+    public var phoneSwitchRunning: Bool
+    public var pairingOpen: Bool
+    public var pairingSerial: Int
+    /// The saved choice as the owner read it; nil when it could not read it (never "on" by default).
+    public var keepAwakeWanted: Bool?
+    public var keepAwakeHeld: Bool
+    public var keepAwakeConfirmed: String
+    public var registry: Bool?
+    /// nil: not known. Nothing is launched and no `quit` is sent to a Briglia in Terminal on it.
+    public var supervisor: Bool?
+    public var display: Display
+    public var email: EmailFacts?
+    public var landing: Landing? = nil
+    /// What this running owner understands. The installed CLI may already be newer.
+    public var capabilities: [String]? = nil
+
+    public static func decode(_ o: [String: Any]) -> OwnerStatus? {
+        guard let instance = o["instance_id"] as? String, let pid = Tri.int(o["pid"]), let start = Tri.int(o["start_time"]),
+              let owner = o["owner"] as? [String: Any], let kind = owner["kind"] as? String else { return nil }
+        let channels = o["channels"] as? [String: Any] ?? [:]
+        let pairing = channels["pairing"] as? [String: Any] ?? [:]
+        let awake = o["keep_awake"] as? [String: Any] ?? [:]
+        let assistants = o["assistants"] as? [String: Any] ?? [:]
+        return OwnerStatus(
+            instanceID: instance, pid: Int32(pid), startTime: start, ownerKind: kind, tty: Tri.bool(owner["tty"]) ?? false,
+            hostAPI: Tri.int(o["host_api"]) ?? 0, version: o["version"] as? String ?? "", mode: o["mode"] as? String ?? "full",
+            taskActive: Tri.bool((o["task"] as? [String: Any])?["active"]) ?? false,
+            admissionOpen: (o["admission"] as? String ?? "open") == "open",
+            telegram: Tri.bool(channels["telegram"]), phonesPaired: Tri.int(channels["phones_paired"]),
+            phoneSwitchSaved: Tri.bool(channels["phone_switch_saved"]),
+            phoneSwitchRunning: Tri.bool(channels["phone_switch_running"]) ?? false,
+            pairingOpen: Tri.bool(pairing["open"]) ?? false, pairingSerial: Tri.int(pairing["serial"]) ?? 0,
+            keepAwakeWanted: Tri.bool(awake["wanted"]), keepAwakeHeld: Tri.bool(awake["held"]) ?? false,
+            keepAwakeConfirmed: awake["confirmed"] as? String ?? "unknown",
+            registry: Tri.bool(assistants["registry"]), supervisor: Tri.bool(assistants["supervisor"]),
+            display: Display(o["display"] as? [String: Any]), email: EmailFacts.decode(o["email"]),
+            landing: (o["landing"] as? String).flatMap(Landing.init(rawValue:)), capabilities: o["capabilities"] as? [String])
+    }
+
+    /// What the rules need of it.
+    public var core: HostStatus {
+        HostStatus(instanceID: instanceID, pid: pid, startTime: startTime, ownerKind: OwnerKind(rawValue: ownerKind) ?? .terminalDaemon,
+                   taskActive: taskActive, admissionOpen: admissionOpen, telegram: telegram, phonesPaired: phonesPaired,
+                   phoneSwitchSaved: phoneSwitchSaved, pairingOpen: pairingOpen, pairingSerial: pairingSerial)
+    }
+}
+
+/// The answer of `setup-api discover` (design §4.5): stored facts only.
+public struct Discovered: Codable, Equatable, Sendable {
+    public var hostAPI: Int
+    public var version: String
+    public var dataRoot: String?
+    public var providerConfigured: Bool?
+    public var nameConfigured: Bool?
+    public var telegram: Bool?
+    public var phonesPaired: Int?
+    public var phoneSwitchSaved: Bool?
+    public var keepAwake: Bool?
+    public var telegramPairOperation: String?
+    /// The receipt could be read (`telegram_pair_operation` present and not `not_known`): only then does its absence
+    /// say that no pairing was saved.
+    public var telegramPairOperationKnown: Bool
+    public var registry: Bool?
+    public var supervisor: Bool?
+    public var display: Display
+    public var email: EmailFacts?
+
+    public static func decode(_ data: Data) -> Discovered? {
+        guard let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], Tri.bool(o["ok"]) == true,
+              let api = Tri.int(o["host_api"]) else { return nil }
+        let assistants = o["assistants"] as? [String: Any] ?? [:]
+        let receipt = o["telegram_pair_operation"] as? String
+        return Discovered(hostAPI: api, version: o["version"] as? String ?? "", dataRoot: o["data_root"] as? String,
+                          providerConfigured: Tri.bool(o["provider_configured"]), nameConfigured: Tri.bool(o["name_configured"]),
+                          telegram: Tri.bool(o["telegram_configured"]), phonesPaired: Tri.int(o["phones_paired"]),
+                          phoneSwitchSaved: Tri.bool(o["phone_switch_saved"]), keepAwake: Tri.bool(o["keep_awake"]),
+                          telegramPairOperation: receipt == "not_known" ? nil : receipt,
+                          telegramPairOperationKnown: o.keys.contains("telegram_pair_operation") && receipt != "not_known",
+                          registry: Tri.bool(assistants["registry"]), supervisor: Tri.bool(assistants["supervisor"]),
+                          display: Display(o["display"] as? [String: Any]), email: EmailFacts.decode(o["email"]))
+    }
+
+    public var facts: Facts {
+        Facts(telegram: telegram, phonesPaired: phonesPaired, phoneSwitchSaved: phoneSwitchSaved, telegramPairOperation: telegramPairOperation,
+              telegramPairOperationKnown: telegramPairOperationKnown)
+    }
+}
+
+public enum QuitWire {
+    /// The decision carried by a `quit_result` or `quit_cancel_result`.
+    public static func decision(_ reply: [String: Any]) -> QuitDecision? {
+        switch reply["decision"] as? String {
+        case "accepted": return .accepted
+        case "stale": return .stale
+        case "superseded": return .superseded
+        case "cancelled": return .cancelled
+        case "refused":
+            let reason = reply["reason"] as? String ?? ""
+            if reason.hasPrefix("busy") { return .busy }
+            switch reason {
+            case "closing": return .closing
+            case "intent_write_failed": return .intentWriteFailed
+            case "cancelled": return .cancelled
+            default: return nil
+            }
+        default: return nil
+        }
+    }
+}

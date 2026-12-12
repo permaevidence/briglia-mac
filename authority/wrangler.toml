@@ -1,0 +1,37 @@
+# Briglia update authority. Owner: Perma Evidence SA. Design: BRIGLIA_MAC_APP_BETA_B_DESIGN.md §8.3 (private docs).
+# Secrets (never in this file): ANSWER_KEY (Ed25519 JWK, generated in memory and piped into `wrangler secret put`),
+# ANSWER_KEY_ID. Deployment is an announced account step through tools/deploy.sh.
+name = "briglia-update-authority"
+main = "src/worker.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+preview_urls = false
+logpush = false
+
+# One Durable Object per product holds the committed state (strongly consistent; SQLite-backed, on the free plan).
+[[durable_objects.bindings]]
+name = "STATE"
+class_name = "ProductState"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ProductState"]
+
+# Products and their release PUBLIC keys. The production values are filled in at deployment (B8): the app release
+# key's public half for "briglia-mac", the staging key's for "briglia-mac-staging". Never a test or dev clock here.
+[vars]
+PRODUCTS = '{"briglia-mac":{"release_keys":[{"key_id":"briglia-mac-release-v1","public_key_hex":""}],"delay_seconds":14400,"bundle_id":"com.permaevidence.briglia.mac"},"briglia-mac-staging":{"release_keys":[{"key_id":"briglia-mac-staging-release-v1","public_key_hex":""}],"delay_seconds":14400,"bundle_id":"com.permaevidence.briglia.mac"}}'
+
+# Approximate, per Cloudflare location (Workers rate-limiting binding).
+[[ratelimits]]
+name = "IP_LIMITER"
+namespace_id = "7401"
+simple = { limit = 30, period = 60 }
+
+[[ratelimits]]
+name = "PUT_LIMITER"
+namespace_id = "7402"
+simple = { limit = 5, period = 60 }
+
+[observability]
+enabled = false

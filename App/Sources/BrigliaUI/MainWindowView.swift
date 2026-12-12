@@ -1,0 +1,260 @@
+import SwiftUI
+
+/// The main window (plan §21.4): the assistant, the button, the state in
+/// words, at most one banner, two rows. Nothing else.
+public struct MainWindowView: View {
+    var face: MainFace
+    var lang: Lang
+    var question: Question?
+    var perform: (Action) -> Void
+    var answer: (Action?) -> Void
+    var openSettings: () -> Void
+
+    public init(face: MainFace, lang: Lang, question: Question? = nil, perform: @escaping (Action) -> Void = { _ in },
+                answer: @escaping (Action?) -> Void = { _ in }, openSettings: @escaping () -> Void = {}) {
+        self.face = face; self.lang = lang; self.question = question; self.perform = perform; self.answer = answer; self.openSettings = openSettings
+    }
+
+    public var body: some View {
+        let l = L(lang, name: face.name)
+        ZStack {
+            Theme.paper
+            VStack(spacing: 0) {
+                HStack {
+                    Spacer()
+                    Button(action: openSettings) {
+                        Image(systemName: "gearshape").font(.system(size: 14)).foregroundStyle(Theme.soft)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(l("Settings", "Impostazioni"))
+                }
+                .padding(.horizontal, 16).padding(.top, 12)
+
+                Mascot(size: 58).padding(.top, 2)
+                Text(face.name).font(Theme.title(19)).foregroundStyle(Theme.ink).padding(.top, 8)
+
+                PowerButton(look: face.button, label: face.buttonLabel) { perform(face.press) }
+                    .padding(.top, 12)
+
+                Text(face.title).font(Theme.title(21)).foregroundStyle(Theme.ink).multilineTextAlignment(.center)
+                    .padding(.top, 14).padding(.horizontal, 24)
+                    .accessibilityAddTraits(.isHeader)
+                if !face.line.isEmpty || face.lineAction != nil {
+                    HStack(spacing: 4) {
+                        Text(face.line).font(Theme.body(12.5)).foregroundStyle(Theme.soft).multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let action = face.lineAction {
+                            Text("·").foregroundStyle(Theme.faint)
+                            Button(action.label) { perform(action.action) }.buttonStyle(LinkStyle())
+                        }
+                    }
+                    .padding(.top, 8).padding(.horizontal, 30)
+                }
+
+                Spacer(minLength: 10)
+
+                VStack(spacing: 12) {
+                    if let banner = face.banner { BannerView(banner, perform: perform) }
+                    Card(padding: 0) {
+                        VStack(spacing: 0) {
+                            row(l("Provider", "Fornitore"), face.provider) { perform(.addProvider) }
+                            Rectangle().fill(Theme.line).frame(height: 1).padding(.horizontal, 14)
+                            row(l("Talk to it from", "Gli parli da"), face.talk) { perform(.pair) }
+                        }
+                    }
+                    if let footer = face.footer {
+                        if let action = face.footerAction {
+                            Button { perform(action) } label: {
+                                Label(footer, systemImage: "arrow.up.circle").font(Theme.body(12, weight: .medium)).foregroundStyle(Theme.chestnut)
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Label(footer, systemImage: "arrow.up.circle").font(Theme.body(12, weight: .medium)).foregroundStyle(Theme.chestnut)
+                        }
+                    }
+                }
+                .padding(.horizontal, 22).padding(.bottom, 22)
+            }
+            if let question {
+                Theme.dim
+                QuestionSheet(question, answer: answer)
+            }
+        }
+        .frame(width: Theme.mainSize.width, height: Theme.mainSize.height)
+    }
+
+    private func row(_ title: String, _ value: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Text(title).font(Theme.body(12.5, weight: .semibold)).foregroundStyle(Theme.ink)
+                Spacer(minLength: 8)
+                Text(value).font(Theme.body(12.5)).foregroundStyle(Theme.soft).lineLimit(1).truncationMode(.tail)
+                Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.faint)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+public enum Questions {
+    /// The update notice (Beta B design §8.5): [Update] is bound to this release; [Later] hides it until a later check.
+    public static func update(_ l: L, version: String, digest: String, serial: Int) -> Question {
+        Question(title: l("Briglia for Mac \(version) is available.", "Briglia per Mac \(version) è disponibile."),
+                 text: l("It replaces this app. Your settings and {name} stay as they are.",
+                         "Sostituisce questa app. Le impostazioni e {name} restano come sono."),
+                 confirm: l("Update", "Aggiorna"), cancel: l("Later", "Più tardi"), action: .installUpdate(digest: digest, serial: serial))
+    }
+
+    /// The exchange is finished. Only opening the installed copy needs another try.
+    public static func openAgain(_ l: L, restored: Bool) -> Question {
+        let title = restored
+            ? l("The previous version of Briglia for Mac was restored.", "Briglia per Mac è tornato alla versione precedente.")
+            : l("Briglia for Mac was updated.", "Briglia per Mac è stato aggiornato.")
+        return Question(title: title, text: l("Open it again to finish.", "Riaprilo per completare l'operazione."),
+                        confirm: l("Open again", "Riapri"), cancel: l("Quit", "Esci"), action: .openAgain)
+    }
+
+    /// Neither copy could be identified. The window offers no further operation on them.
+    public static func updateDamaged(_ l: L) -> Question {
+        Question(title: l("The app's update was interrupted and could not be finished.",
+                          "L'aggiornamento dell'app si è interrotto e non è stato possibile completarlo."),
+                 text: l("Download Briglia for Mac again from briglia.dev.", "Scarica di nuovo Briglia per Mac da briglia.dev."),
+                 confirm: "", cancel: l("Close", "Chiudi"), action: .none)
+    }
+
+    /// §8.5: any step of [Update] failed.
+    public static func updateFailed(_ l: L) -> Question {
+        Question(title: l("The update could not be installed.", "Non è stato possibile installare l'aggiornamento."),
+                 text: l("Your current version keeps working.", "La versione attuale continua a funzionare."),
+                 confirm: l("OK", "OK"), cancel: l("Close", "Chiudi"), action: .none)
+    }
+
+    /// Off while a task runs asks once (plan §21.4).
+    public static func busy(_ l: L, instance: String?) -> Question {
+        Question(title: l("{name} is in the middle of a task.", "{name} sta svolgendo un lavoro."),
+                 text: l("Turn it off anyway? The task stops.", "Spegnerlo comunque? Il lavoro si interrompe."),
+                 confirm: l("Turn off", "Spegni"), cancel: l("Cancel", "Annulla"), action: .stop(instance: instance, confirmed: true))
+    }
+
+    /// A first press of On on an adopted install whose checks are satisfied (plan §21.2.3).
+    public static func firstStart(_ l: L) -> Question {
+        Question(title: l("Turn Briglia on in the background?", "Accendere Briglia in background?"),
+                 text: l("This app keeps it running in the background and starts it when you log in. You talk to it from your iPhone or Telegram.",
+                         "Questa app lo tiene in funzione in background e lo avvia quando accedi. Gli parli dal tuo iPhone o da Telegram."),
+                 confirm: l("Turn on", "Accendi"), cancel: l("Cancel", "Annulla"), action: .start)
+    }
+
+    public static func noChannel(_ l: L) -> Question {
+        Question(title: l("No way to talk to Briglia yet", "Ancora nessun modo per parlare con Briglia"),
+                 text: l("Briglia has no phone or Telegram to talk through, and in the background there is no Terminal window to talk in.",
+                         "Briglia non ha un telefono né Telegram con cui parlare, e in background non c'è una finestra del Terminale in cui farlo."),
+                 detail: l("Pair your iPhone or Telegram first.", "Prima abbina il tuo iPhone o Telegram."),
+                 confirm: l("Pair…", "Abbina…"), cancel: l("Cancel", "Annulla"), action: .pair)
+    }
+
+    public static func notKnown(_ l: L) -> Question {
+        Question(title: l("Briglia could not read its pairing data", "Briglia non è riuscito a leggere i dati di abbinamento"),
+                 text: l("Nothing was started. Try again in a moment.", "Non è stato avviato nulla. Riprova tra poco."),
+                 confirm: l("Try again", "Riprova"), cancel: l("Cancel", "Annulla"), action: .start)
+    }
+
+    /// A conditional Off that Briglia could not store: the user may confirm it, and then the starter stores it itself.
+    /// `anyway`: the pending Stop this is about ("Turn off anyway" that could not be saved); it is confirmed by that
+    /// operation's id. Otherwise the confirmation names the Briglia the refused Stop was about.
+    public static func couldNotSave(_ l: L, instance: String?, anyway: String? = nil) -> Question {
+        Question(title: l("{name} could not save that it should turn off.", "{name} non è riuscito a salvare che deve spegnersi."),
+                 text: l("It is still on. Turn it off anyway? A task in progress stops.", "È ancora acceso. Spegnerlo comunque? Un lavoro in corso si interrompe."),
+                 confirm: l("Turn off anyway", "Spegni comunque"), cancel: l("Cancel", "Annulla"),
+                 action: anyway.map { .turnOffAnyway(id: $0) } ?? .stop(instance: instance, confirmed: true))
+    }
+
+    /// The starter could not store the request (a first On, a move). Nothing was started or changed.
+    public static func notSaved(_ l: L, again: Action?) -> Question {
+        Question(title: l("Briglia could not save this", "Briglia non è riuscito a salvare"),
+                 text: l("Nothing was changed. This Mac's disk may be full, or Briglia's folder cannot be written.",
+                         "Non è stato modificato nulla. Il disco di questo Mac potrebbe essere pieno, oppure la cartella di Briglia non è scrivibile."),
+                 confirm: again == nil ? l("OK", "OK") : l("Try again", "Riprova"), cancel: l("Close", "Chiudi"), action: again ?? .none)
+    }
+
+    /// A start that would have lost the tool folders {name} used in Terminal.
+    public static func toolFolders(_ l: L) -> Question {
+        Question(title: l("{name} was not turned on", "{name} non è stato acceso"),
+                 text: l("Briglia could not read the tool folders {name} used in Terminal. Nothing was started, so that they are not lost.",
+                         "Briglia non è riuscito a leggere le cartelle degli strumenti che {name} usava nel Terminale. Non è stato avviato nulla, per non perderle."),
+                 confirm: l("Try again", "Riprova"), cancel: l("Close", "Chiudi"), action: .start)
+    }
+
+    /// The app's background part gave no answer to a request.
+    public static func noAnswer(_ l: L) -> Question {
+        Question(title: l("Briglia's background part did not answer", "La parte in background di Briglia non ha risposto"),
+                 text: l("This app could not confirm whether your request was carried out. The window shows what {name} is doing now.",
+                         "Questa app non ha potuto confermare se la richiesta è stata eseguita. La finestra mostra che cosa sta facendo {name} adesso."),
+                 confirm: l("OK", "OK"), cancel: l("Close", "Chiudi"), action: .none)
+    }
+
+    public static func couldNotOpen(_ l: L) -> Question {
+        Question(title: l("The full settings did not open", "Le impostazioni complete non si sono aperte"),
+                 text: l("{name} did not give this app the link to its settings page.", "{name} non ha fornito a questa app il collegamento alla pagina delle impostazioni."),
+                 confirm: l("Try again", "Riprova"), cancel: l("Close", "Chiudi"), action: .openFullSettings)
+    }
+
+    /// The move (plan §21.2.1).
+    public static func move(_ l: L, instance: String) -> Question {
+        Question(title: l("Run {name} in the background?", "Eseguire {name} in background?"),
+                 text: l("Right now it runs in a Terminal window and stops when that window closes. This app can keep it running in the background and start it when you log in.",
+                         "Ora è in esecuzione in una finestra del Terminale e si ferma quando la chiudi. Questa app può tenerlo in funzione in background e avviarlo quando accedi."),
+                 detail: l("{name} restarts once. Your conversation is kept. From then on you talk to it from your iPhone or Telegram, not in that window. It keeps the tool folders it used in Terminal; other settings your Terminal adds are not carried over.",
+                           "{name} si riavvia una volta. La conversazione resta. Da quel momento gli parli dal tuo iPhone o da Telegram, non in quella finestra. Mantiene le cartelle degli strumenti che usava nel Terminale; le altre impostazioni aggiunte dal Terminale non vengono trasferite."),
+                 confirm: l("Run in the background", "Esegui in background"), cancel: l("Not now", "Non ora"), action: .move(instance: instance))
+    }
+
+    public static func moveBusy(_ l: L, instance: String) -> Question {
+        Question(title: l("{name} is in the middle of something.", "{name} è nel mezzo di un lavoro."),
+                 text: l("It will move when it is idle.", "Si sposterà quando sarà libero."),
+                 confirm: l("Move when idle", "Sposta quando è libero"), cancel: l("Cancel", "Annulla"), action: .moveWhenIdle(instance: instance))
+    }
+
+    // MARK: Stop using the app (Beta B design §7.1)
+
+    public static func stopUsingApp(_ l: L) -> Question {
+        Question(title: l("Stop using the app?", "Smettere di usare l'app?"),
+                 text: l("{name} will be turned off and will no longer start when you log in. Its memory, settings and keys stay on this Mac. You can use it from Terminal, or open this app again later.",
+                         "{name} verrà spento e non partirà più quando accedi. Memoria, impostazioni e chiavi restano su questo Mac. Puoi usarlo dal Terminale, o riaprire questa app più avanti."),
+                 confirm: l("Stop using the app", "Smetti di usare l'app"), cancel: l("Cancel", "Annulla"), action: .stopUsingApp)
+    }
+
+    /// The leave could not even be recorded: nothing was done.
+    public static func leaveNotSaved(_ l: L) -> Question {
+        Question(title: l("Nothing was changed", "Non è stato modificato nulla"),
+                 text: l("The app could not save that you are stopping using it, so it did nothing. This Mac's disk may be full.",
+                         "L'app non è riuscita a salvare che smetti di usarla, quindi non ha fatto nulla. Il disco di questo Mac potrebbe essere pieno."),
+                 confirm: l("Try again", "Riprova"), cancel: l("Close", "Chiudi"), action: .stopUsingApp)
+    }
+
+    /// The finished leave could not be put away (the app's small file, or its record, could not be written).
+    public static func leaveNotFinished(_ l: L) -> Question {
+        Question(title: l("The app could not finish this", "L'app non è riuscita a concludere"),
+                 text: l("You stopped using the app, but it could not save that. This Mac's disk may be full. Try again.",
+                         "Hai smesso di usare l'app, ma non è riuscita a salvarlo. Il disco di questo Mac potrebbe essere pieno. Riprova."),
+                 confirm: l("OK", "OK"), cancel: l("Close", "Chiudi"), action: .none)
+    }
+
+    /// The result sheet: done, with the install's actual path.
+    public static func leaveDone(_ l: L, path: String) -> Question {
+        let lines = LeaveRules.terminalLines(path: path, l: l)
+        return Question(title: l("You stopped using the app", "Hai smesso di usare l'app"),
+                        text: lines[0], detail: lines[1],
+                        confirm: l("Quit the app", "Esci dall'app"), cancel: l("Close", "Chiudi"), action: .leaveQuit)
+    }
+
+    /// The result sheet: what is left, with its action ("label", "starter", "briglia").
+    public static func leaveLeft(_ l: L, left: [String]) -> Question {
+        var q = Question(title: l("Something is still running", "Qualcosa è ancora in esecuzione"),
+                         text: LeaveRules.describe(left, l: l).joined(separator: "\n\n"),
+                         confirm: l("Check again", "Verifica di nuovo"), cancel: l("Close", "Chiudi"), action: .leaveCheckAgain)
+        if left.contains("label") { q.alternatives = [Banner.Extra(label: l("Open Login Items", "Apri Elementi login"), action: .openLoginItems)] }
+        return q
+    }
+}

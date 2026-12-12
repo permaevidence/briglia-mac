@@ -1,0 +1,7 @@
+name: Check release protections
+description: Read the public repository's settings before checking out any tag code
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: '"${{ github.action_path }}/check_protections.sh" --check'

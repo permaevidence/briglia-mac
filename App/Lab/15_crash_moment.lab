@@ -1,0 +1,9 @@
+# A crash with the window open: on; the host kills the hosted Briglia (after checking it is exactly that) while this
+# waits; the window during the clean-up and the restart ("stopped unexpectedly, starting it again"); on again by itself.
+wait 30 row=6
+shot 01-on-before-the-crash
+wait 120 row=9
+shot 02-stopped-unexpectedly-starting-again
+wait 120 row=6
+shot 03-on-again-after-the-crash
+quit

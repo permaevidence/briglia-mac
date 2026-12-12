@@ -1,0 +1,6 @@
+# Setup is done and the install is established: On is one press, and quitting the app leaves Briglia running.
+wait 15 row=15
+press start
+wait 40 row=6
+shot 01-on
+quit
