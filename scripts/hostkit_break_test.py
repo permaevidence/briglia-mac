@@ -1849,6 +1849,12 @@ BUGS = [
      [(H + 'Update/ReplaceDamaged.swift', '        if here == damaged || here == .absent {', '        if here == .absent {')]),
     ('H533', 'the equality case allowed outside a replacement', 'UpdateCheckTests/testTheSameVersionAsTheFloorIsAcceptedOnlyForReplacement',
      [(H + 'Update/UpdateCheck.swift', '            return current.sequence > floor && UpdateProducts.isNewer(current.version, than: policy.buildVersion)', '            return current.sequence >= floor')]),
+    ("V1", "the release build gets the VM test update policy", "UpdateFlavorTests",
+     [(H + "Update/UpdatePolicy.swift", "    #if DRIVER\n    // B7 test release key", "    #if DRIVER || !LAB\n    // B7 test release key"),
+      (H + "Update/UpdatePolicy.swift", "        #if DRIVER\n        return .vm", "        #if DRIVER || !LAB\n        return .vm")]),
+    ("V2", "a release build accepts plain HTTP on 127.0.0.1", "UpdateFlavorTests/testLoopbackUpdatesOnlyInVMAndLab",
+     [(H + "Update/UpdateHTTP.swift", "        #else\n        return false\n        #endif",
+       "        #else\n        return url.scheme == \"http\" && url.host == \"127.0.0.1\"\n        #endif")]),
 ]
 
 

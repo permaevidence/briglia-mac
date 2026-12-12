@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { createPrivateKey, createPublicKey } from "node:crypto";
 import { signEnvelope, authenticateEnvelope, parseState, transitionError, firstStateError,
          STATE_CHANNEL } from "../../authority/src/authority.js";
-import { sha256, expectedFiles, publicURL, production, bundle, starter, team, versionPattern } from "./config.mjs";
+import { sha256, expectedFiles, publicURL, production, staging, repo, releaseTag, bundle, starter, team, versionPattern } from "./config.mjs";
 
 export const iso = (ms = Date.now()) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
 const bytes = value => Buffer.from(JSON.stringify(value));
@@ -34,11 +34,13 @@ export async function signedManifest(ctx, signer, evidence, published = iso()) {
   const { app_cdhash, starter_cdhash } = evidence;
   for (const hash of [app_cdhash, starter_cdhash]) assert.match(hash, /^[a-f0-9]{40}$/);
   const platforms = {};
-  for (const name of expectedFiles(version)) {
+  for (const name of expectedFiles(version, product)) {
     const { sha256: hash, size } = evidence.files[name];
     assert.match(hash, /^[a-f0-9]{64}$/);
     assert(Number.isSafeInteger(size) && size > 0 && size <= 2 ** 31);
-    platforms["macos-arm64-" + name.slice(-3)] = { url: publicURL(version, name), sha256: hash, size };
+    const url = product === staging ? `https://github.com/${repo}/releases/download/${releaseTag(product, version)}/${name}`
+      : publicURL(version, name);
+    platforms["macos-arm64-" + name.slice(-3)] = { url, sha256: hash, size };
   }
   const manifest = { schema: 1, channel: production, sequence, version, published,
     expires: iso(Date.parse(published) + 365 * 86400000), platforms, team_id: team, bundle_id: bundle,

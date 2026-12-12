@@ -17,10 +17,10 @@ class_name = "ProductState"
 tag = "v1"
 new_sqlite_classes = ["ProductState"]
 
-# Products and their release PUBLIC keys. The production values are filled in at deployment (B8): the app release
-# key's public half for "briglia-mac", the staging key's for "briglia-mac-staging". Never a test or dev clock here.
+# Products and their release PUBLIC keys, pinned at deployment (B8, owner step 6, 2026-12-12): the app release key's
+# public half for "briglia-mac", the staging key's for "briglia-mac-staging". Never a test or dev clock here.
 [vars]
-PRODUCTS = '{"briglia-mac":{"release_keys":[{"key_id":"briglia-mac-release-v1","public_key_hex":""}],"delay_seconds":14400,"bundle_id":"com.permaevidence.briglia.mac"},"briglia-mac-staging":{"release_keys":[{"key_id":"briglia-mac-staging-release-v1","public_key_hex":""}],"delay_seconds":14400,"bundle_id":"com.permaevidence.briglia.mac"}}'
+PRODUCTS = '{"briglia-mac":{"release_keys":[{"key_id":"briglia-mac-release-v1","public_key_hex":"a623f001c8f96fb0a369634cef1d7a2efdfe81f3bf96a1303239baa261a2a3f0"}],"delay_seconds":14400,"bundle_id":"com.permaevidence.briglia.mac"},"briglia-mac-staging":{"release_keys":[{"key_id":"briglia-mac-staging-release-v1","public_key_hex":"ffccb5c74c39881b43964cd21a0ebd571a4e5e593c38f84f05d0f987adcf9334"}],"delay_seconds":14400,"bundle_id":"com.permaevidence.briglia.mac"}}'
 
 # Approximate, per Cloudflare location (Workers rate-limiting binding).
 [[ratelimits]]

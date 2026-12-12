@@ -4,8 +4,9 @@ import { fixture, loopback } from "./helpers.mjs";
 import { authority } from "../authority.mjs";
 import { initial, promote, advance, signedManifest, signedState, releaseKey, manifestIdentity } from "../documents.mjs";
 import { repo, selection, staging, production, publicURL, sha256 } from "../config.mjs";
-import { anonymous, verifyPublic } from "../github.mjs";
-import { publish, withdrawal } from "../publish.mjs";
+import { anonymous, github, verifyPublic, createCandidate } from "../github.mjs";
+import { checkReleases } from "../check_releases.mjs";
+import { publish, stage, withdrawal } from "../publish.mjs";
 
 test("testALostCompareAndSwapIsReadBuiltAndSignedAgain", async () => {
   const { ctx, client, signer, evidence, send } = await fixture();
@@ -74,13 +75,28 @@ test("testStagingAndProductionNeverMix", async () => {
   assert.throws(() => selection(event, stage.ctx));
   assert.throws(() => selection({ ...event, GITHUB_REF: "refs/heads/main" }, live.ctx));
   for (const [a, b] of [[live, stage], [stage, live]]) {
-    assert.equal(selection({ ...event, PRODUCT: a.ctx.product }, a.ctx), a.ctx.product);
-    assert.throws(() => selection({ ...event, PRODUCT: b.ctx.product }, a.ctx));
+    const ref = a.ctx.product === staging ? "refs/tags/staging-v1.2.3" : event.GITHUB_REF;
+    assert.equal(selection({ ...event, GITHUB_REF: ref }, a.ctx), a.ctx.product);
+    assert.throws(() => selection({ ...event, GITHUB_REF: ref }, b.ctx));
     assert.throws(() => releaseKey(a.ctx, { RELEASE_KEY: b.secret }));
     await assert.rejects(a.client.commit(b.signer, () => initial(a.ctx)));
     await assert.rejects(a.client.commit(a.signer, () => initial(b.ctx)));
     await assert.rejects(signedManifest(a.ctx, a.signer, b.evidence));
     assert.equal(await a.client.read(), null);
+  }
+});
+
+test("testTheTagPrefixAloneSelectsTheProduct", () => {
+  const choose = (ref, product, override) => selection({ GITHUB_REPOSITORY: repo, GITHUB_REF: ref, PRODUCT: override },
+    { version: "1.2.3", sequence: 2, product });
+  for (const [prefix, product, other] of [["v", production, staging], ["staging-v", staging, production]]) {
+    const ref = "refs/tags/" + prefix + "1.2.3";
+    assert.equal(choose(ref, product), product);
+    assert.equal(choose(ref, product, other), product);
+    assert.throws(() => choose(ref, other, other), /reviewed stamp/);
+    assert.throws(() => choose(ref, undefined));
+    for (const bad of ["refs/heads/" + prefix + "1.2.3", ref + "-other", ref + "4", "refs/tags/meta-v1.2.3",
+      "refs/tags/staging-1.2.3", "refs/tags/1.2.3", "refs/tags/V1.2.3", ""]) assert.throws(() => choose(bad, product));
   }
 });
 
@@ -101,13 +117,24 @@ test("testThePublicVerificationNeedsByteIdentity", async t => {
 });
 
 async function releases(t, failures = 0) {
-  const list = [], blobs = new Map(), patches = [];
+  const list = [], blobs = new Map(), patches = [], requests = [], downloads = [];
   let latest, reads = 0;
   const api = await loopback(t, (path, params, req, data) => {
-    assert.equal(req.headers.authorization, "Bearer test-only");
+    requests.push([req.method, path]);
     const [, , id, name] = path.split("/");
     const missing = { statusCode: 404 };
-    if (id === "tags") return list.find(r => r.tag_name === name) || missing;
+    if (req.headers.authorization === "Bearer test-read-only") {
+      assert.equal(req.method, "GET");
+      if (!id) return list.filter(r => !r.draft);
+      if (list[Number(id) - 1]?.draft || id === "assets") return missing;
+    } else if (id !== "assets") assert.equal(req.headers.authorization, "Bearer test-only");
+    if (id === "tags") return list.find(r => !r.draft && r.tag_name === name) || missing;
+    if (id === "assets") {
+      downloads.push([name, req.headers.authorization, req.headers.accept]);
+      const release = list.find(r => r.assets.some(a => a.id === Number(name)));
+      const asset = release.assets.find(a => a.id === Number(name));
+      return blobs.get(release.tag_name + "/" + asset.name);
+    }
     if (id === "latest") {
       if (++reads <= failures) return { statusCode: 503 };
       return latest || missing;
@@ -115,7 +142,7 @@ async function releases(t, failures = 0) {
     if (!id) {
       if (req.method === "GET") return list;
       const r = { ...JSON.parse(data), id: list.length + 1, assets: [] };
-      assert(r.draft && r.prerelease && r.make_latest === "false");
+      if (!r.tag_name.startsWith("staging-")) assert(r.draft && r.prerelease && r.make_latest === "false");
       list.push(r);
       return r;
     }
@@ -125,7 +152,7 @@ async function releases(t, failures = 0) {
     if (name === "assets") {
       const file = params.get("name");
       blobs.set(r.tag_name + "/" + file, data);
-      const asset = { name: file, state: "uploaded", digest: "sha256:" + sha256(data), size: data.length };
+      const asset = { id: 100 + blobs.size, name: file, state: "uploaded", digest: "sha256:" + sha256(data), size: data.length };
       r.assets.push(asset);
       return asset;
     }
@@ -140,14 +167,13 @@ async function releases(t, failures = 0) {
     assert(data);
     return data;
   };
-  return { api, list, blobs, patches, download, latest: () => latest, reads: () => reads };
+  return { api, list, blobs, patches, requests, downloads, download, latest: () => latest, reads: () => reads };
 }
 
-async function release(t, failures = 0, product = production) {
-  const f = await fixture(product), gh = await releases(t, failures);
+async function release(t, failures = 0) {
+  const f = await fixture(), gh = await releases(t, failures);
   const { ctx, signer, evidence, assets, client } = f;
-  const candidate_id = await gh.api.publish({ tag: "v" + ctx.version, commit: evidence.commit,
-    body: "test candidate", assets });
+  const candidate_id = await createCandidate(gh.api, evidence, assets);
   assert.equal(gh.latest(), undefined);
   const checked = await verifyPublic({ ...evidence, candidate_id }, gh.download);
   const tap = () => publish(ctx, signer, checked, gh.api, client, async ms => {
@@ -177,9 +203,6 @@ test("testTheMetadataReleaseIsLatestAndPointsIntoTheCandidate", async t => {
   }
   await gh.tap();
   assert.deepEqual(gh.patches, [1, 2]);
-  const stage = await release(t, 0, staging);
-  assert.equal(stage.latest(), undefined);
-  assert(stage.list[1].prerelease);
 });
 
 test("testAFailedReadBackOfLatestIsRetriedNotTakenAsFailure", async t => {
@@ -221,4 +244,130 @@ test("an older withdrawal authenticates its manifest and leaves current alone", 
   const { state } = await client.read();
   assert.equal(state.current.manifest_sha256, doc.digest);
   assert.equal(state.withdrawn[0].version, ctx.version);
+});
+
+async function draftCandidate(t) {
+  const f = await fixture(staging), gh = await releases(t);
+  const candidate_id = await createCandidate(gh.api, f.evidence, f.assets);
+  const record = { ...f.evidence, candidate_id };
+  const verify = () => verifyPublic(record, () => assert.fail("anonymous draft download"), gh.api);
+  return { ...f, ...gh, record, verify };
+}
+
+test("testAStagingCandidateIsADraftWithTheStagingTitleAndNames", async t => {
+  const gh = await draftCandidate(t);
+  const [draft] = gh.list;
+  assert.equal(gh.list.length, 1);
+  assert.equal(draft.draft, true);
+  assert.equal(draft.tag_name, "staging-v1.2.3");
+  assert.equal(draft.name, "STAGING TEST BUILD — not for use");
+  assert.match(draft.body, /not a release of Briglia for Mac/);
+  assert.match(draft.body, /must not be installed/);
+  assert.equal(draft.make_latest, undefined);
+  assert(!draft.prerelease);
+  assert.deepEqual(draft.assets.map(a => a.name).sort(), ["Briglia-Staging-1.2.3.dmg", "Briglia-Staging-1.2.3.zip"]);
+  assert.equal(await createCandidate(gh.api, gh.evidence, gh.assets), draft.id);
+  assert.equal(gh.list.length, 1);
+  assert.deepEqual(gh.patches, []);
+  draft.draft = false;
+  await assert.rejects(createCandidate(gh.api, gh.evidence, gh.assets), /remain a draft/);
+  await assert.rejects(gh.verify(), /remain a draft/);
+});
+
+test("testStagingNeverPublishesNeverCreatesMetaAndNeverTouchesLatest", async t => {
+  const gh = await draftCandidate(t);
+  const { ctx, signer, client, api, list, blobs, requests } = gh;
+  const evidence = await gh.verify();
+  const tap = () => stage(ctx, signer, evidence, api, client);
+  await tap();
+  await tap();
+  await checkReleases(api);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].id, evidence.candidate_id);
+  assert.equal(list[0].draft, true);
+  assert.equal(list[0].make_latest, undefined);
+  assert.equal(gh.latest(), undefined);
+  assert.equal(gh.reads(), 0);
+  assert.deepEqual(gh.patches, []);
+  assert(!requests.some(([, path]) => /latest|meta-v/.test(path)));
+  assert.deepEqual(requests.filter(([verb]) => verb !== "GET"), [
+    ["POST", "/releases"], ...Array(4).fill(["POST", "/releases/1/assets"]),
+  ]);
+  assert.equal(list[0].assets.length, 4);
+  const manifest = blobs.get("staging-v1.2.3/Briglia-Staging-macapp-manifest.sig.json");
+  const mirror = blobs.get("staging-v1.2.3/Briglia-Staging-state.sig.json");
+  assert(manifest && mirror);
+  const identity = await manifestIdentity(ctx, manifest.toString(), ctx.version);
+  const { state, envelope } = await client.read();
+  assert.equal(state.product, staging);
+  assert.equal(state.current.manifest_sha256, identity.manifest_sha256);
+  assert.equal(state.promoted.length, 1);
+  assert.equal(mirror.toString(), envelope);
+  const payload = JSON.parse(Buffer.from(JSON.parse(manifest).payload, "base64"));
+  for (const artifact of Object.values(payload.platforms)) {
+    assert(artifact.url.includes("/download/staging-v1.2.3/Briglia-Staging-1.2.3."));
+    assert.equal(artifact.sha256, sha256(await gh.download(artifact.url)));
+  }
+  await assert.rejects(publish(ctx, signer, evidence, api, client));
+  await assert.rejects(api.publish({ tag: "staging-v1.2.3", assets: {} }), /cannot publish staging/);
+  list[0].draft = false;
+  await assert.rejects(tap(), /remain a draft/);
+});
+
+test("testStagingVerifyPublicUsesTheTokenAndReleasesStayAnonymous", async t => {
+  const gh = await draftCandidate(t);
+  assert.deepEqual(await gh.verify(), gh.record);
+  assert.deepEqual(gh.downloads, ["101", "102"].map(id => [id, "Bearer test-only", "application/octet-stream"]));
+  const headers = [];
+  const redirects = await loopback(t, (path, params, req) => {
+    headers.push(req.headers.authorization);
+    if (path === "/releases/assets/1") return { statusCode: 302, location: redirects.base + "/storage" };
+    return Buffer.from("test bytes");
+  });
+  assert.deepEqual(await redirects.call("/releases/assets/1", { download: true }), Buffer.from("test bytes"));
+  assert.deepEqual(headers, ["Bearer test-only", undefined]);
+  for (const bytes of gh.blobs.values()) {
+    bytes[0] ^= 1;
+    await assert.rejects(gh.verify(), /public bytes differ/);
+    bytes[0] ^= 1;
+  }
+  const prod = await fixture();
+  const paths = [];
+  const server = await loopback(t, (path, params, req) => {
+    paths.push([path, req.headers.authorization]);
+    return prod.assets[path.split("/").pop()];
+  });
+  const anonymousDownload = url => {
+    assert.equal(new URL(url).origin, "https://github.com");
+    return anonymous(server.base + new URL(url).pathname);
+  };
+  assert.deepEqual(await verifyPublic(prod.evidence, anonymousDownload, gh.api), prod.evidence);
+  assert.deepEqual(paths, ["zip", "dmg"].map(ext =>
+    ["/permaevidence/briglia-mac/releases/download/v1.2.3/Briglia-1.2.3." + ext, undefined]));
+});
+
+test("public CI reads are anonymous and confined to GET on the public repository", async t => {
+  const server = await loopback(t, (path, params, req) => {
+    assert.equal(req.method, "GET");
+    assert.equal(req.headers.authorization, undefined);
+    return { workflow_runs: [] };
+  });
+  const api = github({ api: server.base, token: null });
+  assert.deepEqual(await api.call("/actions/workflows/ci.yml/runs"), { workflow_runs: [] });
+  await assert.rejects(api.call("/releases", { method: "POST" }), assert.AssertionError);
+  assert.throws(() => github({ api: server.base, token: null, repository: repo + "-private" }), /missing job token/);
+});
+
+test("only write access sees draft downloads and malformed staging drafts", async t => {
+  const gh = await draftCandidate(t);
+  const reader = github({ api: gh.api.base, token: "test-read-only" });
+  const noAnonymous = () => assert.fail("anonymous draft download");
+  await assert.rejects(verifyPublic(gh.record, noAnonymous, reader), /404/);
+  await assert.rejects(reader.call("/releases/assets/101", { download: true }), /404/);
+  assert.deepEqual(await gh.verify(), gh.record);
+  gh.list[0].name = "wrong title";
+  await checkReleases(reader);
+  await assert.rejects(checkReleases(gh.api), /wrong staging title/);
+  gh.list[0].draft = false;
+  await assert.rejects(checkReleases(reader), /published staging tag/);
 });

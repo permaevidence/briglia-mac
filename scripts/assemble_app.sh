@@ -9,8 +9,10 @@ OUT=${2:?output directory}
 OUT=${OUT:a}
 source "$HERE/app_flavor.sh"
 VERSION=0.1.0
+DISPLAY_NAME=$NAME
 if [[ $FLAVOR == release && -n ${BRIGLIA_STAMP:-} ]]; then
   VERSION=$(node "$HERE/release/stamp.mjs" --read)
+  if [[ $GITHUB_REF == refs/tags/staging-v* ]]; then DISPLAY_NAME="Briglia Staging"; fi
 fi
 BUILD=$(git -C $REPO rev-list --count HEAD)
 if [[ $FLAVOR == release && -n ${BRIGLIA_STAMP:-} ]]; then BUILD=$BRIGLIA_STAMP; fi
@@ -45,7 +47,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <plist version="1.0"><dict>
   <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
   <key>CFBundleName</key><string>$NAME</string>
-  <key>CFBundleDisplayName</key><string>$NAME</string>
+  <key>CFBundleDisplayName</key><string>$DISPLAY_NAME</string>
   <key>CFBundleExecutable</key><string>Briglia</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>

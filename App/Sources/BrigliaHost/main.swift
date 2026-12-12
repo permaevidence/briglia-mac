@@ -93,7 +93,7 @@ driver.start()
 
 // Update checks (Beta B design §8.5): at launch and once a day, on their own task; the window shows what they find.
 let updates = UpdateSchedule(
-    makeChecker: { UpdateChecker(policy: .current, transport: URLSessionUpdateTransport(allowLoopbackHTTP: Flavor.isLab),
+    makeChecker: { UpdateChecker(policy: .current, transport: URLSessionUpdateTransport(allowLoopbackHTTP: Flavor.allowsLoopbackUpdates),
                                  records: UpdateRecordsFile(paths: config.paths)) },
     cleanUp: { UpdateStaging.cleanUp(config.paths) },
     log: { logger.write($0) })

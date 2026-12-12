@@ -1,7 +1,6 @@
 name: "Withdraw a Briglia for Mac release"
 on: {"workflow_dispatch":{"inputs":{"version":{"required":true,"type":"string"},"reason":{"required":true,"type":"string"}}}}
 permissions: {"contents":"read"}
-env: {"PRODUCT":"${{ vars.MAC_PRODUCT }}"}
 jobs:
   withdraw:
     runs-on: "macos-15"
@@ -10,7 +9,8 @@ jobs:
     name: "Withdraw Briglia for Mac ${{ inputs.version }} (1 tap)"
     environment: "tap-2-publish-release"
     steps:
-      - {"uses":"permaevidence/briglia-mac/scripts/release@main","env":{"GH_TOKEN":"${{ github.token }}","MATTEO":"${{ vars.MATTEO }}","PROMOTER":"${{ vars.PROMOTER }}","PROMOTION_APP_ID":"${{ vars.PROMOTION_APP_ID }}"}}
+      - {"uses":"permaevidence/briglia-mac/scripts/release@main","env":{"GH_TOKEN":"${{ github.token }}","MATTEO":"${{ vars.MATTEO }}","PROMOTER":"${{ vars.PROMOTER }}"}}
       - {"uses":"actions/checkout@v4","with":{"persist-credentials":false}}
       - {"uses":"actions/setup-node@v4","with":{"node-version":"24"}}
-      - {"id":"step","run":"node scripts/release/step.mjs withdraw --execute","env":{"GH_TOKEN":"${{ github.token }}","VERSION":"${{ inputs.version }}","REASON":"${{ inputs.reason }}","RELEASE_KEY":"${{ secrets[env.PRODUCT == 'briglia-mac-staging' && 'STAGING_RELEASE_KEY' || 'PRODUCTION_RELEASE_KEY'] }}"}}
+      - {"run":"node scripts/release/check_releases.mjs --check","env":{"GH_TOKEN":"${{ github.token }}"}}
+      - {"id":"step","run":"node scripts/release/step.mjs withdraw --execute","env":{"GH_TOKEN":"${{ github.token }}","VERSION":"${{ inputs.version }}","REASON":"${{ inputs.reason }}","RELEASE_KEY":"${{ secrets.PRODUCTION_RELEASE_KEY }}"}}

@@ -196,7 +196,8 @@ public enum ShellReading {
         posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0)
         posix_spawn_file_actions_addchdir_np(&actions, home)
         let command = "printf '%s%s%s' '\(a)' \"$PATH\" '\(b)'"
-        let argv: [UnsafeMutablePointer<CChar>?] = [shell, "-l", "-i", "-c", command].map { strdup($0) } + [nil]
+        let words: [String] = [shell, "-l", "-i", "-c", command]
+        let argv: [UnsafeMutablePointer<CChar>?] = words.map { strdup($0) } + [nil]
         let envp: [UnsafeMutablePointer<CChar>?] = env.map { strdup("\($0.key)=\($0.value)") } + [nil]
         defer { for p in argv + envp { free(p) } }
         var pid: pid_t = 0

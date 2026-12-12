@@ -65,10 +65,10 @@ final class ReleaseToolsTests: XCTestCase {
         XCTAssertThrowsError(try UpdateState.parse(payload, product: "briglia-mac-staging").get())
     }
 
-    func testOnlyStagingReadsPrereleaseMetadata() {
+    func testStagingHasNoPublicMetadataLocation() {
         var policy = UpdatePolicy.release
-        XCTAssertEqual(policy.manifestLocation(for: "1.2.3"), policy.manifestURL)
+        XCTAssertEqual(policy.publicManifestURL, policy.manifestURL)
         policy.product = "briglia-mac-staging"
-        XCTAssertTrue(policy.manifestLocation(for: "1.2.3").path.hasSuffix("/download/meta-v1.2.3/macapp-manifest.sig.json"))
+        XCTAssertNil(policy.publicManifestURL)
     }
 }

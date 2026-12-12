@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join, basename } from "node:path";
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { bundle, expectedFiles, requirement, team, starter, sha256 } from "../config.mjs";
+import { bundle, expectedFiles, requirement, team, starter, sha256, read } from "../config.mjs";
 import { inventory, scratch, Refused, appPath, hostPath } from "../bundle.mjs";
 import { digest } from "../github.mjs";
 import { signCandidate, signingTools } from "../sign.mjs";
@@ -15,8 +15,8 @@ const commit = "a".repeat(40);
 const env = { GITHUB_SHA: commit, P12_BASE64: "dGVzdA==", P12_PASSWORD: "test", ASC_PRIVATE_KEY: "test",
   ASC_KEY_ID: "test", ASC_ISSUER_ID: "test" };
 const fields = { CFBundleShortVersionString: ctx.version, CFBundleVersion: "17",
-  CFBundleIdentifier: bundle, LSMinimumSystemVersion: "14.0" };
-function inFolder(testBody) {
+  CFBundleIdentifier: bundle, CFBundleDisplayName: "Briglia Staging", LSMinimumSystemVersion: "14.0" };
+function inFolder(testBody, product = ctx.product) {
   scratch(dir => {
     const old = process.cwd();
     process.chdir(dir);
@@ -24,17 +24,18 @@ function inFolder(testBody) {
       const app = "Briglia.app";
       mkdirSync(join(app, "Contents/MacOS"), { recursive: true });
       for (const file of [appPath, hostPath]) writeFileSync(join(app, file), "test executable");
-      writeFileSync(join(app, "Contents/Info.plist"), JSON.stringify(fields));
+      writeFileSync(join(app, "Contents/Info.plist"), JSON.stringify({ ...fields,
+        CFBundleDisplayName: product === "briglia-mac" ? "Briglia" : "Briglia Staging" }));
       writeFileSync("assembly.tar", "fake archive");
-      const build = { ...ctx, commit, archive: digest(Buffer.from("fake archive")), inventory: sha256(inventory(app)) };
+      const build = { ...ctx, product, commit, archive: digest(Buffer.from("fake archive")), inventory: sha256(inventory(app)) };
       testBody(app, build);
     } finally { process.chdir(old); }
   });
 }
 
-function tools(app, fail = false) {
+function tools(app, fail = false, product = ctx.product) {
   const events = [], controls = [];
-  let secret, mount;
+  let secret, mount, volume;
   function refuse(tool) {
     controls.push(tool);
     throw new Refused("stub refused");
@@ -51,17 +52,22 @@ function tools(app, fail = false) {
     } else if (tool === "ditto") {
       if (args[0] === "-c") writeFileSync(last, "ZIP");
       else if (args[0] === "-x") {
-        assert.deepEqual(args, ["-x", "-k", join(process.cwd(), "candidate", expectedFiles(ctx.version)[0]), last]);
+        assert.deepEqual(args, ["-x", "-k", join(process.cwd(), "candidate", expectedFiles(ctx.version, product)[0]), last]);
         cpSync(app, join(last, app), { recursive: true });
       } else cpSync(app, last, { recursive: true });
     } else if (tool === "hdiutil") {
-      if (args[0] === "create") writeFileSync(last, "DMG");
-      else if (args[0] === "attach") {
+      if (args[0] === "create") {
+        volume = args[args.indexOf("-volname") + 1];
+        writeFileSync(last, "DMG");
+      } else if (args[0] === "attach") {
         mount = args[4];
         assert.deepEqual(args, ["attach", "-readonly", "-nobrowse", "-mountpoint", mount,
-          join(process.cwd(), "candidate", expectedFiles(ctx.version)[1])]);
+          join(process.cwd(), "candidate", expectedFiles(ctx.version, product)[1])]);
         cpSync(app, join(mount, app), { recursive: true });
       } else assert.deepEqual(args, ["detach", mount]);
+    } else if (tool === "diskutil") {
+      assert.deepEqual(args, ["info", "-plist", mount]);
+      return JSON.stringify({ VolumeName: volume });
     } else if (tool === "xcrun" && args[0] === "notarytool") {
       assert(args.includes("--wait"));
       if (fail) throw new Error("stub notary refusal");
@@ -129,7 +135,7 @@ test("testTheCandidateVerifierFailsEveryForgedCopyControl", () => {
     const record = signCandidate(ctx, build, "--test", fake.stub, env);
     assert(fake.cleaned());
     const signed = fake.events.filter(([tool, first]) => tool === "codesign" && first === "--force");
-    assert.deepEqual(signed.map(e => basename(e[2])), ["BrigliaHost", "Briglia.app", expectedFiles(ctx.version)[1]]);
+    assert.deepEqual(signed.map(e => basename(e[2])), ["BrigliaHost", "Briglia.app", expectedFiles(ctx.version, ctx.product)[1]]);
     verifyCandidate(record, fake.stub);
     for (const [tool, count] of Object.entries({ codesign: 13, spctl: 2, xcrun: 3, "scripts/release_config_check.sh": 2 })) {
       assert.equal(fake.controls.filter(item => item === tool).length, count);
@@ -139,4 +145,41 @@ test("testTheCandidateVerifierFailsEveryForgedCopyControl", () => {
     assert.throws(() => verifyCandidate(record, (name, ...args) => name === "spctl" ?
       "source=Notarized Developer ID" : fake.stub(name, ...args)), /forgery accepted by Gatekeeper/);
   });
+});
+
+test("testTheStagingAppShowsBrigliaStaging", () => {
+  const assembly = read("../assemble_app.sh");
+  assert(assembly.includes('if [[ $GITHUB_REF == refs/tags/staging-v* ]]; then DISPLAY_NAME="Briglia Staging"; fi'));
+  assert(assembly.includes("<key>CFBundleDisplayName</key><string>$DISPLAY_NAME</string>"));
+  assert(assembly.includes("<key>CFBundleName</key><string>$NAME</string>"));
+  inFolder((app, build) => {
+    const fake = tools(app);
+    let volume;
+    const record = signCandidate(ctx, build, "--test", (tool, ...args) => {
+      if (tool === "hdiutil" && args[0] === "create") volume = args[args.indexOf("-volname") + 1];
+      return fake.stub(tool, ...args);
+    }, env);
+    assert.equal(volume, "Briglia Staging");
+    assert.deepEqual(Object.keys(record.files).sort(), ["Briglia-Staging-2.0.1.dmg", "Briglia-Staging-2.0.1.zip"]);
+    verifyCandidate(record, fake.stub);
+    assert.throws(() => verifyCandidate(record, (tool, ...args) =>
+      tool === "plutil" && args[0] === "-extract" && args[1] === "CFBundleDisplayName" ?
+        "Briglia" : fake.stub(tool, ...args)), /candidate mismatch/);
+  });
+});
+
+test("production and staging refuse each other's app and mounted volume names", () => {
+  for (const [product, wrong] of [["briglia-mac", "Briglia Staging"], ["briglia-mac-staging", "Briglia"]]) {
+    inFolder((app, build) => {
+      const fake = tools(app, false, product);
+      const record = signCandidate({ ...ctx, product }, build, "--test", fake.stub, env);
+      verifyCandidate(record, fake.stub);
+      for (const field of ["CFBundleDisplayName", "VolumeName"]) {
+        assert.throws(() => verifyCandidate(record, (tool, ...args) =>
+          tool === "plutil" && args[0] === "-extract" && args[1] === field ?
+            wrong : fake.stub(tool, ...args)), /candidate mismatch/);
+      }
+      assert.deepEqual(fake.events.at(-1).slice(0, 2), ["hdiutil", "detach"]);
+    }, product);
+  }
 });

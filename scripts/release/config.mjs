@@ -31,15 +31,28 @@ export function products(toml = read("../../authority/wrangler.toml")) {
   return table;
 }
 
-// Both the reviewed stamp and the tag run must select the same product.
-// There is no "anything except staging means production" fallback.
-export function selection(env, spec = stamp) {
-  const { version, sequence, product } = spec;
-  assert.equal(env.GITHUB_REPOSITORY, repo);
-  assert.equal(env.GITHUB_REF, "refs/tags/v" + version);
-  assert(versionPattern.test(version) && Number.isSafeInteger(sequence) && sequence > 0 && sequence < 1e15);
+export function productForTag(tag) {
+  assert.equal(typeof tag, "string");
+  if (tag.startsWith("staging-v") && versionPattern.test(tag.slice("staging-v".length))) return staging;
+  if (tag.startsWith("v") && versionPattern.test(tag.slice(1))) return production;
+  assert.fail("invalid release tag");
+}
+
+export function releaseTag(product, version) {
   assert([production, staging].includes(product));
-  assert.equal(env.PRODUCT || production, product, "product differs from reviewed stamp");
+  assert.match(version, versionPattern);
+  return (product === staging ? "staging-v" : "v") + version;
+}
+
+export function selection(env, spec = stamp) {
+  const { version, sequence } = spec;
+  assert.equal(env.GITHUB_REPOSITORY, repo);
+  assert.match(env.GITHUB_REF, /^refs\/tags\//);
+  const tag = env.GITHUB_REF.slice("refs/tags/".length);
+  const product = productForTag(tag);
+  assert.equal(spec.product, product, "product differs from reviewed stamp");
+  assert.equal(tag, releaseTag(product, version));
+  assert(Number.isSafeInteger(sequence) && sequence > 0 && sequence < 1e15);
   return product;
 }
 
@@ -55,9 +68,10 @@ export function context() {
   return { ...stamp, product, base: endpoint(), keys: products()[product].release_keys };
 }
 
-export function expectedFiles(version) {
-  assert(versionPattern.test(version));
-  return ["zip", "dmg"].map(ext => `Briglia-${version}.${ext}`);
+export function expectedFiles(version, product) {
+  assert([production, staging].includes(product) && versionPattern.test(version));
+  const prefix = product === staging ? "Briglia-Staging-" : "Briglia-";
+  return ["zip", "dmg"].map(ext => `${prefix}${version}.${ext}`);
 }
 
 export const publicURL = (version, file) => `https://github.com/${repo}/releases/download/v${version}/${file}`;

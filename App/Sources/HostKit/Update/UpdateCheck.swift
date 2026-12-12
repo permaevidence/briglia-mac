@@ -177,7 +177,8 @@ public struct UpdateChecker: Sendable {
         }
 
         // The manifest: signed with the app release key, and exactly the current release (§8.5 condition 1, §18 N6).
-        let manifestRead = await transport.get(policy.manifestLocation(for: current.version), maxBytes: UpdateEnvelope.maxEnvelopeBytes,
+        guard let location = policy.publicManifestURL else { return closed(.network("manifest_unpublished")) }
+        let manifestRead = await transport.get(location, maxBytes: UpdateEnvelope.maxEnvelopeBytes,
                                                redirectHosts: policy.manifestRedirectHosts)
         guard case .success(let manifestResponse) = manifestRead else { return closed(.network("manifest_" + Self.why(manifestRead))) }
         guard manifestResponse.status == 200 else { return closed(.network("manifest_\(manifestResponse.status)")) }

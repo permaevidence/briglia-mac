@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { setTimeout as pause } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { github } from "./github.mjs";
-import { promoted, workflows } from "./protections.mjs";
-import { repo, versionPattern } from "./config.mjs";
+import { checkIdentity, promoted, workflows } from "./protections.mjs";
+import { parseRecord, readRecord } from "./prepromote.mjs";
+import { repo, productForTag, selection } from "./config.mjs";
+import { checkHistoryWorkflow } from "./check_workflows.mjs";
 
 export function allowed(path) {
   if (workflows.includes(path)) return true;
@@ -15,6 +18,7 @@ export function allowed(path) {
     /^App\/(Resources\/(mascot-head|app-icon)\.png|Lab\/\w+\.lab)$/,
     /^scripts\/(app_flavor|assemble_app|build_app|flavor_test|lab|release_config_check|tester)\.sh$/,
     /^scripts\/(tester_tools|hostkit_break_test|startercore_break_test)\.py$/,
+    /^scripts\/vm\/README\.md$/,
     /^scripts\/release\/((test\/)?[\w-]+\.(mjs|sh)|test\/[\w-]+\.test\.mjs|release\.json|action\.yml|README\.md)$/,
     /^authority\/(\.gitignore|\.npmrc|docs\/CONTRACT\.md|package(-lock)?\.json|wrangler\.toml)$/,
     /^authority\/(src|test|test\/workerd|tools)\/[\w.-]+\.(js|mjs|sh)$/,
@@ -41,6 +45,7 @@ function inspect(text, id) {
 
 function inspectHistory(git, sha) {
   const seen = new Set();
+  const checkedWorkflows = new Set();
   const commits = git("rev-list", sha).trim().split("\n");
   assert.equal(commits[0], sha);
   for (const commit of commits) {
@@ -54,6 +59,10 @@ function inspectHistory(git, sha) {
       assert(match && allowed(match[2]), "off-list tree entry in " + commit);
       const [, id, path] = match;
       inspect(path, commit);
+      if (workflows.includes(path) && !checkedWorkflows.has(path + id)) {
+        checkHistoryWorkflow(path, git("cat-file", "blob", id), commit === sha, id);
+        checkedWorkflows.add(path + id);
+      }
       if (seen.has(id)) continue;
       inspect(git("cat-file", "blob", id), id);
       seen.add(id);
@@ -63,40 +72,132 @@ function inspectHistory(git, sha) {
 
 export function plan(sha, tag) {
   assert.match(sha, /^[a-f0-9]{40}$/);
-  assert(tag.startsWith("v") && versionPattern.test(tag.slice(1)));
-  return ["push", "--atomic", "--no-follow-tags", "https://github.com/" + repo + ".git",
-    sha + ":refs/heads/main", sha + ":refs/tags/" + tag];
+  productForTag(tag);
+  const push = ref => ["push", "--no-follow-tags", "https://github.com/" + repo + ".git", sha + ":refs/" + ref];
+  return { main: push("heads/main"), tag: push("tags/" + tag) };
 }
 
-export async function guard({ sha, tag, login, git, api }) {
+function publicMain(git) {
+  const ref = git("ls-remote", "https://github.com/" + repo, "refs/heads/main");
+  assert.match(ref, /^[a-f0-9]{40}\trefs\/heads\/main\n?$/, "cannot confirm public main");
+  return ref.slice(0, 40);
+}
+
+async function ciPassed(read, sha, event) {
+  const isPublic = event === "push";
+  const branch = isPublic ? "&branch=main" : "";
+  const path = "/actions/workflows/ci.yml/runs?event=" + event + branch + "&head_sha=" + sha + "&per_page=1";
+  const [run] = (await read(path)).workflow_runs;
+  if (!run) return false;
+  assert(run.head_sha === sha && run.event === event && (!isPublic || run.head_branch === "main"),
+    "CI run does not match the candidate");
+  if (run.status !== "completed") return false;
+  assert.equal(run.conclusion, "success", "CI is not green");
+  // A successful workflow alone can hide a skipped test job if CI_AUTORUN was unset.
+  assert(Number.isSafeInteger(run.id) && run.id > 0);
+  const { jobs } = await read("/actions/runs/" + run.id + "/jobs?filter=latest");
+  for (const name of isPublic ? ["ci", "check-releases"] : ["ci"]) {
+    const matches = jobs.filter(job => job.name === name);
+    assert(matches.length === 1 && matches[0].conclusion === "success", "CI job did not pass: " + name);
+  }
+  return true;
+}
+
+export async function guard({ sha, tag, login, git, api, publicApi, read = readRecord, confidential = false, tagOnly = false }) {
   const args = plan(sha, tag);
   assert.equal(git("rev-parse", "--is-shallow-repository").trim(), "false");
   assert.equal(git("rev-parse", "HEAD").trim(), sha);
-  git("merge-base", "--is-ancestor", sha, args[4].split(":")[0]);
+  const identity = git("show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce", sha).replace(/\n$/, "").split("\0");
+  assert.equal(identity.length, 4);
+  const [authorName, authorEmail, committerName, committerEmail] = identity;
+  checkIdentity({ author: { name: authorName, email: authorEmail }, committer: { name: committerName, email: committerEmail } });
   inspectHistory(git, sha);
   const stamp = JSON.parse(git("show", sha + ":scripts/release/release.json"));
-  assert.equal(tag, "v" + stamp.version);
-  const path = "/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=" + sha + "&per_page=1";
-  const [ci] = (await api.call(path)).workflow_runs;
-  assert(ci && ci.head_sha === sha && ci.head_branch === "main" && ci.event === "push" &&
-    ci.status === "completed" && ci.conclusion === "success", "private CI is not green");
-  const main = await api.call("/commits/main");
-  assert.equal(main.sha, sha, "reviewed SHA is not private main");
-  promoted(main, login);
+  selection({ GITHUB_REPOSITORY: repo, GITHUB_REF: "refs/tags/" + tag }, stamp);
+  assert.equal(login, repo.split("/")[0], "only the owner promotes");
+  try { parseRecord(read(sha), sha); }
+  catch (cause) { throw new Error("Run scripts/release/prepromote.sh " + sha + " for a fresh record", { cause }); }
+  const base = publicMain(git);
+  if (tagOnly) assert.equal(base, sha, "public main is not the candidate");
+  // Nonzero also refuses a public commit absent from the local history.
+  git("merge-base", "--is-ancestor", base, sha);
+  const main = await (tagOnly ? publicApi : api).call("/commits/main");
+  assert.equal(main.sha, sha, tagOnly ? "public main moved" : "reviewed SHA is not private main");
+  promoted(main);
   assert.equal(main.commit.message.split("\n")[0], "Promote Briglia for Mac " + tag);
+  if (confidential) assert(await ciPassed(path => api.call(path), sha, "workflow_dispatch"), "manual private CI required");
   return args;
 }
 
+export async function promote(options) {
+  const { sha, git, publicApi, sleep = pause, now = Date.now } = options;
+  const args = await guard(options);
+  if (!options.tagOnly) git(...args.main);
+  const limit = 90 * 60 * 1000;
+  const interval = 120000;
+  const deadline = now() + limit;
+  const signal = AbortSignal.timeout(limit);
+  function remaining() {
+    const ms = deadline - now();
+    assert(ms > 0 && !signal.aborted, "public CI timed out");
+    return ms;
+  }
+  const wait = ms => sleep(Math.min(ms, remaining()), undefined, { signal });
+  async function readPublicCI(path) {
+    for (;;) {
+      remaining();
+      try {
+        return await publicApi.call(path, { signal });
+      } catch (error) {
+        if (!error.rateLimit) throw error;
+        const { reset, retryAfter } = error.rateLimit;
+        // Reset is an epoch timestamp, Retry-After a duration. Allow for clock skew.
+        const delay = reset === null && retryAfter === null ? interval :
+          Math.max(0, (reset ?? 0) * 1000 - now(), (retryAfter ?? 0) * 1000);
+        await wait(delay + 1000);
+      }
+    }
+  }
+  try {
+    while (!await ciPassed(readPublicCI, sha, "push")) await wait(interval);
+  } catch (error) {
+    if (signal.aborted) throw new Error("public CI timed out");
+    throw error;
+  }
+  remaining();
+  assert.equal(publicMain(git), sha, "public main moved before tagging");
+  git(...args.tag);
+}
+
+export function promotionMode(flags) {
+  assert(flags.every(flag => ["--push", "--tag-only", "--confidential"].includes(flag)));
+  assert.equal(new Set(flags).size, flags.length);
+  const tagOnly = flags.includes("--tag-only"), push = flags.includes("--push");
+  assert(!(tagOnly && push));
+  return { execute: push || tagOnly, tagOnly, confidential: flags.includes("--confidential") };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [sha, tag, flag, ...rest] = process.argv.slice(2);
-  assert(!rest.length && (!flag || flag === "--push"));
-  if (!flag) console.log("Would verify private main, signed promotion, history and CI, then git", ...plan(sha, tag));
-  else {
-    const git = (...args) => execFileSync("git", ["--no-replace-objects", ...args], {
-      encoding: "utf8", maxBuffer: 64 << 20, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-    });
-    assert(process.env.PRIVATE_READ_TOKEN, "missing private CI read credential");
-    const api = github({ repository: repo + "-private", token: process.env.PRIVATE_READ_TOKEN });
-    git(...await guard({ sha, tag, git, api, login: process.env.PROMOTER }));
+  const [sha, tag, ...flags] = process.argv.slice(2);
+  const args = plan(sha, tag);
+  const { execute, tagOnly, confidential } = promotionMode(flags);
+  if (!execute) {
+    console.log("Would verify private main, owner promotion, history and prepromote record" +
+      (confidential ? " plus manual private CI" : "") + ", then git", ...args.main,
+      "then wait for public CI, recheck public main and git", ...args.tag);
+  } else {
+    const git = (...args) => {
+      // Public ref reads never need the push credential or a prompt.
+      const anonymous = args[0] === "ls-remote" ? ["-c", "credential.helper=", "-c", "http.extraHeader="] : [];
+      return execFileSync("git", ["--no-replace-objects", ...anonymous, ...args], {
+        encoding: "utf8", maxBuffer: 64 << 20, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      });
+    };
+    const api = { call(path, options) {
+      assert(process.env.PRIVATE_READ_TOKEN, "missing private repository read credential");
+      return github({ repository: repo + "-private", token: process.env.PRIVATE_READ_TOKEN }).call(path, options);
+    } };
+    await promote({ sha, tag, git, api, publicApi: github({ token: null }), login: process.env.PROMOTER,
+      confidential, tagOnly });
   }
 }

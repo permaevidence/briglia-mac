@@ -2,14 +2,14 @@ import Foundation
 
 /// Everything an update check trusts and where it asks (design §8.2–§8.5, §19). A release build has exactly one,
 /// compiled in; nothing in the environment or on disk can change it.
-public struct UpdatePolicy: Sendable {
+public struct UpdatePolicy: Equatable, Sendable {
     /// The product this build was built with: where the chain walk starts (§19).
     public var product: String
     /// The manifest envelope's channel.
     public var manifestChannel: String
     /// The app release key(s): the manifest and every state of the chain must verify with these (§8.4).
     public var releaseKeys: [UpdateKey]
-    /// The update authority, `https://…` (a lab build may name a local one).
+    /// The update authority, `https://…` (lab and VM builds may use loopback).
     public var authority: URL
     /// The signed manifest of the latest release (the metadata release's asset, §18 N7).
     public var manifestURL: URL
@@ -64,12 +64,9 @@ public struct UpdatePolicy: Sendable {
     public func zipName(_ version: String) -> String { zipNameTemplate.replacingOccurrences(of: "{version}", with: version) }
     public func dmgName(_ version: String) -> String { dmgNameTemplate.replacingOccurrences(of: "{version}", with: version) }
 
-    // A staging pre-release must never move production's latest link. Only a
-    // version from the authenticated current state selects staging metadata.
-    func manifestLocation(for version: String) -> URL {
-        guard product == "briglia-mac-staging", UpdateProducts.isVersion(version) else { return manifestURL }
-        return URL(string: manifestURL.absoluteString.replacingOccurrences(
-            of: "/latest/download/", with: "/download/meta-v\(version)/")) ?? manifestURL
+    // Only the release job can read the staging draft. The app has no job token.
+    var publicManifestURL: URL? {
+        product == "briglia-mac-staging" ? nil : manifestURL
     }
 
     public func stateURL(_ product: String) -> URL {
@@ -83,16 +80,32 @@ public struct UpdatePolicy: Sendable {
         return parts?.url
     }
 
-    /// This build's policy. A release build has only the release one, compiled in. A lab build (the lab and the tester)
+    /// Release and VM builds each have a fixed policy. A lab build (the lab and the tester)
     /// reads its own from `lab-update-policy.json` in its support folder (a local authority, its own key, test copies
     /// not notarized); without that file it too has the release one, which fails closed.
     public static var current: UpdatePolicy {
-        #if LAB
+        #if DRIVER
+        return .vm
+        #elseif LAB
         return labUpdatePolicy(at: Flavor.supportFolder().appendingPathComponent("lab-update-policy.json")) ?? .release
         #else
         return .release
         #endif
     }
+
+    #if DRIVER
+    // B7 test release key for disposable virtual Macs only. Keep the short product name as a
+    // StaticString so the bundle scan sees its bytes even in an optimized arm64 build.
+    private static let vm = UpdatePolicy(
+        product: String(describing: "briglia-mac-vm" as StaticString), manifestChannel: release.manifestChannel,
+        releaseKeys: [UpdateKey(keyID: "briglia-disposable-vm-test-release-v1-167d04161da4648b",
+                                publicKeyHex: "167d04161da4648bc1a554702ce086f5b27dabdf2bd2ccbad66a59b9e8679785")!],
+        authority: URL(string: "http://127.0.0.1:47391/")!,
+        manifestURL: URL(string: "http://127.0.0.1:47391/macapp-manifest.sig.json")!,
+        manifestRedirectHosts: [], artifactPrefixTemplate: "http://127.0.0.1:47391/download/v{version}/",
+        stateFloor: release.stateFloor, buildSequence: release.buildSequence, buildVersion: release.buildVersion,
+        teamID: release.teamID, bundleID: Flavor.bundleID, starterID: Flavor.hostLabel, appBundleName: Flavor.appName + ".app")
+    #endif
 
     #if LAB
     /// A lab build's policy from `file`: `authority`, `manifest_url` and `artifact_prefix` (HTTPS, or `http://127.0.0.1`

@@ -22,11 +22,16 @@ const A = "scripts/release/authority.mjs";
 const D = "authority/tools/deploy.mjs";
 const C = "scripts/release/config.mjs";
 const V = "scripts/release/verify.mjs";
+const G = "scripts/release/github.mjs";
+const CR = "scripts/release/check_releases.mjs";
+const CL = "scripts/release/cleanup.mjs";
+const PP = "scripts/release/prepromote.mjs";
+const RY = ".github/workflows/release.yml";
 
 // [id, file, anchor (exactly once), replacement, what it breaks, the test(s) whose assertion must catch it | "control"]
 export const BREAKS = [
-  ["R1", P, 'console.log("Would verify private main, signed promotion, history and CI, then git"',
-    'console.log("Verify private main, signed promotion, history and CI, then git"',
+  ["R1", P, 'console.log("Would verify private main, owner promotion, history and prepromote record"',
+    'console.log("Verify private main, owner promotion, history and prepromote record"',
     "the promotion's default no longer only prints", ["testThePromotionPushesOnlyMainAndTheTagAndOnlyWithPush"]],
   ["R2", P, '  assert(!forbidden.some(pattern => pattern.test(text)), "forbidden content in history at " + id);',
     "  void text, id;", "forbidden content let through the published history",
@@ -41,10 +46,37 @@ export const BREAKS = [
   ["R6", D, 'console.log("Would verify reviewed revision, deploy shared Worker and SQLite Durable Object, then check routes and answer proof for",',
     'console.log((process.env.ANSWER_KEY || "") + "Would verify reviewed revision, deploy shared Worker and SQLite Durable Object, then check routes and answer proof for",',
     "the deploy tool printing a key", ["testDeployPrintsOnlyWithoutTheFlagAndNeverPrintsAKey"]],
-  ["R7", C, '  assert.equal(env.PRODUCT || production, product, "product differs from reviewed stamp");\n', "",
+  ["R7", C, '  assert.equal(spec.product, product, "product differs from reviewed stamp");\n', "",
     "staging and production mixed", ["testStagingAndProductionNeverMix"]],
   ["R8", V, '      check("CDHash", path => equal(cdhash(tool, path), hash));\n', "",
     "a candidate whose CDHash is not compared", ["testTheCandidateVerifierFailsEveryForgedCopyControl"]],
+  ["RV1", "scripts/release_config_check.sh", "refuse=(labtext labcode driver tester testpolicy vm) ;;",
+    "refuse=(labtext labcode driver tester testpolicy) ;;", "a release build carrying the VM policy passes the scan",
+    ["testTheReleaseScanFailsOnEachVMMarker"]],
+  ["RV2", "scripts/release_config_check.sh", "    for name in files:", "    for name in ([] if 'Resources' in root else files):",
+    "the VM scan skips nested resources", ["testTheReleaseScanFailsOnEachVMMarker"]],
+  ["RV3", "scripts/release_config_check.sh", '("ascii", "utf-16le", "utf-16be")', '("ascii",)',
+    "the VM scan misses UTF-16 marks", ["testTheReleaseScanFailsOnEachVMMarker"]],
+  ["S1", PR, "  assert(MATTEO !== PROMOTER && MATTEO !== owner, \"the owner and promoter cannot review\");\n  assert.equal(PROMOTER, owner);\n  assert.equal(MATTEO, reviewer.login);\n  for (const name of [\"tap-1-apple-signing\", \"mac-publish\", \"tap-2-publish-release\"]) {\n    const path = \"/environments/\" + name;\n    const env = await call(path);\n    assert.equal(env.can_admins_bypass, false, name + \" admin bypass\");\n    assert.equal(env.deployment_branch_policy?.custom_branch_policies, true);\n    assert.equal(env.deployment_branch_policy.protected_branches, false);\n    const reviewers = env.protection_rules.filter(r => r.type === \"required_reviewers\");\n    if (name === \"mac-publish\") {\n      assert.equal(reviewers.length, 0, \"automatic publication must not require a third tap\");\n    } else {\n      assert.equal(reviewers.length, 1);\n      const list = reviewers[0].reviewers;\n      assert.equal(reviewers[0].prevent_self_review, true, name + \" self-review\");\n      assert(list.length === 1 && list[0].type === \"User\" && list[0].reviewer.id === reviewer.id &&\n        list[0].reviewer.login === MATTEO, name + \" reviewer\");", "  assert.equal(PROMOTER, owner);\n  for (const name of [\"tap-1-apple-signing\", \"mac-publish\", \"tap-2-publish-release\"]) {\n    const path = \"/environments/\" + name;\n    const env = await call(path);\n    assert.equal(env.can_admins_bypass, false, name + \" admin bypass\");\n    assert.equal(env.deployment_branch_policy?.custom_branch_policies, true);\n    assert.equal(env.deployment_branch_policy.protected_branches, false);\n    const reviewers = env.protection_rules.filter(r => r.type === \"required_reviewers\");\n    if (name === \"mac-publish\") {\n      assert.equal(reviewers.length, 0, \"automatic publication must not require a third tap\");\n    } else {\n      assert.equal(reviewers.length, 1);\n      const list = reviewers[0].reviewers;\n      assert.equal(reviewers[0].prevent_self_review, true, name + \" self-review\");\n      assert(list.length === 1 && list[0].type === \"User\" && true &&\n        list[0].reviewer.login === MATTEO, name + \" reviewer\");", "the promoter (the account on this Mac) accepted as tap reviewer", ["only Matteo's pinned phone account can review and self-review is forbidden"]],
+  ["S2", PR, "      assert.equal(reviewers[0].prevent_self_review, true, name + \" self-review\");\n", "", "a tap environment without prevent self-review accepted", ["only Matteo's pinned phone account can review and self-review is forbidden"]],
+  ["S3", PR, "list[0].reviewer.id === reviewer.id &&", "true &&", "the reviewer matched by login only, not by the pinned id", ["only Matteo's pinned phone account can review and self-review is forbidden"]],
+  ["S4", PR, "    assert.equal(person.email, \"permaevidence@protonmail.com\", \"unexpected promotion email\");\n", "", "a promotion commit with another email accepted", ["unlinked author and committer must both carry the reviewed Git identity"]],
+  ["S5", PR, "    assert.deepEqual(commit.parents, [], \"publication must be a root commit\");\n", "", "the publication SHA accepted with a parent", ["only the pinned parentless publication counts without the promotion message"]],
+  ["S6", CR, "    assert(!tag.startsWith(\"staging-\"), \"published staging tag\");\n", "", "a published staging tag let through", ["testThePublishedStagingReleaseIsRefused"]],
+  ["S7", CR, "    assert(!marked, \"published release carries staging names\");\n", "", "a published release with staging names let through", ["testThePublishedStagingReleaseIsRefused", "testAReleaseCarryingStagingNamesIsRefused"]],
+  ["S8", CR, "    assert(!marked, \"production release carries staging names\");\n", "", "a v* or meta-v* release with staging names let through", ["testAReleaseCarryingStagingNamesIsRefused"]],
+  ["S9", CR, "    assert.equal(name, stagingTitle, \"wrong staging title\");\n", "", "a staging draft with another title let through", ["testAStagingDraftWithTheWrongTitleOrAssetIsRefused"]],
+  ["S10", CR, "    assert(assets.every(a => /^Briglia-Staging-.+/.test(a.name)), \"wrong staging asset name\");\n", "", "a staging draft with non-staging asset names let through", ["testAStagingDraftWithTheWrongTitleOrAssetIsRefused"]],
+  ["S11", G, "    assert(!tag.startsWith(\"staging-\"), \"cannot publish staging\");\n", "", "the publication path accepts a staging tag", ["testStagingNeverPublishesNeverCreatesMetaAndNeverTouchesLatest"]],
+  ["S12", P, "    while (!await ciPassed(readPublicCI, sha, \"push\")) await wait(interval);", "    void readPublicCI;", "the tag pushed without waiting for public CI", ["promotion pushes main alone, waits for public push CI, then checks main and pushes only the tag"]],
+  ["S13", P, "    assert(matches.length === 1 && matches[0].conclusion === \"success\", \"CI job did not pass: \" + name);", "    void matches;", "a green CI run with skipped test jobs accepted", ["promotion pushes main alone, waits for public push CI, then checks main and pushes only the tag", "confidential promotion and resume require the record, manual private CI and public push CI"]],
+  ["S14", PP, "  assert(time <= now && now - time <= 24 * 60 * 60 * 1000, \"prepromote record expired or in the future\");", "  void time;", "an expired or future prepromote record accepted", ["prepromote requires a closed, fresh record covering exactly the passing CI rows"]],
+  ["S15", W, "        assert(!/publish|latest|gh\\s+release\\s+(create|edit)/i.test(step.run), \"historical publication on staging\");", "        void step;", "a historical workflow that publishes on staging let through", ["testNoWorkflowPathPublishesStaging"]],
+  ["S16", V, "      CFBundleDisplayName: displayName(record.product),", "      ...(record.product === staging ? { CFBundleDisplayName: \"Briglia Staging\" } : {}),", "the production candidate's display name unchecked", ["production and staging refuse each other's app and mounted volume names"]],
+  ["S17", CL, "  const matches = runs.filter(r => r.event === \"push\" && r.head_sha === commit && r.head_branch === tag);", "  const matches = runs.filter(r => r.event === \"push\" && r.head_sha === commit).slice(0, 1);", "staging cleanup deletes artifacts of an ambiguous or wrong run", ["testStagingCleanupDeletesOnlyAStagingDraftAndItsTag"]],
+  ["S18", G, "        if (exhausted || retryAfter !== null) {", "        if (true) {", "any 403 on a public read waited out as a rate limit", ["an ordinary public CI 403 fails immediately even with a reset header"]],
+  ["S19", RY, "  verify-staging:\n    if: \"startsWith(github.ref, 'refs/tags/staging-v')\"\n    needs: \"publish-candidate\"\n    runs-on: \"macos-15\"\n    permissions: {\"contents\":\"write\"}", "  verify-staging:\n    if: \"startsWith(github.ref, 'refs/tags/staging-v')\"\n    needs: \"publish-candidate\"\n    runs-on: \"macos-15\"\n    permissions: {\"contents\":\"read\"}", "the staging check given a read-only token (it cannot see drafts)", ["testTheWorkflowGraphEnvironmentsPermissionsAndTapNamesAreExactlyTheDesigns"]],
+  ["S20", RY, " && needs.verify-staging.result == 'skipped')", ")", "tap 2 runs for a release whose staging check did not skip", ["testTheWorkflowGraphEnvironmentsPermissionsAndTapNamesAreExactlyTheDesigns"]],
   ["X1", C, 'export const production = "briglia-mac", staging = "briglia-mac-staging";', "export const production = ",
     "a syntax break (control: must be inconclusive)", "control"],
 ];

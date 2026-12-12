@@ -12,15 +12,15 @@
 # tester:  "Briglia Test.app": the lab build pointed at the separate test
 #          assistant in ~/.local/briglia-tester (its executable, its roots,
 #          its data root only); its own identifiers; opens nothing outside.
-# vm:      "Briglia.app" with the release identity and behaviour plus the
-#          script driver, for a disposable virtual Mac only. Never this Mac.
+# vm:      "Briglia VM.app", its own identity, fixed local app updates and
+#          the script driver, for a disposable virtual Mac only. Never this Mac.
 #
 # The Swift build is heavy: run this through the shared build slot
 # (heavy.sh mac-app-<label> scripts/build_app.sh …). Signing uses the
 # Developer ID in its dedicated keychain, never the login keychain, and no
 # timestamp server (a local test copy; nothing is sent to Apple).
 set -eu
-FLAVOR=${1:?lab or release}
+FLAVOR=${1:?lab, release, tester or vm}
 HERE=${0:A:h}
 unset BRIGLIA_STAMP
 OUT=${2:-$HOME/.cache/briglia-mac-app/build/$FLAVOR}
@@ -39,6 +39,6 @@ codesign --verify --strict --deep "$APP"
 codesign -d -r- "$APP" 2>&1 | sed -n 1,3p
 codesign -d -r- "$APP/Contents/MacOS/BrigliaHost" 2>&1 | sed -n 1,3p
 
-# What a lab build has and a release build must not (and the control: the scan sees it in a lab build).
+# Check this flavour's required and forbidden marks on the signed copy.
 $HERE/release_config_check.sh "$APP" $FLAVOR
 echo "built: $APP"

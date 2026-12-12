@@ -22,7 +22,7 @@ export async function fixture(product = production) {
   const signer = releaseKey(ctx, { RELEASE_KEY: secret });
   const send = (url, opts) => worker.fetch(new Request(url, opts), env);
   const client = authority(ctx, send);
-  const assets = Object.fromEntries(expectedFiles(version).map(name => [name, Buffer.from("fixture " + name)]));
+  const assets = Object.fromEntries(expectedFiles(version, product).map(name => [name, Buffer.from("fixture " + name)]));
   const files = Object.fromEntries(Object.entries(assets).map(([name, bytes]) => [name, digest(bytes)]));
   const evidence = { version, sequence, product, commit: "a".repeat(40), app_cdhash: "b".repeat(40),
     starter_cdhash: "c".repeat(40), files };
@@ -38,6 +38,8 @@ export async function loopback(t, route) {
       const path = url.pathname.replace(/^\/repos\/permaevidence\/briglia-mac(-private)?/, "");
       const reply = await route(path, url.searchParams, req, Buffer.concat(chunks));
       res.statusCode = reply?.statusCode ?? 200;
+      if (reply?.statusCode && reply.headers) res.setHeaders(new Headers(reply.headers));
+      if (res.statusCode === 302) res.setHeader("Location", reply.location);
       res.end(Buffer.isBuffer(reply) ? reply : JSON.stringify(reply));
     } catch { res.writeHead(500).end(); }
   });

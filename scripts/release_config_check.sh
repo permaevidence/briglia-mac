@@ -11,8 +11,7 @@
 #   tester text  the test assistant's root, executable and the tester build's identifier
 #   verifier     the CLI's own release verifier with its production key (Beta B design §3.2): every flavour
 #   test policy  the verifier's test-only version rule ("X.Y.Z-dev", TEST_RELEASE_POLICY): the lab build only.
-#                Test keys and channels exist only in the tests' sources, so with this rule absent a flavour
-#                has no reachable test policy at all.
+#   vm policy    the VM app update key, key id, loopback address, product and bundle id
 #
 # release: the verifier MUST be found; none of the other marks; and neither binary may name a path in
 #          the builder's home folder (assemble_app.sh strips the debug map).
@@ -21,14 +20,16 @@
 #          tester text.
 # tester:  tester text, lab code, the driver and the verifier MUST be found; no lab text (no lab root,
 #          and no environment variable that could point it elsewhere); no test policy.
-# vm:      the driver and the verifier MUST be found; no lab text, no lab code, no tester text, no test
-#          policy.
+# vm:      the driver, verifier and every VM mark MUST be found; no lab text, lab code, tester text
+#          or CLI test policy.
 set -u
 APP=${1:?the .app}; FLAVOR=${2:?release, lab, tester or vm}
 BINARIES=("$APP/Contents/MacOS/Briglia" "$APP/Contents/MacOS/BrigliaHost")
 for b in $BINARIES; do [ -f "$b" ] || { echo "missing: $b" >&2; exit 64 }; done
-TEXT=$(mktemp); SYMS=$(mktemp)
-trap 'rm -f $TEXT $SYMS' EXIT
+TEXT=$(mktemp) || exit 1
+SYMS=$(mktemp) || exit 1
+VM=$(mktemp) || exit 1
+trap 'rm -f "$TEXT" "$SYMS" "$VM"' EXIT
 for b in $BINARIES; do strings -a "$b"; done > $TEXT
 cat "$APP/Contents/Info.plist" "$APP"/Contents/Library/LaunchAgents/*.plist >> $TEXT
 for b in $BINARIES; do nm -a "$b" 2>/dev/null | awk '$2 != "-"'; done > $SYMS
@@ -40,12 +41,36 @@ DRIVER_CODE=("LabScript")
 TESTER_TEXT=("com.permaevidence.briglia.mac.test" ".local/briglia-tester" "bin/briglia-tester")
 VERIFIER_TEXT=("briglia-cli-release-v1-94d967bae0867c2e" "/releases/download/v{version}/")
 TESTPOLICY_TEXT=('^[0-9]+\.[0-9]+\.[0-9]+-dev$')
+VM_TEXT=("167d04161da4648bc1a554702ce086f5b27dabdf2bd2ccbad66a59b9e8679785"
+         "briglia-disposable-vm-test-release-v1-167d04161da4648b"
+         "127.0.0.1:47391" "briglia-mac-vm" "com.permaevidence.briglia.mac.vm")
+
+# Scan every file, including nested resources, binary plists and UTF-16 strings.
+# Do this even for --unsigned (B8 assembly and both unpacked candidate copies).
+/usr/bin/python3 -I -B - "$APP" "${VM_TEXT[@]}" > "$VM" <<'PY' || exit 1
+import os, stat, sys
+
+def fail(error):
+    raise error
+
+marks = {m: [m.encode(e) for e in ("ascii", "utf-16le", "utf-16be")] for m in sys.argv[2:]}
+for root, dirs, files in os.walk(sys.argv[1], onerror=fail):
+    for name in files:
+        path = os.path.join(root, name)
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            continue
+        with open(path, "rb") as f:
+            data = f.read()
+        for mark, encodings in marks.items():
+            if any(value in data for value in encodings):
+                print(mark)
+PY
 
 case $FLAVOR in
-  release) want=(verifier);                                    refuse=(labtext labcode driver tester testpolicy) ;;
-  lab)     want=(labtext labcode driver verifier testpolicy);  refuse=(tester) ;;
-  tester)  want=(tester labcode driver verifier);              refuse=(labtext testpolicy) ;;
-  vm)      want=(driver verifier);                             refuse=(labtext labcode tester testpolicy) ;;
+  release) want=(verifier);                                    refuse=(labtext labcode driver tester testpolicy vm) ;;
+  lab)     want=(labtext labcode driver verifier testpolicy);  refuse=(tester vm) ;;
+  tester)  want=(tester labcode driver verifier);              refuse=(labtext testpolicy vm) ;;
+  vm)      want=(driver verifier vm);                          refuse=(labtext labcode tester testpolicy) ;;
   *) echo "release, lab, tester or vm" >&2; exit 64 ;;
 esac
 
@@ -59,6 +84,7 @@ group() {   # group <name> → "file mark" lines
     tester)  for m in $TESTER_TEXT; do echo "$TEXT $m"; done ;;
     verifier) for m in $VERIFIER_TEXT; do echo "$TEXT $m"; done ;;
     testpolicy) for m in $TESTPOLICY_TEXT; do echo "$TEXT $m"; done ;;
+    vm) for m in $VM_TEXT; do echo "$VM $m"; done ;;
   esac
 }
 for g in $want; do

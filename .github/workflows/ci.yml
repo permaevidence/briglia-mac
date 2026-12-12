@@ -1,9 +1,19 @@
 name: "CI"
-on: {"push":{},"pull_request":{}}
+on: {"push":{"branches":["main"]},"pull_request":{},"workflow_dispatch":{}}
 permissions: {"contents":"read"}
+concurrency: {"group":"ci-${{ github.ref }}","cancel-in-progress":"${{ github.event_name == 'push' }}"}
 jobs:
+  check-releases:
+    if: "github.repository == 'permaevidence/briglia-mac'"
+    runs-on: "macos-15"
+    permissions: {"contents":"read"}
+    steps:
+      - {"uses":"actions/checkout@v4","with":{"persist-credentials":false}}
+      - {"uses":"actions/setup-node@v4","with":{"node-version":"24"}}
+      - {"run":"node scripts/release/check_releases.mjs --check","env":{"GH_TOKEN":"${{ github.token }}"}}
+
   ci:
-    if: "github.repository == 'permaevidence/briglia-mac-private'"
+    if: "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'"
     runs-on: "macos-15"
     permissions: {"contents":"read"}
     steps:

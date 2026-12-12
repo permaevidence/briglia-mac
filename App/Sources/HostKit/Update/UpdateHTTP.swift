@@ -115,13 +115,16 @@ public final class URLSessionUpdateTransport: NSObject, UpdateTransport, URLSess
     /// A download: no more than a minute without a byte, and half an hour in all.
     public static let downloadIdle: TimeInterval = 60
     public static let downloadLimit: TimeInterval = 30 * 60
-    /// A lab build may name an `http://127.0.0.1` authority; a release build accepts HTTPS only.
+    #if LAB || DRIVER
     private let allowLoopbackHTTP: Bool
+    #endif
     public let session: URLSession
     private let downloads: URLSession
 
     public init(allowLoopbackHTTP: Bool = false) {
+        #if LAB || DRIVER
         self.allowLoopbackHTTP = allowLoopbackHTTP
+        #endif
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
@@ -160,7 +163,11 @@ public final class URLSessionUpdateTransport: NSObject, UpdateTransport, URLSess
 
     func permitted(_ url: URL) -> Bool {
         if url.scheme == "https" { return true }
+        #if LAB || DRIVER
         return allowLoopbackHTTP && url.scheme == "http" && url.host == "127.0.0.1"
+        #else
+        return false
+        #endif
     }
 
     public func get(_ url: URL, maxBytes: Int, redirectHosts: Set<String>) async -> Result<UpdateHTTPResponse, UpdateHTTPFailure> {

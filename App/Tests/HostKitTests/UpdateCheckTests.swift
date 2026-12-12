@@ -764,7 +764,7 @@ final class UpdateCheckTests: XCTestCase {
     // MARK: the real transport's settings
 
     func testTheRealTransportKeepsNothingAndAcceptsOnlyHTTPS() {
-        let t = URLSessionUpdateTransport()
+        let t = URLSessionUpdateTransport(allowLoopbackHTTP: false)
         let config = t.session.configuration
         XCTAssertNil(config.urlCache)
         XCTAssertEqual(config.requestCachePolicy, .reloadIgnoringLocalAndRemoteCacheData)
@@ -772,8 +772,7 @@ final class UpdateCheckTests: XCTestCase {
         XCTAssertNil(config.urlCredentialStorage)
         XCTAssertTrue(t.permitted(URL(string: "https://authority.test/v1/state/x")!))
         XCTAssertFalse(t.permitted(URL(string: "http://authority.test/v1/state/x")!))
-        XCTAssertFalse(t.permitted(URL(string: "http://127.0.0.1:8787/v1/state/x")!), "plain HTTP only in a lab, on this Mac")
-        XCTAssertTrue(URLSessionUpdateTransport(allowLoopbackHTTP: true).permitted(URL(string: "http://127.0.0.1:8787/v1/state/x")!))
+        XCTAssertFalse(t.permitted(URL(string: "http://127.0.0.1:8787/v1/state/x")!))
     }
 
     // MARK: implementation review round 1

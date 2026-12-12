@@ -287,7 +287,7 @@ struct AppUpdates: Sendable {
             lock.lock(); defer { lock.unlock() }
             if let _made { return _made }
             let p = policy()
-            let transport = URLSessionUpdateTransport(allowLoopbackHTTP: Flavor.isLab)
+            let transport = URLSessionUpdateTransport(allowLoopbackHTTP: Flavor.allowsLoopbackUpdates)
             let bundle = Bundle.main
             let running = Int(bundle.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? Int.max
             let made = (UpdateChecker(policy: p, transport: transport, records: records),

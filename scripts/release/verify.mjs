@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { join, resolve } from "node:path";
 import { chmodSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync, readdirSync } from "node:fs";
-import { expectedFiles, bundle, starter, requirement, sha256 } from "./config.mjs";
+import { expectedFiles, bundle, starter, requirement, sha256, staging } from "./config.mjs";
 import { run, inventory, appPath, hostPath, scratch, cdhash, Refused } from "./bundle.mjs";
 
 // A failed invocation (missing tool, crash, missing input) isn't evidence
@@ -20,6 +20,8 @@ function equal(actual, expected) {
   if (actual !== expected) throw new Refused("candidate mismatch");
 }
 
+const displayName = product => product === staging ? "Briglia Staging" : "Briglia";
+
 export function verifyApp(app, record, tool = run) {
   scratch(dir => {
     const forged = join(dir, "Briglia.app");
@@ -28,6 +30,7 @@ export function verifyApp(app, record, tool = run) {
     chmodSync(plist(forged), 0o600);
     const readField = (path, field) => tool("plutil", "-extract", field, "raw", plist(path));
     for (const [field, value] of Object.entries({ CFBundleShortVersionString: record.version,
+      CFBundleDisplayName: displayName(record.product),
       CFBundleVersion: String(record.sequence), CFBundleIdentifier: bundle, LSMinimumSystemVersion: "14.0" })) {
       tool("plutil", "-replace", field, "-string", "forged", plist(forged));
       pair(field, app, forged, path => equal(readField(path, field), value));
@@ -63,7 +66,7 @@ export function verifyApp(app, record, tool = run) {
 
 export function verifyCandidate(record, tool = run) {
   scratch(dir => {
-    const [zip, dmg] = expectedFiles(record.version).map(name => {
+    const [zip, dmg] = expectedFiles(record.version, record.product).map(name => {
       const good = resolve("candidate", name), forged = join(dir, name);
       const bytes = readFileSync(good);
       assert.equal(bytes.length, record.files[name].size);
@@ -81,7 +84,13 @@ export function verifyCandidate(record, tool = run) {
     verifyApp(join(unpacked, "Briglia.app"), record, tool);
     mkdirSync(mount);
     tool("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, dmg.good);
-    try { verifyApp(join(mount, "Briglia.app"), record, tool); }
+    try {
+      // The fixed mount point hides the actual filesystem label.
+      const info = join(dir, "volume.plist");
+      writeFileSync(info, tool("diskutil", "info", "-plist", mount));
+      equal(tool("plutil", "-extract", "VolumeName", "raw", info), displayName(record.product));
+      verifyApp(join(mount, "Briglia.app"), record, tool);
+    }
     finally { tool("hdiutil", "detach", mount); }
   });
 }

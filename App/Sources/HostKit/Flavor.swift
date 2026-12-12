@@ -10,10 +10,17 @@ import Foundation
 /// executable, gives every CLI process exactly that assistant's own roots (as its `bin/env.sh` does),
 /// adopts only an install whose data root is that assistant's, keeps its own records inside that root,
 /// and, like every lab build, opens nothing outside the app and never looks at protected places.
-/// A build that carries the script driver but is otherwise the release (`-DDRIVER`) is for a
-/// disposable virtual Mac only.
+/// The script driver build (`-DDRIVER`) has its own identity and fixed local update policy.
+/// It reaches the release's places, so it is for a disposable virtual Mac only.
 public enum Flavor {
-    #if LAB && TESTER
+    #if DRIVER && LAB
+    #error("The VM and lab flavours are mutually exclusive")
+    #elseif DRIVER
+    public static let isLab = false
+    public static let bundleID = "com.permaevidence.briglia.mac.vm"
+    public static let supportFolderName = "Briglia VM"
+    public static let appName = "Briglia VM"
+    #elseif LAB && TESTER
     public static let isLab = true
     public static let bundleID = "com.permaevidence.briglia.mac.test"
     public static let supportFolderName = "Briglia Test"
@@ -31,6 +38,13 @@ public enum Flavor {
     #endif
     public static let hostLabel = bundleID + ".host"
     public static let machService = hostLabel + ".xpc"
+    /// Plain-HTTP update addresses on 127.0.0.1: lab and VM builds only. In a release build the transport has no
+    /// such setting at all, so this is only what the lab and VM call sites pass.
+    #if LAB || DRIVER
+    public static let allowsLoopbackUpdates = true
+    #else
+    public static let allowsLoopbackUpdates = false
+    #endif
     public static let agentPlistName = hostLabel + ".plist"
     public static let teamID = "D3NH2BPWCU"
     /// The starter contract version given to the child in `BRIGLIA_HOST`.
