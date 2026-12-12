@@ -248,7 +248,7 @@ public enum UpdateProducts {
     public static func isCDHash(_ s: String) -> Bool { JSONValue.matches(s, "^[0-9a-f]{40}$") }
     public static func isVersion(_ s: String) -> Bool { JSONValue.matches(s, "^[0-9]{1,5}\\.[0-9]{1,5}\\.[0-9]{1,5}$") }
 
-    /// `14.0` or `14.0.1`.
+    /// `15.0` or `15.0.1`.
     public static func macOSVersion(_ s: String) -> MacOSVersion? {
         guard JSONValue.matches(s, "^[0-9]{1,3}\\.[0-9]{1,3}(\\.[0-9]{1,3})?$") else { return nil }
         let parts = s.split(separator: ".", omittingEmptySubsequences: false).map { Int($0) }

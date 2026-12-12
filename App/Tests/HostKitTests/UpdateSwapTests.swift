@@ -3,8 +3,7 @@ import XCTest
 @testable import HostKit
 
 /// Beta B design §8.6 and §18 N8: the swap of a staged copy with the installed app, its proofs, the swap-back and the
-/// recovery by what is at the two paths. The bundles are the install tests' own (copies of `/usr/bin/true`, signed ad
-/// hoc); only `ditto`, `codesign` and the tests' own copies of `/bin/sh` and `/usr/bin/true` run.
+/// recovery by what is at the two paths. The bundles are the install tests' own, signed ad hoc.
 extension UpdateInstallTests {
     /// The installed app (an older build), a staged copy of the newer one, and a swapper whose proofs the test decides.
     func swapWorld(proofA: Bool = true, proofB: Bool = true, previousStarter: String = starterID) async throws -> (UpdateSwapper, StagedUpdate, URL, Release, Release) {

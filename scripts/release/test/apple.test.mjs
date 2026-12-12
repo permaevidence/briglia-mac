@@ -15,7 +15,7 @@ const commit = "a".repeat(40);
 const env = { GITHUB_SHA: commit, P12_BASE64: "dGVzdA==", P12_PASSWORD: "test", ASC_PRIVATE_KEY: "test",
   ASC_KEY_ID: "test", ASC_ISSUER_ID: "test" };
 const fields = { CFBundleShortVersionString: ctx.version, CFBundleVersion: "17",
-  CFBundleIdentifier: bundle, CFBundleDisplayName: "Briglia Staging", LSMinimumSystemVersion: "14.0" };
+  CFBundleIdentifier: bundle, CFBundleDisplayName: "Briglia Staging", LSMinimumSystemVersion: "15.0" };
 function inFolder(testBody, product = ctx.product) {
   scratch(dir => {
     const old = process.cwd();

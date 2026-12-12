@@ -2,7 +2,7 @@
 
 Briglia for Mac installs and runs [Briglia](https://briglia.dev) on a Mac, without Terminal. It keeps Briglia running in the background and up to date, and lets you talk to it from your iPhone or Telegram.
 
-**For Macs with Apple silicon (M1 or later), macOS 14 or later.** Download it from [briglia.dev/mac](https://briglia.dev/mac).
+**For Macs with Apple silicon (M1 or later), macOS 15 or later.** Download it from [briglia.dev/mac](https://briglia.dev/mac).
 
 > **Briglia will have full access to your Mac.** It acts on its own and does not ask before each action. Read what that means on [briglia.dev/mac](https://briglia.dev/mac) and in the [terms](https://briglia.dev/terms) before you install it.
 

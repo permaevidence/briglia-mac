@@ -111,11 +111,10 @@ extension UpdateInstallTests {
     /// its deadline. The child's PID is read as one line (the child keeps the pipe open), and the clock starts then.
     func testAStalledProofChildEndsWhenItsUpdaterIsGone() throws {
         let starter = Self.products.appendingPathComponent("BrigliaHost")
-        let sh = try shCopy()
         let p = Process()
-        p.executableURL = sh
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
         // The updater stays until the child has armed its deadline, then ends.
-        p.arguments = ["-c", "'\(starter.path)' --selftest --within 60 & echo $!; sleep 1"]
+        p.arguments = ["-c", #""$1" --selftest --within 60 & echo $!; "$2" sleep 1"#, "updater", starter.path, Lab.procStandIn.path]
         p.environment = ["BRIGLIA_TEST_PROOF_STALL": "1", "PATH": "/usr/bin:/bin"]
         let out = Pipe()
         p.standardOutput = out
@@ -132,19 +131,11 @@ extension UpdateInstallTests {
         XCTAssertNotEqual(kill(child, 0), 0, "gone with its updater, well before its 60 s deadline")
         XCTAssertEqual(errno, ESRCH)
         p.waitUntilExit()
+        XCTAssertEqual(p.terminationStatus, 0, "the updater completed its wait")
     }
 
     // MARK: Round 4, findings 1–4: each proof's child runs under its guard, which ends the group on time whatever becomes
     // of the updater
-
-    /// A signed copy of the system's `sleep` (a program that stalls before any proof entry point of ours).
-    func sleepCopy() throws -> URL {
-        let copy = scratch.appendingPathComponent("tools-\(UUID().uuidString)/sleep")
-        try FileManager.default.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try FileManager.default.copyItem(atPath: "/bin/sleep", toPath: copy.path)
-        XCTAssertEqual(run("/usr/bin/codesign", ["--force", "-s", "-", copy.path]).status, 0)
-        return copy
-    }
 
     /// Waits (bounded) until no process has this PID; true once there is none.
     func waitGone(_ pid: pid_t, seconds: Double) -> Bool {
@@ -154,7 +145,7 @@ extension UpdateInstallTests {
     }
 
     func testAProofsChildRunsUnderItsGuardInAGroupOfItsOwn() throws {
-        let child = ProofChild(try sleepCopy().path, ["30"], limit: 10, guardProgram: Self.guardProgram)
+        let child = ProofChild(Lab.procStandIn.path, ["sleep", "30"], limit: 10, guardProgram: Self.guardProgram)
         XCTAssertTrue(child.start(input: nil, output: nil))
         let image = try XCTUnwrap(child.proofImage(), "the guard reports its child")
         XCTAssertNotEqual(image.pid, child.pid, "the child is the guard's, never the updater's own")
@@ -167,7 +158,7 @@ extension UpdateInstallTests {
 
     /// The updater's watchdog lost (as with an updater stalled or gone): the guard alone ends the group at the deadline.
     func testAStalledChildIsEndedAtTheDeadlineByItsGuardAlone() throws {
-        let child = ProofChild(try sleepCopy().path, ["30"], limit: 1, guardProgram: Self.guardProgram)
+        let child = ProofChild(Lab.procStandIn.path, ["sleep", "30"], limit: 1, guardProgram: Self.guardProgram)
         let started = DispatchTime.now()
         XCTAssertTrue(child.start(input: nil, output: nil))
         child.loseWatchdogForTests()
@@ -182,14 +173,13 @@ extension UpdateInstallTests {
     /// The updater gone (here a shell that started the guard and ends a second later): the guard ends its group at once,
     /// long before the proof's 60 s deadline, with no starter and no record involved.
     func testTheGuardEndsTheGroupAtOnceWhenItsUpdaterIsGone() throws {
-        let sh = try shCopy()
-        let sleep = try sleepCopy()
         let reportFile = scratch.appendingPathComponent("report-\(UUID().uuidString)")
         let deadline = DispatchTime.now() + 60
         let p = Process()
-        p.executableURL = sh
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
         // The shell is the updater: its PID ($$) is the one the guard watches; the guard's report goes to a file.
-        p.arguments = ["-c", "'\(Self.guardProgram)' \(ProofGuard.mode) \(deadline.uptimeNanoseconds) $$ '\(sleep.path)' 30 3>'\(reportFile.path)' & echo $!; sleep 1"]
+        p.arguments = ["-c", #""$1" "$2" "$3" $$ "$4" sleep 30 3>"$5" & echo $!; "$4" sleep 1"#,
+                       "updater", Self.guardProgram, ProofGuard.mode, String(deadline.uptimeNanoseconds), Lab.procStandIn.path, reportFile.path]
         p.environment = ["PATH": "/usr/bin:/bin"]
         let out = Pipe()
         p.standardOutput = out
@@ -202,6 +192,7 @@ extension UpdateInstallTests {
         }
         let guardPID = try XCTUnwrap(pid_t(String(decoding: line, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)))
         p.waitUntilExit()
+        XCTAssertEqual(p.terminationStatus, 0, "the updater completed its wait")
         XCTAssertTrue(waitGone(guardPID, seconds: 10), "the guard ended with its updater")
         let report = try String(contentsOf: reportFile, encoding: .utf8).split(separator: " ")
         let child = try XCTUnwrap(report.count == 3 ? pid_t(report[1]) : nil, "the guard had started its child")
@@ -211,7 +202,6 @@ extension UpdateInstallTests {
     /// Round 5, finding 1: the updater gone before the guard writes its report (the report pipe has no reader). The guard
     /// is not ended by `SIGPIPE` with its child left running: the write fails, and it ends the whole group itself.
     func testAGuardWhoseReportHasNoReaderEndsTheGroupInsteadOfDying() throws {
-        let sh = try shCopy()
         var report: [Int32] = [-1, -1]
         XCTAssertEqual(pipe(&report), 0)
         close(report[0])                                        // the reader is gone before anything is written
@@ -232,7 +222,7 @@ extension UpdateInstallTests {
         var all = sigset_t(); sigfillset(&all)
         posix_spawnattr_setsigdefault(&attr, &all)
         // A child that stalls, with no alarm of its own.
-        let arguments = [Self.guardProgram] + ProofGuard.arguments(deadline: .now() + 60, updater: getpid(), executable: sh.path, ["-c", "exec sleep 30"])
+        let arguments = [Self.guardProgram] + ProofGuard.arguments(deadline: .now() + 60, updater: getpid(), executable: Lab.procStandIn.path, ["sleep", "30"])
         let argv: [UnsafeMutablePointer<CChar>?] = arguments.map { strdup($0) } + [nil]
         let environment: [String] = ["PATH=/usr/bin:/bin"]
         let envp: [UnsafeMutablePointer<CChar>?] = environment.map { strdup($0) } + [nil]
@@ -265,13 +255,12 @@ extension UpdateInstallTests {
         // The updater named is not the guard's parent: another process of this test, alive throughout (this test's own
         // parent may be launchd, which the guard refuses for another reason). Nothing is started. The guard leads a group
         // of its own, as the updater starts it, so that only the updater check can refuse it (planted bug H502).
-        let sleep = try sleepCopy()
         let other = Process()
-        other.executableURL = sleep
-        other.arguments = ["60"]
+        other.executableURL = Lab.procStandIn
+        other.arguments = ["sleep", "60"]
         try other.run()
         defer { other.terminate(); other.waitUntilExit() }
-        let arguments = ProofGuard.arguments(deadline: .now() + 30, updater: other.processIdentifier, executable: sleep.path, ["30"])
+        let arguments = ProofGuard.arguments(deadline: .now() + 30, updater: other.processIdentifier, executable: Lab.procStandIn.path, ["sleep", "30"])
         guard let guardPID = spawnGuard(arguments, report: nil) else { return XCTFail("the guard did not start") }
         var status: Int32 = 0
         var ended = false

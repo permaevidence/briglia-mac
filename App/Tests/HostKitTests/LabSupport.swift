@@ -23,6 +23,17 @@ final class Lab {
     static var standIn: URL {
         Bundle(for: Lab.self).bundleURL.deletingLastPathComponent().appendingPathComponent("FakeBriglia")
     }
+    static var procStandIn: URL {
+        standIn.deletingLastPathComponent().appendingPathComponent("ProcStandIn")
+    }
+
+    /// Only sign a private copy. Different identifiers give the same program different CDHashes.
+    static func copyProcStandIn(to program: URL, identifier: String) throws {
+        try FileManager.default.copyItem(at: procStandIn, to: program)
+        let sign = UpdateTools.system.run("/usr/bin/codesign", ["--force", "-s", "-", "-i", identifier, program.path], 60)
+        XCTAssertEqual(sign.status, 0, sign.errors)
+    }
+
     /// The starter's program, for its keeper mode (a Telegram pairing session's parent).
     static var keeper: URL {
         Bundle(for: Lab.self).bundleURL.deletingLastPathComponent().appendingPathComponent("BrigliaHost")
@@ -127,6 +138,28 @@ final class Lab {
         }
         try? FileManager.default.removeItem(at: root)
     }
+}
+
+enum TestMachine {
+    static let marker = "BRIGLIA_TEST_ENVIRONMENT"
+
+    static func markedSleep() throws -> Process {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        p.arguments = ["30"]
+        p.environment = [marker: "visible"]
+        try p.run()
+        return p
+    }
+
+    /// Ask once through the same reader as the sweep. A failed probe is a test failure in either case.
+    static let applesProgramsHideTheirEnvironment: Bool? = {
+        guard let p = try? markedSleep() else { return nil }
+        defer { p.terminate(); p.waitUntilExit() }
+        guard let started = Proc.startedWith(p.processIdentifier) else { return nil }
+        if started.environment.isEmpty { return true }
+        return started.environment[marker] == "visible" ? false : nil
+    }()
 }
 
 class LabCase: XCTestCase {

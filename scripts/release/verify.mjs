@@ -31,7 +31,7 @@ export function verifyApp(app, record, tool = run) {
     const readField = (path, field) => tool("plutil", "-extract", field, "raw", plist(path));
     for (const [field, value] of Object.entries({ CFBundleShortVersionString: record.version,
       CFBundleDisplayName: displayName(record.product),
-      CFBundleVersion: String(record.sequence), CFBundleIdentifier: bundle, LSMinimumSystemVersion: "14.0" })) {
+      CFBundleVersion: String(record.sequence), CFBundleIdentifier: bundle, LSMinimumSystemVersion: "15.0" })) {
       tool("plutil", "-replace", field, "-string", "forged", plist(forged));
       pair(field, app, forged, path => equal(readField(path, field), value));
     }

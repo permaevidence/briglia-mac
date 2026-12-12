@@ -9,7 +9,7 @@ import PackageDescription
 // neither register against nor adopt the real install.
 let package = Package(
     name: "BrigliaMac",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS("15.0")],
     dependencies: [.package(path: "../StarterCore")],
     targets: [
         // The CLI's own release verifier (`CLIInstall/ReleaseVerify.swift`, byte for byte) has its test keys, channels
@@ -21,7 +21,8 @@ let package = Package(
         .target(name: "BrigliaUI", dependencies: ["HostKit"]),
         .executableTarget(name: "Briglia", dependencies: ["BrigliaUI", "HostKit"]),
         .executableTarget(name: "FakeBriglia", dependencies: ["HostKit"]),
-        .testTarget(name: "HostKitTests", dependencies: ["HostKit"], resources: [.copy("Resources")]),
+        .executableTarget(name: "ProcStandIn"),
+        .testTarget(name: "HostKitTests", dependencies: ["HostKit", "ProcStandIn"], resources: [.copy("Resources")]),
         .testTarget(name: "BrigliaUITests", dependencies: ["BrigliaUI"]),
     ]
 )

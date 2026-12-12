@@ -44,7 +44,7 @@ export async function signedManifest(ctx, signer, evidence, published = iso()) {
   }
   const manifest = { schema: 1, channel: production, sequence, version, published,
     expires: iso(Date.parse(published) + 365 * 86400000), platforms, team_id: team, bundle_id: bundle,
-    starter_id: starter, app_cdhash, starter_cdhash, min_macos: "14.0", host_api: 1 };
+    starter_id: starter, app_cdhash, starter_cdhash, min_macos: "15.0", host_api: 1 };
   const payload = bytes(manifest);
   const envelope = await signEnvelope(production, signer.id, signer.key, payload);
   return { envelope, manifest, digest: sha256(payload) };

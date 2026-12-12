@@ -118,7 +118,7 @@ final class UpdateCheckTests: XCTestCase {
             "platforms": ["macos-arm64-zip": ["url": base + "Briglia-\(version).zip", "sha256": String(repeating: "a", count: 64), "size": 12_345_678],
                           "macos-arm64-dmg": ["url": base + "Briglia-\(version).dmg", "sha256": String(repeating: "b", count: 64), "size": 23_456_789]],
             "team_id": "D3NH2BPWCU", "bundle_id": "com.permaevidence.briglia.mac", "starter_id": "com.permaevidence.briglia.mac.host",
-            "app_cdhash": Self.cd(1000 + sequence), "starter_cdhash": Self.cd(2000 + sequence), "min_macos": "14.0", "host_api": 1,
+            "app_cdhash": Self.cd(1000 + sequence), "starter_cdhash": Self.cd(2000 + sequence), "min_macos": "15.0", "host_api": 1,
         ]
         change(&m)
         let payload = try! JSONSerialization.data(withJSONObject: m, options: [.sortedKeys])

@@ -3,7 +3,7 @@ import XCTest
 
 /// Beta B design §8.5 "On [Update]" steps 2–4: the zip downloaded within its signed size and digest, unpacked into an
 /// owner-only folder beside the app, and the staged copy checked. The releases here are made by the tests: a bundle of
-/// two copies of `/usr/bin/true`, signed ad hoc (no keychain, nothing sent anywhere) and zipped as a release is. Only
+/// two copies of `ProcStandIn`, signed ad hoc (no keychain, nothing sent anywhere) and zipped as a release is. Only
 /// `ditto` and `codesign` run; `spctl` is never run (its answers are made up).
 final class UpdateInstallTests: XCTestCase {
     static let appID = "com.example.briglia"
@@ -59,8 +59,8 @@ final class UpdateInstallTests: XCTestCase {
         let app = folder.appendingPathComponent(name)
         let macOS = app.appendingPathComponent("Contents/MacOS")
         try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
-        try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: macOS.appendingPathComponent("Briglia").path)
-        try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: macOS.appendingPathComponent("BrigliaHost").path)
+        try FileManager.default.copyItem(at: Lab.procStandIn, to: macOS.appendingPathComponent("Briglia"))
+        try FileManager.default.copyItem(at: Lab.procStandIn, to: macOS.appendingPathComponent("BrigliaHost"))
         let info: [String: Any] = ["CFBundleIdentifier": bundleID, "CFBundleExecutable": "Briglia", "CFBundlePackageType": "APPL",
                                    "CFBundleShortVersionString": version, "CFBundleVersion": bundleVersion]
         try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0).write(to: app.appendingPathComponent("Contents/Info.plist"))

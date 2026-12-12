@@ -4,16 +4,6 @@ import XCTest
 
 /// B6 part 2b-ii-a review round 1: one test (or more) per finding, in the swap tests' world.
 extension UpdateInstallTests {
-    /// The test's own copy of `/bin/sh`, signed again ad hoc (a copied system program keeps Apple's launch constraints, and
-    /// the system ends it). It runs the system's `/bin/bash`, as `/bin/sh` does: that is the image a proof then sees.
-    func shCopy() throws -> URL {
-        let copy = scratch.appendingPathComponent("tools-\(UUID().uuidString)/sh")
-        try FileManager.default.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try FileManager.default.copyItem(atPath: "/bin/sh", toPath: copy.path)
-        XCTAssertEqual(run("/usr/bin/codesign", ["--force", "-s", "-", copy.path]).status, 0)
-        return copy
-    }
-
     // MARK: Finding 1: the staged copy is checked right before the exchange
 
     func testAStagedCopyChangedBeforeTheExchangeIsNeverInstalled() async throws {
@@ -145,23 +135,22 @@ extension UpdateInstallTests {
     }
 
     func testAWindowThatEndsBeforeItIsToldFailsItsProof() throws {
-        let sh = try shCopy()
-        // The image the proof sees once `sh` has handed over to the system's bash.
-        let hash = try XCTUnwrap(UpdateIdentity.cdhash(URL(fileURLWithPath: "/bin/bash")))
+        let window = scratch.appendingPathComponent("window")
+        try Lab.copyProcStandIn(to: window, identifier: "com.example.briglia.window")
+        let hash = try XCTUnwrap(UpdateIdentity.cdhash(window))
         let started = Date()
-        // Ready, then its input closed: the updater's "checked" finds no reader.
-        XCTAssertFalse(UpdateProofs.verifyWindow(sh, arguments: ["-c", "echo 'ready t1'; exec 0<&-; while :; do :; done"], txn: "t1",
-                                                 expectedCDHash: hash, requirement: "anchor apple", limit: 20, guardProgram: Self.guardProgram))
+        // Ready with its input closed: the updater's "checked" finds no reader.
+        XCTAssertFalse(UpdateProofs.verifyWindow(window, arguments: ["closed-input", "t1"], txn: "t1",
+                                                 expectedCDHash: hash, requirement: "cdhash H\"\(hash)\"", limit: 20, guardProgram: Self.guardProgram))
         XCTAssertLessThan(Date().timeIntervalSince(started), 10, "failed at once, not at the deadline")
     }
 
     // MARK: Finding 7: the deadline bounds each child
 
     func testAProofThatOutlivesItsDeadlineFailsAndItsChildIsEnded() throws {
-        let sh = try shCopy()
         let pidFile = scratch.appendingPathComponent("child.pid")
         var started = Date()
-        XCTAssertFalse(UpdateProofs.verifyWindow(sh, arguments: ["-c", "echo $$ > '\(pidFile.path)'; while :; do :; done"], txn: "t2",
+        XCTAssertFalse(UpdateProofs.verifyWindow(Lab.procStandIn, arguments: ["sleep", "30", pidFile.path], txn: "t2",
                                                  expectedCDHash: "00", requirement: "anchor apple", limit: 1, guardProgram: Self.guardProgram))
         XCTAssertLessThan(Date().timeIntervalSince(started), 6)
         let pid = try XCTUnwrap(Int32(String(decoding: try Data(contentsOf: pidFile), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)))
@@ -169,7 +158,7 @@ extension UpdateInstallTests {
         XCTAssertEqual(errno, ESRCH)
         // Proof A's runner: the same deadline, no grace after it.
         started = Date()
-        let child = ProofChild(sh.path, ["-c", "while :; do :; done"], limit: 1, guardProgram: Self.guardProgram)
+        let child = ProofChild(Lab.procStandIn.path, ["sleep", "30"], limit: 1, guardProgram: Self.guardProgram)
         XCTAssertTrue(child.start(input: nil, output: nil))
         XCTAssertNil(child.waitExit())
         XCTAssertLessThan(Date().timeIntervalSince(started), 6)

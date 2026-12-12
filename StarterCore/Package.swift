@@ -6,7 +6,7 @@ import PackageDescription
 // so every table of the Beta A lifecycle design is a unit test.
 let package = Package(
     name: "StarterCore",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS("15.0")],
     products: [.library(name: "StarterCore", targets: ["StarterCore"])],
     targets: [
         .target(name: "StarterCore"),

@@ -55,7 +55,8 @@ final class DriverLabTests: LabCase {
         XCTAssertEqual(lab.launch?.process, child)
     }
 
-    func testACrashIsSweptAndTheChildComesBack() {
+    func testACrashIsSweptAndTheChildComesBack() throws {
+        let hidden = try XCTUnwrap(TestMachine.applesProgramsHideTheirEnvironment)
         lab.temper(["helper": true])
         _ = on()
         let first = lab.launch!
@@ -63,9 +64,14 @@ final class DriverLabTests: LabCase {
         let apple = Int32(try! String(contentsOf: lab.data.url.appendingPathComponent("helper-apple.pid")))!
         XCTAssertNotNil(Proc.identity(of: helper))
         XCTAssertEqual(Proc.environment(of: helper)?["BRIGLIA_HOST_NONCE"], first.nonce)
-        XCTAssertNil(Proc.environment(of: apple), "macOS does not let even the same user read the environment of Apple's own programs")
-        XCTAssertNotNil(Proc.unique(of: apple), "but the unique id of the parent that started it can be read")
+        if hidden {
+            XCTAssertNil(Proc.environment(of: apple))
+        } else {
+            XCTAssertEqual(Proc.environment(of: apple)?["BRIGLIA_HOST_NONCE"], first.nonce)
+        }
+        XCTAssertNotNil(Proc.unique(of: apple), "the unique id of the parent that started it can be read")
         XCTAssertNotNil(first.unique, "the daemon's own unique id was stored when it was spawned")
+        XCTAssertEqual(Proc.unique(of: apple)?.parent, first.unique)
         // An unrelated process of the same user, without the nonce, in its own session.
         let bystander = Process()
         bystander.executableURL = URL(fileURLWithPath: "/bin/sleep")
@@ -79,10 +85,13 @@ final class DriverLabTests: LabCase {
         XCTAssertTrue(back.ownerIsOwnChild)
         XCTAssertNil(Proc.identity(of: helper), "what the dead daemon started was ended before the new one")
         XCTAssertTrue(bystander.isRunning, "a process that does not descend from the dead daemon is never signalled")
-        // Apple's own program, whose environment is hidden: nothing it shows says it is this launch's, so it is
-        // left to finish by itself (the documented limit, design §20.3). The lab's teardown ends it.
-        XCTAssertNotNil(Proc.identity(of: apple))
-        XCTAssertEqual(lab.tick().sweepNotExamined, 1, "left alone, and counted")
+        if hidden {
+            XCTAssertNotNil(Proc.identity(of: apple))
+            XCTAssertEqual(lab.tick().sweepNotExamined, 1, "left alone, and counted")
+        } else {
+            XCTAssertNil(Proc.identity(of: apple), "its own marker identifies it")
+            XCTAssertEqual(lab.tick().sweepNotExamined, 0)
+        }
         XCTAssertEqual(lab.launch?.crashes.count, 1)
         XCTAssertEqual(lab.launch?.intentCounter, first.intentCounter, "a retry stays in the generation")
     }

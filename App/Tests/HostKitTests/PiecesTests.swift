@@ -499,9 +499,26 @@ final class SmallTableTests: XCTestCase {
         XCTAssertFalse(Proc.signal(ProcessIdentity(pid: 1, startTime: 0, boot: me.boot), 0, group: true), "never PID 1, in either form")
     }
 
+    func testTheMachineCheckMatchesWhatTheKernelShows() throws {
+        let hidden = try XCTUnwrap(TestMachine.applesProgramsHideTheirEnvironment)
+        let p = try TestMachine.markedSleep()
+        defer { p.terminate(); p.waitUntilExit() }
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, p.processIdentifier]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return XCTFail("no size") }
+        var bytes = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &bytes, &size, nil, 0) == 0 else { return XCTFail("no arguments") }
+        // The marker is only in the environment. Look for its whole entry without using Proc's parser.
+        let fields = bytes.prefix(size).dropFirst(MemoryLayout<Int32>.size).split(separator: 0)
+        XCTAssertTrue(fields.contains { $0.elementsEqual("30".utf8) }, "the kernel returned the sleep argument")
+        let visible = fields.contains { $0.elementsEqual("\(TestMachine.marker)=visible".utf8) }
+        XCTAssertEqual(hidden, !visible)
+    }
+
     /// What the sweep counts by (never what it signals by), asked of this Mac's own kernel: a process keeps the unique id of the
     /// parent that STARTED it after that parent is gone, also when it is one of Apple's own programs.
     func testAnOrphanStillNamesTheParentThatStartedIt() throws {
+        let hidden = try XCTUnwrap(TestMachine.applesProgramsHideTheirEnvironment)
         let me = try XCTUnwrap(Proc.unique(of: getpid()))
         XCTAssertNotEqual(me.id, 0)
         XCTAssertNotNil(Proc.unique(of: 1), "launchd's can be read too")
@@ -509,6 +526,7 @@ final class SmallTableTests: XCTestCase {
         let middle = Process()
         middle.executableURL = URL(fileURLWithPath: "/bin/sh")
         middle.arguments = ["-c", "/bin/sleep 30 & echo $!; /bin/sleep 1"]
+        middle.environment = [TestMachine.marker: "orphan"]
         let out = Pipe()
         middle.standardOutput = out
         try middle.run()
@@ -519,15 +537,20 @@ final class SmallTableTests: XCTestCase {
         let middleUnique = try XCTUnwrap(Proc.unique(of: middle.processIdentifier))
         XCTAssertEqual(middleUnique.parent, me.id, "a child names its parent")
         XCTAssertEqual(Proc.unique(of: orphan)?.parent, middleUnique.id)
-        // Apple's own program: the kernel gives its arguments and hides its environment, also from the same user.
-        XCTAssertEqual(Proc.startedWith(orphan)?.environment, [:])
-        XCTAssertNil(Proc.environment(of: orphan), "hidden is 'not known', never 'read and empty'")
+        // The shell can print the PID before its child has become sleep.
         middle.waitUntilExit()
         usleep(300_000)
         guard case .found(let info) = Proc.info(orphan) else { return XCTFail("the orphan is gone") }
         XCTAssertEqual(info.ppid, 1, "launchd has taken it over")
         XCTAssertEqual(Proc.unique(of: orphan)?.parent, middleUnique.id, "and it still names the parent that started it")
         XCTAssertNil(Proc.unique(of: middle.processIdentifier), "whose id nothing carries any more")
+        if hidden {
+            XCTAssertEqual(Proc.startedWith(orphan)?.environment, [:])
+            XCTAssertNil(Proc.environment(of: orphan), "hidden is 'not known', never 'read and empty'")
+        } else {
+            XCTAssertEqual(Proc.startedWith(orphan)?.environment[TestMachine.marker], "orphan")
+            XCTAssertEqual(Proc.environment(of: orphan)?[TestMachine.marker], "orphan")
+        }
     }
 
     /// What the sweep signals by (design §20.5), asked of this Mac's own kernel on a scratch child of this test and

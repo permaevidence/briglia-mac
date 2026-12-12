@@ -75,8 +75,9 @@ final class ReviewRound1LabTests: LabCase {
 
     /// Real processes: an assistant started from the hosted one's menu (an intermediate, a supervisor, its member)
     /// is in the middle of a task when the hosted daemon dies. The sweep ends what the dead daemon started for
-    /// itself, also one of Apple's programs whose environment is hidden, and the other assistant's task goes on.
+    /// itself when its marker can be read, and the other assistant's task goes on.
     func testAnotherAssistantStartedFromTheHostedMenuKeepsItsTaskThroughTheSweep() throws {
+        let hidden = try XCTUnwrap(TestMachine.applesProgramsHideTheirEnvironment)
         lab.temper(["helper": true, "extra_assistant": true])
         _ = on()
         let first = lab.launch!
@@ -91,13 +92,21 @@ final class ReviewRound1LabTests: LabCase {
         XCTAssertNotNil(Proc.environment(of: supervisor))
         XCTAssertNil(Proc.environment(of: supervisor)?["BRIGLIA_HOST_NONCE"], "it was started without the host variables")
         XCTAssertEqual(Proc.environment(of: member)?["BRIGLIA_SUPERVISED"], "1")
-        XCTAssertNil(Proc.environment(of: task), "the member's task is one of Apple's programs: its environment is hidden")
-        XCTAssertNil(Proc.environment(of: apple))
+        if hidden {
+            XCTAssertNil(Proc.environment(of: task))
+            XCTAssertNil(Proc.environment(of: apple))
+        } else {
+            XCTAssertEqual(Proc.environment(of: task)?["BRIGLIA_SUPERVISED"], "1")
+            XCTAssertNil(Proc.environment(of: task)?["BRIGLIA_HOST_NONCE"])
+            XCTAssertEqual(Proc.environment(of: apple)?["BRIGLIA_HOST_NONCE"], first.nonce)
+        }
         XCTAssertEqual(Proc.unique(of: task)?.parent, Proc.unique(of: member)?.id)
         XCTAssertEqual(Proc.unique(of: apple)?.parent, first.unique, "the dead daemon's own program names the daemon")
         // None of the other assistant's processes carries the launch's marker in its own environment.
         let dead = Sweep.Launch(nonce: first.nonce, daemon: first.process, unique: first.unique, briglia: Driver.resolved(lab.executable))
         for other in [supervisor, member, task] { XCTAssertNotEqual(Sweep.mark(other, dead, .real), .ours, "pid \(other)") }
+        XCTAssertEqual(Sweep.mark(task, dead, .real), hidden ? .notExaminable : .notOurs)
+        XCTAssertEqual(Sweep.mark(apple, dead, .real), hidden ? .notExaminable : .ours)
         XCTAssertEqual(Sweep.mark(helper, dead, .real), .ours, "the dead daemon's own readable helper does")
         lab.temper(["helper": false, "extra_assistant": false])
         let log = lab.data.url.appendingPathComponent("extra-task.log").path
@@ -106,10 +115,13 @@ final class ReviewRound1LabTests: LabCase {
         kill(first.process!.pid, SIGKILL)
         let back = lab.until("a new child after the crash", 25) { $0.view == "running" && self.lab.launch?.nonce != first.nonce }
         XCTAssertTrue(back.ownerIsOwnChild)
-        // The sweep ran: what the dead daemon started for itself and says so in its own environment is gone. Its
-        // Apple program, whose environment is hidden, is left to finish by itself (design §20.3).
+        // Only helpers whose own environment identifies this launch are gone.
         XCTAssertNil(Proc.identity(of: helper))
-        XCTAssertNotNil(Proc.identity(of: apple))
+        if hidden {
+            XCTAssertNotNil(Proc.identity(of: apple))
+        } else {
+            XCTAssertNil(Proc.identity(of: apple))
+        }
         // The other assistant, all of it, is alive, and its task still makes progress.
         for other in [supervisor, member, task] { XCTAssertNotNil(Proc.identity(of: other), "pid \(other)") }
         let before = lines()

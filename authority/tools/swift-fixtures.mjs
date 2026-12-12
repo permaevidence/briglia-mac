@@ -23,7 +23,7 @@ const manifest = {
                          sha256: "b".repeat(64), size: 23456789 },
   },
   team_id: "D3NH2BPWCU", bundle_id: BUNDLE_ID, starter_id: `${BUNDLE_ID}.host`,
-  app_cdhash: cd(0x2a), starter_cdhash: cd(0x2b), min_macos: "14.0", host_api: 1,
+  app_cdhash: cd(0x2a), starter_cdhash: cd(0x2b), min_macos: "15.0", host_api: 1,
 };
 const manifestPayload = JSON.stringify(manifest);
 const manifestDigest = createHash("sha256").update(manifestPayload).digest("hex");

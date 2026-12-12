@@ -25,7 +25,7 @@ this Mac. Delete the guest after the run.
    `Contents/MacOS/BrigliaHost` with `codesign -d --verbose=4` inside the guest.
    Use both lowercase hashes, the VM bundle ID and its `.host` starter ID in the
    schema 1 manifest. Include a positive release sequence, version, publication and expiry
-   times, team `D3NH2BPWCU`, minimum macOS 14.0, host API 1 and both artifact sizes and
+   times, team `D3NH2BPWCU`, minimum macOS 15.0, host API 1 and both artifact sizes and
    SHA-256 digests. Serve `Briglia-{version}.zip` and `Briglia-{version}.dmg` under
    `http://127.0.0.1:47391/download/v{version}/` with those exact URLs in the manifest.
    Use `briglia-mac` for both manifest channel fields. Sign with the same test release
