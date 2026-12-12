@@ -52,6 +52,15 @@ final class ReviewRound2LabTests: LabCase {
         XCTAssertEqual(lab.launch?.phase, .ended)
         XCTAssertEqual(lab.launch?.neverRan, true, "the child was ended before it ran one instruction")
         if let p = lab.launch?.process { XCTAssertEqual(Proc.state(of: p), .gone) }
+        // The ended child's exit notice runs a pass of its own on the driver's queue. That pass must be over before the
+        // intent changes: otherwise it, not this control, launches (the starter doing its job, early on a slow Mac).
+        // Only that notice reaps the child, so a PID the kernel no longer knows means it ran; then the queue drains.
+        if let p = lab.launch?.process {
+            let deadline = Date().addingTimeInterval(10)
+            while kill(p.pid, 0) == 0, Date() < deadline { usleep(10_000) }
+            XCTAssertEqual(kill(p.pid, 0), -1, "the ended child was reaped by its exit notice")
+            lab.driver.queue.sync {}
+        }
         // The control: nothing changes meanwhile, and it runs.
         lab.driver.beforeResume = nil
         _ = IntentFile.write(lab.data, desired: .running, operation: "again", expectedCounter: nil, now: 3)
