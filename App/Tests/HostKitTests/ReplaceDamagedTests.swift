@@ -158,7 +158,8 @@ extension UpdateCheckTests {
     func testPowerLossBeforeTheExchangeLeavesTheDamagedObjectAndRemovesTheStagedCopy() async throws {
         let lab = try PlacementLab(self)
         try lab.bundle(lab.target) // Same hashes on both sides, only the inode tells them apart.
-        lab.notFound = true
+        lab.adopt()
+        lab.exit = PlacementProbeExit.notFound.rawValue
         let before = PlacementObject.at(lab.target)
         lab.stop = "prepared"
         await lab.expect(.replacementFailed, .replace(lab.target))

@@ -328,6 +328,25 @@ extension UpdateWindowTests {
         XCTAssertTrue(m.reached.isEmpty)
     }
 
+    func testAnUnregisteredItemCannotPassTheUpdateStarterCheck() async throws {
+        for item in [BackgroundItem.notFound, .notRegistered, .unknown] {
+            var o = AppOutside()
+            o.background = { item }
+            let w = world(outside: o) { u in
+                u.windowPass = { starter in
+                    let enabled = await starter.enabled()
+                    XCTAssertFalse(enabled)
+                    return enabled ? .done : .waiting
+                }
+            }
+            w.model.onboarding.setupCompleted = true
+            w.model.startUpdates()
+            try await settle { w.model.updateNotice != nil }
+            XCTAssertNotNil(w.model.updateNotice)
+            XCTAssertTrue(w.model.settings.updateInstalling)
+        }
+    }
+
     func testTheSwitchResumesAfterRegisterAgain() async throws {
         var item = BackgroundItem.notRegistered
         var o = AppOutside()

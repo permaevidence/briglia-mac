@@ -1,56 +1,7 @@
 import Foundation
 import HostKit
 
-/// "Stop using the app" (Beta B design §7.1): one recorded operation. Its phase lives in the app's support folder
-/// (`leave.json`), outside the starter, so the window can finish it after the starter is gone, and a crash resumes it.
-///
-/// 1. stopping: Off through the normal Stop, decided only on what the starter observed after the leave was recorded
-///    (or after [Try again]). Nothing advances until such an observation shows that Off settled. An Off that is
-///    already true is done at once.
-/// 2. unregistering: the background item is unregistered.
-/// 3. verifying: launchd no longer knows the label, no starter of this bundle runs, no Briglia it started runs.
-/// 4. done (the result sheet: how to use Briglia in Terminal) or failed (the sheet names what is left).
-public struct LeaveRecord: Codable, Equatable, Sendable {
-    public enum Phase: String, Codable, Sendable { case stopping, unregistering, verifying, done, failed }
-    public var phase: Phase
-    public var started: Date
-    /// When the current phase began (verification's bound is measured from here).
-    public var phaseAt: Date
-    /// The adopted Briglia, as it was when the user pressed: the result sheet names its path, and verification looks
-    /// for a Briglia started from it by this app.
-    public var executable: String
-    /// Its data root, as it was when the user pressed (nil in a record written before it was kept). Off is decided only
-    /// on a pass that looked at this installation.
-    public var dataRoot: String?
-    /// Off was asked for (a Stop sent, or the busy question shown, by the leave or by the user's own press while the
-    /// leave waits for Off) and has not been asked again since. A leave found in this state, also after the app quit,
-    /// asks again only on [Try again]: the user may have said no. A stopping record that does not say (written before
-    /// this was kept) counts as asked.
-    public var offAsked: Bool = false
-    /// macOS did not confirm the unregister (no answer within the bound, or a refusal): said with what is left.
-    public var unregisterUnconfirmed: Bool = false
-    /// What is left when verification failed: facts such as "label" (still there) or "label?" (could not be told);
-    /// words are made when shown, in the language of the moment.
-    public var left: [String] = []
-    public init(phase: Phase, started: Date, phaseAt: Date, executable: String, dataRoot: String? = nil, offAsked: Bool = false,
-                unregisterUnconfirmed: Bool = false, left: [String] = []) {
-        self.phase = phase; self.started = started; self.phaseAt = phaseAt; self.executable = executable; self.dataRoot = dataRoot
-        self.offAsked = offAsked; self.unregisterUnconfirmed = unregisterUnconfirmed; self.left = left
-    }
-    enum CodingKeys: String, CodingKey { case phase, started, phaseAt, executable, dataRoot, offAsked, unregisterUnconfirmed, left }
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        phase = try c.decode(Phase.self, forKey: .phase)
-        started = try c.decode(Date.self, forKey: .started)
-        phaseAt = try c.decode(Date.self, forKey: .phaseAt)
-        executable = try c.decode(String.self, forKey: .executable)
-        dataRoot = try c.decodeIfPresent(String.self, forKey: .dataRoot)
-        // Whether Off was asked cannot be told from an older stopping record: as asked, so only [Try again] asks again.
-        offAsked = try c.decodeIfPresent(Bool.self, forKey: .offAsked) ?? (phase == .stopping)
-        unregisterUnconfirmed = try c.decodeIfPresent(Bool.self, forKey: .unregisterUnconfirmed) ?? false
-        left = try c.decodeIfPresent([String].self, forKey: .left) ?? []
-    }
-}
+public typealias LeaveRecord = AppLeaveRecord
 
 /// What the main window needs to know about a leave under way or finished.
 public struct LeaveFace: Equatable, Sendable {

@@ -273,15 +273,18 @@ final class LabScript {
     static let openSettings = Notification.Name("briglia.lab.openSettings")
 
     /// The real window's own content, drawn by the app itself: no screen recording is involved.
-    /// A name that starts with "settings" photographs the Settings window; any other, the main window. Each is chosen by
-    /// its exact title, and nothing else is ever taken: the pairing window shows a live code, and is never photographed.
+    /// Select by exact title. Only the VM driver can also photograph the iPhone consent page.
     private func shot(_ name: String) {
-        #if DRIVER
-        guard VMStory.canPhotograph(model) else { log("BAD sensitive window"); exit(67) }
-        #endif
         // A picture's name is a file name, never a path.
         guard LabPaths.plainName(name) else { return log("BAD shot name \(name)") }
+        #if DRIVER
+        guard VMStory.canPhotograph(model),
+              let wanted = VMStory.windowTitle(forShot: name, pairing: model.pairingScreen) else {
+            log("BAD sensitive window"); exit(67)
+        }
+        #else
         let wanted = name.hasPrefix("settings") ? Flavor.appName + " Settings" : Flavor.appName
+        #endif
         let windows = NSApp.windows.filter { $0.isVisible && $0.contentView != nil && !($0 is NSPanel) && $0.title == wanted }
         guard let view = windows.first?.contentView,
               let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return log("NO WINDOW for shot \(name)") }

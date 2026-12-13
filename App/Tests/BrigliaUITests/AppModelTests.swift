@@ -1,4 +1,5 @@
 import XCTest
+import struct StarterCore.Adoption
 @testable import BrigliaUI
 @testable import HostKit
 
@@ -666,6 +667,83 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(o.registered, 1, "the user's own off stands")
     }
 
+    func testRegistrationIsStillExpectedDuringSetupUnlessTheUserLeaves() {
+        let o = Outside()
+        let m = model(o)
+        m.perform(.openSetup)
+        let reopened = JSONFile.read(Onboarding.self, at: m.onboardingFile).value
+        XCTAssertEqual(reopened?.setupCompleted, false)
+        XCTAssertEqual(reopened?.registrationRequested, true)
+
+        let returning = model(o, setupDone: false)
+        returning.onboarding.registrationRequested = false
+        o.background = .notRegistered
+        returning.perform(.registerAgain)
+        XCTAssertEqual(JSONFile.read(Onboarding.self, at: returning.onboardingFile).value?.registrationRequested, true)
+    }
+
+    func testPlacementRefusesNotFoundWhileRegistrationSaveIsPending() {
+        enum Retry { case poll, save, quit }
+        for retry in [Retry.poll, .save, .quit] {
+            let root = AppModel.realTemporaryDirectory().appendingPathComponent("briglia-registration-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let paths = HostPaths(support: root.appendingPathComponent("host"))
+            XCTAssertTrue(JSONFile.write(Adoption(executable: "/test/briglia", dataRoot: "/test/data"), to: paths.adoption))
+            var reset = Onboarding()
+            reset.registrationRequested = false
+            XCTAssertTrue(JSONFile.write(reset, to: paths.onboarding))
+            XCTAssertTrue(AppPlacement.starterHealthy(.notFound, paths: paths))
+
+            var background = BackgroundItem.notRegistered
+            var writes = 0
+            let m = AppModel(outside: AppOutside(background: { background }, register: { background = .enabled },
+                                                 onboardingFile: paths.onboarding, writeOnboarding: { record, file in
+                writes += 1
+                return writes > 2 && JSONFile.write(record, to: file)
+            }))
+            m.perform(.registerAgain)
+            XCTAssertEqual(writes, 1)
+            XCTAssertEqual(m.onboarding.registrationRequested, true)
+            XCTAssertEqual(JSONFile.read(Onboarding.self, at: paths.onboarding).value, reset)
+            XCTAssertFalse(AppPlacement.starterHealthy(.notFound, paths: paths))
+            XCTAssertTrue(AppPlacement.starterHealthy(.passed, paths: paths))
+
+            m.poll() // A second failure must leave the retry owed.
+            XCTAssertEqual(writes, 2)
+            XCTAssertFalse(AppPlacement.starterHealthy(.notFound, paths: paths))
+            switch retry {
+            case .poll: m.poll()
+            case .save: m.settings(.language(.it))
+            case .quit: m.prepareToQuit()
+            }
+            XCTAssertEqual(writes, 3)
+            XCTAssertEqual(JSONFile.read(Onboarding.self, at: paths.onboarding).value?.registrationRequested, true)
+            XCTAssertFalse(AppPlacement.starterHealthy(.notFound, paths: paths), "the saved intent now requires registration")
+            m.prepareToQuit()
+            XCTAssertEqual(writes, 3, "a confirmed save ends retries")
+            XCTAssertTrue(JSONFile.write(reset, to: paths.onboarding))
+            XCTAssertTrue(AppPlacement.starterHealthy(.notFound, paths: paths), "a later leave can excuse notFound again")
+        }
+    }
+
+    func testReadableRegistrationBeforeAdoptionStillNeedsAConfirmedSave() {
+        var background = BackgroundItem.notRegistered
+        var writes = 0
+        let m = AppModel(outside: AppOutside(background: { background }, register: { background = .requiresApproval },
+                                             writeOnboarding: { record, file in
+            writes += 1
+            return JSONFile.write(record, to: file) && writes > 1 // First folder flush fails after rename.
+        }))
+        defer { try? FileManager.default.removeItem(at: m.supportFolder) }
+        m.perform(.registerAgain)
+        XCTAssertEqual(JSONFile.read(Onboarding.self, at: m.onboardingFile).value?.registrationRequested, true)
+        XCTAssertFalse(AppPlacement.starterHealthy(.notFound, paths: m.installPaths))
+        XCTAssertNil(FileLock(m.onboardingFile, exclusive: true, blocking: false, createFolder: false))
+        m.poll()
+        XCTAssertEqual(writes, 2)
+        XCTAssertTrue(AppPlacement.starterHealthy(.notFound, paths: m.installPaths), "normal pre-adoption policy resumes")
+    }
+
     // MARK: Stop using the app (Beta B design §7.1)
 
     func leaveFile(_ m: AppModel, _ file: URL) -> LeaveRecord? { JSONFile.read(LeaveRecord.self, at: file.appendingPathExtension("leave")).value }
@@ -724,6 +802,7 @@ final class AppModelTests: XCTestCase {
         m.answer(.leaveQuit)
         XCTAssertEqual(o.quits, 1)
         XCTAssertEqual(JSONFile.read(Onboarding.self, at: file).value?.setupCompleted, false)
+        XCTAssertEqual(JSONFile.read(Onboarding.self, at: file).value?.registrationRequested, false)
         XCTAssertNil(leaveFile(m, file))
         XCTAssertNil(m.leave)
     }

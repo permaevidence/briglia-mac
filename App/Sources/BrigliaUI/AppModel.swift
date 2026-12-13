@@ -5,19 +5,7 @@ import IOKit.pwr_mgt
 import HostKit
 import StarterCore
 
-/// The app's own small record (plan §9.3, §21.3): what was accepted, whether
-/// setup was finished once, the language. Nothing of Briglia's is in it.
-public struct Onboarding: Codable, Equatable {
-    public var termsAccepted = 0
-    public var warningAccepted = 0
-    public var setupCompleted = false
-    public var emailStepSeen = false
-    public var language: String?
-    /// The Documents folder as the app last found it (`DocumentsAccess`); nil: not asked yet.
-    public var documents: String?
-    public static let termsVersion = 1
-    public static let warningVersion = 1
-}
+public typealias Onboarding = AppOnboarding
 
 /// The connection to the starter. Each side checks the other's code identity.
 final class HostClient {
@@ -492,6 +480,7 @@ public final class AppModel: ObservableObject {
     /// The app's support folder; for a model made outside the app, a private temporary one.
     let supportFolder: URL
     let onboardingFile: URL
+    private var pendingRegistration: PendingRegistration?
     /// The app itself (see `init(outside:live:)`).
     let live: Bool
 
@@ -540,7 +529,8 @@ public final class AppModel: ObservableObject {
         let support = live ? Flavor.supportFolder()
                            : AppModel.realTemporaryDirectory().appendingPathComponent("briglia-model-\(UUID().uuidString)", isDirectory: true)
         supportFolder = support
-        onboardingFile = outside.onboardingFile ?? support.appendingPathComponent("onboarding.json")
+        let paths = HostPaths(support: support.appendingPathComponent("host"))
+        onboardingFile = outside.onboardingFile ?? paths.onboarding
         let stored = JSONFile.read(Onboarding.self, at: onboardingFile).value ?? Onboarding()
         onboarding = stored
         lang = stored.language.flatMap(Lang.init(rawValue:)) ?? Lang.preferred
@@ -548,7 +538,7 @@ public final class AppModel: ObservableObject {
         if stored.termsAccepted >= Onboarding.termsVersion { setup = .fullAccess(found: .looking, understood: false) }
         // A model given its own small file (a test's) keeps its leave record beside it.
         leaveFile = outside.leaveFile ?? outside.onboardingFile.map { $0.appendingPathExtension("leave") }
-            ?? support.appendingPathComponent("leave.json")
+            ?? paths.leave
         // The lab and tester must stay in their private roots. A test can supply a placement desk.
         placing = live ? !Flavor.isLab : outside.updates?.placement != nil
         if !placing { resumeLeave() }
@@ -640,7 +630,11 @@ public final class AppModel: ObservableObject {
     }
 
     @discardableResult private func save() -> Bool {
-        outside.writeOnboarding.map { $0(onboarding, onboardingFile) } ?? JSONFile.write(onboarding, to: onboardingFile)
+        let saved = outside.writeOnboarding.map { $0(onboarding, onboardingFile) } ?? JSONFile.write(onboarding, to: onboardingFile)
+        // Every save carries the current intent, including a finished leave's reset.
+        if saved { pendingRegistration = nil }
+        else { pendingRegistration?.markCurrentRecord() }
+        return saved
     }
 
     // MARK: watching the starter
@@ -1108,10 +1102,31 @@ public final class AppModel: ObservableObject {
     /// has no stored intent, so it only answers (plan §21.2 rule 3).
     private func registerBackgroundItem() {
         refreshBackground()
+        if background == .enabled || background == .requiresApproval { rememberRegistration() }
         guard live, outside.background == nil, background == .notRegistered || background == .notFound else { return }
         reached.insert("launchd")
-        do { try agent.register() } catch { notice = "background item: \(error.localizedDescription)" }
+        do { try agent.register(); rememberRegistration() } catch { notice = "background item: \(error.localizedDescription)" }
         refreshBackground()
+    }
+
+    private func rememberRegistration() {
+        guard !onboarding.setupCompleted else { return }
+        if onboarding.registrationRequested != true {
+            pendingRegistration = PendingRegistration(onboardingFile)
+            onboarding.registrationRequested = true
+        }
+        retryRegistrationSave()
+    }
+
+    private func retryRegistrationSave() {
+        if pendingRegistration != nil { save() }
+    }
+
+    /// Reopening setup alone does not unregister the background item.
+    private func reopenSetup() {
+        if onboarding.setupCompleted { onboarding.registrationRequested = true }
+        onboarding.setupCompleted = false
+        save()
     }
 
     public static func backgroundItemStatus() -> String {
@@ -1130,6 +1145,7 @@ public final class AppModel: ObservableObject {
     }
 
     func poll() {
+        retryRegistrationSave()
         if placing {
             checkOpeningDeadline()
             if let retryPlacementAt, now() >= retryPlacementAt { place(.inspect) }
@@ -1271,7 +1287,7 @@ public final class AppModel: ObservableObject {
         switch (view, detail) {
         case ("needs", "channel"?): question = Questions.noChannel(l)
         case ("needs", "not_known"?): question = Questions.notKnown(l)
-        case ("needs", "permissions"?): onboarding.setupCompleted = false; setup = permissionsScreen(); save()
+        case ("needs", "permissions"?): reopenSetup(); setup = permissionsScreen()
         case ("needs", "consent"?): question = Questions.firstStart(l)
         case ("busy_ask", _):
             // A Stop's busy question, during a leave, is the leave's Off asked: saved as asked before it is shown, so a
@@ -1374,8 +1390,7 @@ public final class AppModel: ObservableObject {
         case .keepAwake(let on):
             setKeepAwake(on)
         case .openSetup:
-            onboarding.setupCompleted = false
-            save()
+            reopenSetup()
         case .registerAgain:
             registerAgain()
         case .stopUsingApp:
@@ -1553,6 +1568,7 @@ public final class AppModel: ObservableObject {
     /// the app goes (each answer awaited, bounded), each pairing start's cancel goes once more, and a copied code is
     /// taken off the pasteboard if it is still there.
     func prepareToQuit() {
+        retryRegistrationSave()
         guard !placing else { return }
         // A sign-in ends with the app (plan §21.5.2), by its owner: the app's own child gets a polite stop (it answers
         // "cancelled"); a running Briglia's attempt is cancelled with an answer awaited before the app exits (bounded).
@@ -1883,10 +1899,11 @@ public final class AppModel: ObservableObject {
     @discardableResult
     private func finishLeave() -> Bool {
         guard leave?.phase == .done || leave?.phase == .failed else { return false }
-        let wasCompleted = onboarding.setupCompleted
+        let before = onboarding
         onboarding.setupCompleted = false
+        onboarding.registrationRequested = false
         guard save() else {
-            onboarding.setupCompleted = wasCompleted
+            onboarding = before
             leaveNotSaved = true
             if question == nil { question = Questions.leaveNotFinished(l) }
             return false
@@ -1914,6 +1931,7 @@ public final class AppModel: ObservableObject {
         if let register = outside.register { register() }
         else if live { reached.insert("launchd"); do { try agent.register() } catch { notice = "background item: \(error.localizedDescription)" } }
         refreshBackground()
+        if background == .enabled || background == .requiresApproval { rememberRegistration() }
     }
 
     /// A nil answer is the secondary button, including [Later] and [Quit].

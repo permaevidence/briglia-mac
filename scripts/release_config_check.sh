@@ -59,6 +59,7 @@ STORY_TEXT=("LabScript" "--lab-script" "--lab-out" "--lab-status" "--lab-unregis
             "showUpdateNotice" "routerFile" "serverFile" "telegramFile"
             "providerAdd" "providerClose" "serverSave" "routerSave" "voiceKey"
             "interruptChild" "pasteCallback" "iphoneContinue" "simulateScan" "pairedDone"
+            "pairing-consent"
             "telegramBegin" "telegramStart" "telegramAccept" "telegramReject"
             "telegramWait" "telegramPaired" "terminalCommand" "vm-model"
             "setupAwake" "keepAwakeOff" "keepAwakeOn" "awakeBeforeOffChecked" "awakeOffChecked")

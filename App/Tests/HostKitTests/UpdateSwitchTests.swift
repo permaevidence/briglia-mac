@@ -384,6 +384,20 @@ extension UpdateInstallTests {
         XCTAssertNil(read("unknown"))
     }
 
+    func testProofCCannotCompleteIfRegistrationDisappearsDuringTheReply() async throws {
+        let p = try await verifiedPeer()
+        p.onAnswer = { [unowned p] in p.enabled = false }
+        await p.pass(.waiting)
+        XCTAssertEqual(p.requests.map { $0.0 }, [p.current])
+        XCTAssertEqual(p.record?.phase, .switched)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: p.staged.app.path))
+
+        p.onAnswer = {}
+        p.enabled = true
+        await p.pass(.done)
+        XCTAssertEqual(p.record?.phase, .complete)
+    }
+
     func testADisabledBackgroundItemWaitsAndNeverRollsBack() async throws {
         let p = try await verifiedPeer()
         p.enabled = false

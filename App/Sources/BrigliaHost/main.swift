@@ -28,7 +28,10 @@ if arguments.count > 1, arguments[1] == "--selftest" {
     guard Bundle.main.bundleIdentifier != nil, Bundle.main.infoDictionary?["CFBundleShortVersionString"] != nil else { exit(1) }
     // Only the downloaded copy's health probe asks. SMAppService resolves the plist in the
     // calling bundle, so the status must come from here. Proof A still only tests startup.
-    if arguments.contains("--check-background"), SMAppService.agent(plistName: Flavor.agentPlistName).status == .notFound { exit(2) }
+    if arguments.contains("--check-background") {
+        let status = SMAppService.agent(plistName: Flavor.agentPlistName).status
+        exit(PlacementProbeExit(status: status).rawValue)
+    }
     exit(0)
 }
 // The keeper of one Telegram pairing session, for the app (Beta B design §6.3): it touches no root, record or folder,

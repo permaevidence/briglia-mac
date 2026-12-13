@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Security
+import ServiceManagement
 import StarterCore
 
 public enum PlacementRequest: Equatable, Sendable {
@@ -15,6 +16,20 @@ public enum PlacementResult: Equatable, Sendable {
     case waitingForLaunch
     case busy, moveFailed, replacementFailed, damaged, ineligible(URL)
     case offline, withdrawn, notPromoted, unverified
+}
+
+/// Exit codes of the starter's `--selftest --check-background`. Older installed
+/// starters also report .notFound as 2. Only the caller knows whether registration is expected.
+package enum PlacementProbeExit: Int32 {
+    case passed = 0, notFound = 2, unreadable = 3
+
+    package init(status: SMAppService.Status) {
+        switch status {
+        case .enabled, .requiresApproval, .notRegistered: self = .passed
+        case .notFound: self = .notFound
+        @unknown default: self = .unreadable
+        }
+    }
 }
 
 /// Runs on the window's update desk, before any setup, polling or registration. Only the two
@@ -82,6 +97,47 @@ public struct AppPlacement: Sendable {
     private func ownPair() -> UpdateIdentity.Pair? {
         guard case .pair(let pair) = swapper.identity(source), running(pair.app, policy.appRequirement) else { return nil }
         return pair
+    }
+
+    private enum Registration { case expected, notExpected, unreadable }
+
+    /// The window saves the setup reset before removing a finished leave. Adoption survives both.
+    /// A missing onboarding file after adoption is not a reset. Older resets have no registrationRequested field.
+    private static func registrationExpectation(_ paths: HostPaths) -> Registration {
+        let adoption = JSONFile.read(Adoption.self, at: paths.adoption)
+        let onboarding = JSONFile.read(AppOnboarding.self, at: paths.onboarding)
+        let leave = JSONFile.read(AppLeaveRecord.self, at: paths.leave)
+        guard !adoption.isNotKnown, !onboarding.isNotKnown, !leave.isNotKnown else { return .unreadable }
+        guard let adopted = adoption.value else { return .notExpected }
+        if let record = leave.value {
+            // Stopping is cancellable and still needs the starter. Once Off has settled the
+            // window commits to unregistering, but only for the installation it observed.
+            guard record.phase != .stopping, record.executable == adopted.executable,
+                  record.dataRoot == adopted.dataRoot else { return .expected }
+            return .notExpected
+        }
+        guard let setup = onboarding.value, !setup.setupCompleted, setup.registrationRequested != true else { return .expected }
+        return .notExpected
+    }
+
+    /// N9 still treats .notFound as damage while this installation expects its background item.
+    /// Update proof A still requires exit zero. Proof C requires an enabled, authenticated starter.
+    private func starterHealthy(_ app: URL) -> Bool {
+        guard let code = selftest(app), let result = PlacementProbeExit(rawValue: code) else { return false }
+        return Self.starterHealthy(result, paths: paths)
+    }
+
+    static func starterHealthy(_ result: PlacementProbeExit, paths: HostPaths) -> Bool {
+        // Check before reading the records so a successful retry cannot clear the pending
+        // intent between reading an old reset and deciding whether to accept it.
+        if result == .notFound, PendingRegistration.exists(at: paths.onboarding) { return false }
+        let registration = registrationExpectation(paths)
+        guard registration != .unreadable else { return false }
+        switch result {
+        case .passed: return true
+        case .notFound: return registration == .notExpected
+        case .unreadable: return false
+        }
     }
 
     private func underApplications(_ app: URL) -> Bool {
@@ -184,9 +240,7 @@ public struct AppPlacement: Sendable {
         guard object == .absent || belongs(app, policy) else { return .busy }
         if !interrupted, recovered != .damaged, object != .absent,
            UpdateStagedCheck.signatures(app, manifest: nil, policy: policy, tools: tools, assess: false) == nil {
-            // Exit 2 means the self-test passed but this bundle's background item was not found.
-            // A timeout gives no exit status. Only a clean exit admits the installed copy.
-            if selftest(app) == 0, PlacementObject.at(app) == object {
+            if starterHealthy(app), PlacementObject.at(app) == object {
                 // Try again after this process's own move failed its final self check: the same exception, the
                 // same evidence, so macOS still asks only once.
                 let pair = placedCopies.contains(object) ? ownPair() : nil
@@ -253,7 +307,9 @@ public struct AppPlacement: Sendable {
     }
 
     private func move(to target: URL) -> PlacementResult {
-        guard case .directory(let device, let inode)? = PlacementObject.at(source),
+        // Refuse unreadable records before the exchange. Re-read them after the destination probe.
+        guard Self.registrationExpectation(paths) != .unreadable,
+              case .directory(let device, let inode)? = PlacementObject.at(source),
               checked(source, manifest: nil), let pair = ownPair(),
               let parent = UpdateStaging.openFolder(target.deletingLastPathComponent().path, create: true) else { return .moveFailed }
         defer { close(parent) }
@@ -272,7 +328,7 @@ public struct AppPlacement: Sendable {
         moved = true
         // Test the starter at its final location. The path must still name the same directory
         // and both signatures must still validate against the running build when it returns.
-        guard selftest(target) == 0, PlacementObject.at(target) == object,
+        guard starterHealthy(target), PlacementObject.at(target) == object,
               swapper.identity(target) == .pair(pair) else { return .moveFailed }
         guard clearPlacedQuarantine(target, object: object, pair: pair) else { return .moveFailed }
         // Never delete the only copy. A disk image (including a translocated bundle) stays intact.

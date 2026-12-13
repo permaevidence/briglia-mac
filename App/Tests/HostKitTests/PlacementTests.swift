@@ -1,4 +1,5 @@
 import Darwin
+import ServiceManagement
 import XCTest
 import StarterCore
 @testable import HostKit
@@ -19,10 +20,9 @@ extension UpdateCheckTests {
         let digest: String
         var writable = true
         var readOnly = false
-        var exit: Int32? = 0
+        var exit: Int32? = PlacementProbeExit(status: .enabled).rawValue
         /// This lab's own record of placed copies (never the process-wide one).
         let placed = AppPlacement.PlacedCopies()
-        var notFound = false
         var selftests: [URL] = []
         var proofA = true
         var proofB = true
@@ -66,6 +66,15 @@ extension UpdateCheckTests {
             let adoption = Adoption(executable: root.appendingPathComponent("bin/briglia-placement-test").path,
                                     dataRoot: root.appendingPathComponent("xdg/data").path)
             XCTAssertTrue(JSONFile.write(adoption, to: paths.adoption))
+        }
+
+        func saveSetup(completed: Bool, registrationRequested: Bool? = nil) {
+            var record = AppOnboarding()
+            record.termsAccepted = AppOnboarding.termsVersion
+            record.warningAccepted = AppOnboarding.warningVersion
+            record.setupCompleted = completed
+            record.registrationRequested = registrationRequested
+            XCTAssertTrue(JSONFile.write(record, to: paths.onboarding))
         }
 
         func identity(_ app: URL) -> UpdateIdentity.Look {
@@ -122,7 +131,7 @@ extension UpdateCheckTests {
             placement.readOnly = { _ in self.readOnly }
             placement.selftest = { url in
                 self.selftests.append(url)
-                return self.notFound ? 2 : self.exit
+                return self.exit
             }
             placement.placedCopies = placed
             return placement
@@ -225,15 +234,106 @@ extension UpdateCheckTests {
         XCTAssertEqual(lab.selftests.map(\.path), [lab.target.path, lab.target.path])
     }
 
+    func testAnInstalledCopyOpensBeforeBackgroundRegistration() async throws {
+        for status in [SMAppService.Status.notFound, .notRegistered] {
+            let lab = try PlacementLab(self)
+            try lab.bundle(lab.target)
+            lab.exit = PlacementProbeExit(status: status).rawValue
+            await lab.expect(.open(lab.target))
+            XCTAssertEqual(lab.selftests.map(\.path), [lab.target.path])
+            XCTAssertNil(lab.record)
+            XCTAssertTrue(lab.world.requests.isEmpty)
+        }
+    }
+
     func testABackgroundItemNotFoundOutranksAPassingSelftest() async throws {
         let lab = try PlacementLab(self)
         try lab.bundle(lab.target)
-        lab.notFound = true
+        lab.adopt()
+        lab.exit = 2 // An older installed starter's .notFound response.
         await lab.expect(.replace(lab.target))
         XCTAssertEqual(lab.selftests.count, 1)
-        lab.notFound = false
+        lab.exit = PlacementProbeExit(status: .enabled).rawValue
         await lab.expect(.open(lab.target), .replace(lab.target))
         XCTAssertNil(lab.record, "the installed app recovered before the press")
+    }
+
+    func testNotFoundStillMeansDamageWhileRegistrationIsExpected() async throws {
+        for completed in [true, false] {
+            let lab = try PlacementLab(self)
+            lab.adopt()
+            lab.saveSetup(completed: completed, registrationRequested: completed ? nil : true)
+            lab.exit = PlacementProbeExit(status: .notFound).rawValue
+            var placement = lab.placement()
+            placement.quarantined = { _ in XCTFail("damage reached quarantine"); return true }
+            let move = await placement.run(.move(lab.target))
+            XCTAssertEqual(move, .moveFailed)
+            let installed = await placement.run(.inspect)
+            XCTAssertEqual(installed, .replace(lab.target))
+            XCTAssertEqual(lab.selftests.map(\.path), [lab.target.path, lab.target.path])
+            XCTAssertEqual(lab.identity(lab.source), .pair(lab.pair))
+        }
+    }
+
+    func testPlacementRefusesNotFoundWhileAnotherCopyIsSavingRegistration() async throws {
+        let lab = try PlacementLab(self)
+        try lab.bundle(lab.target)
+        lab.adopt()
+        lab.saveSetup(completed: false, registrationRequested: false)
+        // Stand in for a different process holding the old reset, without a local pending save.
+        let pending = try XCTUnwrap(FileLock(lab.paths.onboarding, exclusive: false, blocking: false, createFolder: false))
+        lab.exit = PlacementProbeExit(status: .notFound).rawValue
+        await lab.expect(.replace(lab.target))
+        lab.exit = PlacementProbeExit(status: .notRegistered).rawValue
+        await lab.expect(.open(lab.target))
+        pending.unlock()
+        lab.exit = PlacementProbeExit(status: .notFound).rawValue
+        await lab.expect(.open(lab.target))
+    }
+
+    func testUnreadableLeaveOrOnboardingPreventsTheMove() async throws {
+        for status in [SMAppService.Status.notFound, .notRegistered] {
+            for brokenLeave in [true, false] {
+                let lab = try PlacementLab(self)
+                lab.adopt()
+                lab.saveSetup(completed: false, registrationRequested: false)
+                try Data("broken".utf8).write(to: brokenLeave ? lab.paths.leave : lab.paths.onboarding)
+                lab.exit = PlacementProbeExit(status: status).rawValue
+                await lab.expect(.moveFailed, .move(lab.target))
+                XCTAssertEqual(PlacementObject.at(lab.target), .absent)
+                XCTAssertEqual(lab.identity(lab.source), .pair(lab.pair))
+                try lab.bundle(lab.target)
+                await lab.expect(.replace(lab.target))
+            }
+        }
+    }
+
+    func testOnlyACommittedLeaveForThisInstallationExcusesNotFoundBeforeReset() async throws {
+        let lab = try PlacementLab(self)
+        try lab.bundle(lab.target)
+        lab.adopt()
+        lab.saveSetup(completed: true)
+        let adoption = try XCTUnwrap(JSONFile.read(Adoption.self, at: lab.paths.adoption).value)
+        lab.exit = PlacementProbeExit(status: .notFound).rawValue
+        var record = AppLeaveRecord(phase: .stopping, started: Date(), phaseAt: Date(),
+                                    executable: adoption.executable, dataRoot: adoption.dataRoot)
+        XCTAssertTrue(JSONFile.write(record, to: lab.paths.leave))
+        await lab.expect(.replace(lab.target))
+        record.phase = .done
+        record.dataRoot = "/another"
+        XCTAssertTrue(JSONFile.write(record, to: lab.paths.leave))
+        await lab.expect(.replace(lab.target))
+        record.dataRoot = adoption.dataRoot
+        XCTAssertTrue(JSONFile.write(record, to: lab.paths.leave))
+        await lab.expect(.open(lab.target))
+    }
+
+    func testAnUnreadableAdoptionRecordDoesNotExcuseNotFound() async throws {
+        let lab = try PlacementLab(self)
+        try lab.bundle(lab.target)
+        try Data("broken".utf8).write(to: lab.paths.adoption)
+        lab.exit = PlacementProbeExit(status: .notFound).rawValue
+        await lab.expect(.replace(lab.target))
     }
 
     func testAnUnrecoverableTransactionOutranksAPassingSelftest() async throws {
@@ -267,12 +367,17 @@ extension UpdateCheckTests {
         }
     }
 
-    func testFreshMoveRequiresThePlacedStarterToExitZeroBeforeOpeningOrRemovingSource() async throws {
-        for status: Int32? in [1, 2, nil] {
+    func testFailedOrUnreadableStarterProbeBlocksMoveAndInstalledCopy() async throws {
+        for status: Int32? in [1, PlacementProbeExit.unreadable.rawValue, ProofGuard.failed, ProofDeadline.exitCode, nil] {
             let lab = try PlacementLab(self)
             lab.exit = status
-            await lab.expect(.moveFailed, .move(lab.target))
-            XCTAssertEqual(lab.selftests, [lab.target])
+            var placement = lab.placement()
+            placement.quarantined = { _ in XCTFail("failed probe reached quarantine"); return true }
+            let move = await placement.run(.move(lab.target))
+            XCTAssertEqual(move, .moveFailed)
+            let retry = await placement.run(.inspect)
+            XCTAssertEqual(retry, .replace(lab.target))
+            XCTAssertEqual(lab.selftests.map(\.path), [lab.target.path, lab.target.path])
             XCTAssertEqual(lab.identity(lab.source), .pair(lab.pair))
         }
     }
@@ -304,16 +409,66 @@ extension UpdateCheckTests {
     final class Seen: @unchecked Sendable { var events: [String] = [] }
 
     func testAFreshMoveRemovesTheCopysQuarantineOnlyAfterItsChecks() async throws {
-        let lab = try PlacementLab(self)
-        let seen = Seen()
-        var placement = lab.placement()
-        let selftest = placement.selftest
-        placement.selftest = { app in seen.events.append("selftest"); return selftest(app) }
-        placement.quarantined = { app in XCTAssertEqual(app, lab.target); seen.events.append("look"); return true }
-        placement.clearQuarantine = { app in XCTAssertEqual(app, lab.target); seen.events.append("clear"); return true }
-        let result = await placement.run(.move(lab.target))
-        XCTAssertEqual(result, .open(lab.target))
-        XCTAssertEqual(seen.events, ["selftest", "look", "clear"])
+        for status in [SMAppService.Status.notFound, .notRegistered, .enabled, .requiresApproval] {
+            let lab = try PlacementLab(self)
+            lab.readOnly = true
+            lab.exit = PlacementProbeExit(status: status).rawValue
+            let seen = Seen()
+            var placement = lab.placement()
+            let selftest = placement.selftest
+            placement.selftest = { app in seen.events.append("selftest"); return selftest(app) }
+            placement.quarantined = { app in XCTAssertEqual(app, lab.target); seen.events.append("look"); return true }
+            placement.clearQuarantine = { app in XCTAssertEqual(app, lab.target); seen.events.append("clear"); return true }
+            let result = await placement.run(.move(lab.target))
+            XCTAssertEqual(result, .open(lab.target))
+            XCTAssertEqual(lab.selftests, [lab.target])
+            XCTAssertEqual(seen.events, ["selftest", "look", "clear"])
+        }
+    }
+
+    func testMoveAndRetryAfterLeaveOpenAndClearThePlacedCopyOnce() async throws {
+        for status in [SMAppService.Status.notFound, .notRegistered] {
+            for retry in [false, true] {
+                let lab = try PlacementLab(self)
+                lab.adopt()
+                // The original leave saved only the reset. New leaves also clear registrationRequested.
+                lab.saveSetup(completed: false, registrationRequested: retry ? false : nil)
+                lab.readOnly = true
+                var placement = lab.placement()
+                let seen = Seen()
+                placement.quarantined = { app in XCTAssertEqual(app, lab.target); seen.events.append("look"); return true }
+                placement.clearQuarantine = { app in XCTAssertEqual(app, lab.target); seen.events.append("clear"); return true }
+                if retry {
+                    lab.exit = PlacementProbeExit.unreadable.rawValue
+                    let failed = await placement.run(.move(lab.target))
+                    XCTAssertEqual(failed, .moveFailed)
+                    XCTAssertTrue(seen.events.isEmpty)
+                }
+                lab.exit = PlacementProbeExit(status: status).rawValue
+                let result = await placement.run(retry ? .inspect : .move(lab.target))
+                XCTAssertEqual(result, .open(lab.target))
+                XCTAssertEqual(lab.selftests.map(\.path), Array(repeating: lab.target.path, count: retry ? 2 : 1))
+                XCTAssertEqual(seen.events, ["look", "clear"])
+                XCTAssertEqual(lab.identity(lab.source), .pair(lab.pair))
+                XCTAssertTrue(lab.world.requests.isEmpty)
+            }
+        }
+    }
+
+    func testInstalledCopyOpensAfterLeaveWithTheOriginalSetupReset() async throws {
+        for status in [SMAppService.Status.notFound, .notRegistered] {
+            let lab = try PlacementLab(self)
+            try lab.bundle(lab.target)
+            lab.adopt()
+            lab.saveSetup(completed: false) // Existing onboarding.json, written before registrationRequested.
+            lab.exit = PlacementProbeExit(status: status).rawValue
+            var placement = lab.placement()
+            placement.clearQuarantine = { _ in XCTFail("another process placed this copy"); return false }
+            let result = await placement.run(.inspect)
+            XCTAssertEqual(result, .open(lab.target))
+            XCTAssertEqual(lab.selftests.map(\.path), [lab.target.path])
+            XCTAssertTrue(lab.world.requests.isEmpty)
+        }
     }
 
     func testNothingIsRemovedWhenTheSelfCheckFails() async throws {
@@ -410,7 +565,7 @@ extension UpdateCheckTests {
         let first = await placement.run(.move(lab.target))
         XCTAssertEqual(first, .moveFailed)
         XCTAssertTrue(seen.events.isEmpty)
-        lab.exit = 0
+        lab.exit = PlacementProbeExit(status: .notFound).rawValue
         let retry = await placement.run(.inspect)
         XCTAssertEqual(retry, .open(lab.target))
         XCTAssertEqual(seen.events, ["clear"])

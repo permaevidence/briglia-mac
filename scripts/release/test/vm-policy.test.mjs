@@ -102,7 +102,7 @@ test("release refuses real stories and standalone commands without VM policy tex
       0, "release-config check:");
     check(resource, Buffer.from("snapshot available\0compress files"), 0, "release-config check:");
     for (const mark of ["showUpdateNotice", "keepAwakeOff", "keepAwakeOn", "setupAwake", "awakeBeforeOffChecked",
-      "awakeOffChecked", "iphoneContinue", "telegramPaired", "vm-model", "--lab-script", "--lab-out"]) {
+      "awakeOffChecked", "iphoneContinue", "pairing-consent", "telegramPaired", "vm-model", "--lab-script", "--lab-out"]) {
       check(resource, Buffer.from(mark), 1, '"' + mark + '"');
     }
     check(appPath, Buffer.from("setupAwake", "utf16le"), 1, '"setupAwake"');
@@ -155,7 +155,7 @@ test("release refuses standalone VM conditions while allowing shared production 
     for (const condition of ["guest=reinstalled", "guest=answered", "signin=earlier", "notice=manifest:not_current",
       "updateCheck=ready", "updateDisplay=clean", "restoredStarter=off",
       "signin=paste", "notice=network:state", "notice=network:eligibility_503", "notice=up_to_date", "offer=1.0.2",
-      "found=installed", "reinstall=copied", "install=interrupted", "packs=ready", "leave=done", "media=openrouter",
+      "found=installed", "reinstall=copied", "reinstall=interference", "install=interrupted", "packs=ready", "leave=done", "media=openrouter",
       "provider=router", "pairing=consent", "pairing=paired", "action=installUpdate", "failure=proof_b", "transaction=rolled_back"]) {
       check(resource, Buffer.from(condition), 1, '"story command"');
     }

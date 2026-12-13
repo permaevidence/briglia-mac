@@ -5,9 +5,12 @@ import XCTest
 
 @MainActor
 final class VMStoryTests: XCTestCase {
-    func testEveryGuestStoryParsesAndHasPictures() throws {
-        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+    private var folder: URL {
+        URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Lab")
+    }
+
+    func testEveryGuestStoryParsesAndHasPictures() throws {
         let stories = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
             .filter { $0.lastPathComponent.hasPrefix("b7_") && $0.pathExtension == "lab" }
         XCTAssertFalse(stories.isEmpty)
@@ -20,12 +23,6 @@ final class VMStoryTests: XCTestCase {
                 XCTAssertEqual(Array(lines[ready...].prefix(8)), [
                     "wait 900 packs=ready", "shot done", "settings open", "settings general", "wait 60 updateCheck=ready",
                     "vm checkForUpdates", "wait 75 notice=up_to_date", "settings providers",
-                ])
-                let pair = try XCTUnwrap(lines.firstIndex(of: "vm pair"))
-                XCTAssertEqual(Array(lines[pair...]), [
-                    "vm pair", "wait 45 pairing=choose", "vm iphone", "wait 45 pairing=consent", "vm iphoneContinue",
-                    "wait 120 pairing=code", "vm simulateScan", "wait 180 pairing=paired", "vm pairedDone",
-                    "wait 120 row=6", "shot on", "wait 240 guest=answered", "wait 120 row=6", "shot answered", "quit",
                 ])
             }
             if file.lastPathComponent == "b7_1_v4a_05_recover.lab" {
@@ -43,6 +40,41 @@ final class VMStoryTests: XCTestCase {
             for (i, line) in lines.enumerated() {
                 XCTAssertTrue(VMStory.accepts(line), "\(file.lastPathComponent), command \(i + 1)")
             }
+        }
+    }
+
+    func testV1PhotographsIPhoneConsentBeforeContinue() throws {
+        let story = folder.appendingPathComponent("b7_5_v1_01_scratch.lab")
+        let lines = try String(contentsOf: story, encoding: .utf8).split(separator: "\n").map(String.init)
+        let pair = try XCTUnwrap(lines.firstIndex(of: "vm pair"))
+        XCTAssertEqual(Array(lines[pair...]), [
+            "vm pair", "wait 45 pairing=choose", "vm iphone", "wait 45 pairing=consent",
+            "shot pairing-consent", "vm iphoneContinue", "wait 120 pairing=code", "vm simulateScan",
+            "wait 180 pairing=paired", "vm pairedDone", "wait 120 row=6", "shot on",
+            "wait 240 guest=answered", "wait 120 row=6", "shot answered", "quit",
+        ])
+    }
+
+    func testOnlyIPhoneConsentCanBePhotographedInThePairingWindow() {
+        let name = "pairing-consent"
+        XCTAssertEqual(VMStory.windowTitle(forShot: name, pairing: .iphoneConsent), Flavor.appName + " Pairing")
+        let code = PairingCode(payload: "fixture", serial: 1, expiresAt: 600)
+        let other: [PairingScreen?] = [nil, .choose, .iphoneStarting, .iphoneCode(code, secondsLeft: 600),
+                                       .iphonePaired(name: "phone"), .telegram(.token(checking: false, problem: nil))]
+        for screen in other {
+            XCTAssertNil(VMStory.windowTitle(forShot: name, pairing: screen))
+        }
+        XCTAssertEqual(VMStory.windowTitle(forShot: "pairing-consent-extra", pairing: .iphoneConsent), Flavor.appName)
+        XCTAssertEqual(VMStory.windowTitle(forShot: "settings-provider", pairing: nil), Flavor.appName + " Settings")
+    }
+
+    func testV1RepairAndInterferenceRequireDistinctOutcomes() throws {
+        let start = ["wait 60 install=interrupted", "shot interrupted", "vm repair"]
+        for (story, outcome) in [("03_repair", ["wait 400 adopted=yes", "shot resumed"]),
+                                 ("04_interference", ["wait 120 reinstall=interference", "shot undone"])] {
+            let file = folder.appendingPathComponent("b7_5_v1_" + story + ".lab")
+            let lines = try String(contentsOf: file, encoding: .utf8).split(separator: "\n").map(String.init)
+            XCTAssertEqual(lines, start + outcome + ["quit"])
         }
     }
 

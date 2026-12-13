@@ -37,6 +37,7 @@ vm pair
 wait 45 pairing=choose
 vm iphone
 wait 45 pairing=consent
+shot pairing-consent
 vm iphoneContinue
 wait 120 pairing=code
 vm simulateScan

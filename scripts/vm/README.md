@@ -123,7 +123,10 @@ Use the same prepared artifacts for the remaining suites in order.
 - V1 checks the update channel again at Done, uses the Providers pane,
   confirms background operation and pairs an iPhone over two loopback
   relays and requests one short reply. Subsequent cases interrupt each CLI
-  install checkpoint. The final case checks that a foreign file survives.
+  install checkpoint. At `made` and `unpacked`, Repair must offer reinstall
+  and preserve items whose identities were never recorded. The other checkpoints
+  must reach adoption. The final case adds a foreign file after `checked` and
+  requires reinstall, preservation of that file and cleanup of recorded staging.
 - V5 deletes the app while On and Off, records background items and survivors,
   restarts the clone and checks the full synthetic bot token and the Terminal
   owner's recovered conversation. Both observer logs must survive. The first
@@ -140,8 +143,10 @@ receive that key, over SSH stdin into a guest-only 0600 file. No credential,
 callback or pairing payload belongs in a story, command argument or picture.
 The driver accepts fixed guest paths for router, custom server and Telegram
 input. Use Telegram pairing in a separate clone because its setup probe
-redirects to the fake Bot API. Only app-owned main and Settings windows are
-photographed. No VNC or guest developer tools are needed.
+redirects to the fake Bot API. Alongside the main and Settings windows, the
+driver captures the Pairing window only for `shot pairing-consent` on the
+iPhone consent page, before Continue requests a code. No VNC or guest
+developer tools are needed.
 
 Results appear in `.build-b7/runs/<suite>-<case>-<clone>/out`. Start with
 `result`, `steps.log`, the numbered story folders and `observe.ndjson`.

@@ -85,6 +85,14 @@ public enum VMStory {
         return sheet?.key.isEmpty != false && sheet?.signIn.paste.isEmpty != false && model.telegramToken.isEmpty
     }
 
+    /// Only this exact shot may target Pairing, and only before Continue can request a code.
+    public static func windowTitle(forShot name: String, pairing: PairingScreen?) -> String? {
+        if name == "pairing-consent" {
+            return pairing == .iphoneConsent ? Flavor.appName + " Pairing" : nil
+        }
+        return name.hasPrefix("settings") ? Flavor.appName + " Settings" : Flavor.appName
+    }
+
     static func terminalCommand(_ question: Question?) -> String? {
         guard let question, question.action == .leaveQuit else { return nil }
         let parts = question.text.components(separatedBy: "`")

@@ -173,6 +173,13 @@ extension UpdateInstallTests {
         XCTAssertFalse(UpdateProofs.system(guardProgram: { nil }).starter(good), "no guard, no proof")
     }
 
+    func testProofARejectsTheExitCodePlacementAcceptsBeforeRegistration() throws {
+        // ProcStandIn exits 2 for an unrecognised command, including --selftest.
+        let app = try bundleWith(Lab.procStandIn, as: "BrigliaHost")
+        XCTAssertEqual(UpdateProofs.starterExit(app, checkBackground: false, guardProgram: Self.guardProgram), 2)
+        XCTAssertFalse(UpdateProofs.system(guardProgram: { Self.guardProgram }).starter(app))
+    }
+
     func testProofBChecksTheLiveImageOfTheNewWindow() throws {
         let app = try bundleWith(Self.products.appendingPathComponent("Briglia"), as: "Briglia")
         let window = app.appendingPathComponent("Contents/MacOS/Briglia")
