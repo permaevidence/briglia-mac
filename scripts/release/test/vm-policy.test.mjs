@@ -102,16 +102,20 @@ test("release refuses real stories and standalone commands without VM policy tex
       0, "release-config check:");
     check(resource, Buffer.from("snapshot available\0compress files"), 0, "release-config check:");
     for (const mark of ["showUpdateNotice", "keepAwakeOff", "keepAwakeOn", "setupAwake", "awakeBeforeOffChecked",
-      "awakeOffChecked", "iphoneContinue", "pairing-consent", "telegramPaired", "vm-model", "--lab-script", "--lab-out"]) {
+      "awakeOffChecked", "iphoneContinue", "pairing-consent", "telegramPaired", "vm-model", "--lab-script", "--lab-out",
+      "routerKeyRendered", "chooserRendered", "routerSelected", "localActive", "routerActive", "vmLocalBinding"]) {
       check(resource, Buffer.from(mark), 1, '"' + mark + '"');
     }
     check(appPath, Buffer.from("setupAwake", "utf16le"), 1, '"setupAwake"');
-    for (const story of ["14_look.lab", "b7_1_v4a_01_install.lab", "b7_4_v2_03_crash.lab"]) {
+    for (const story of ["14_look.lab", "b7_1_v4a_01_install.lab", "b7_4_v2_03_crash.lab",
+      "b7_8_v8_nokey.lab", "b7_8_v8_haskey.lab", "b7_8_v8_reinstall.lab"]) {
       const contents = readFileSync(new URL("../../../App/Lab/" + story, import.meta.url));
       check(resource, contents, 1, '"story command"');
     }
     for (const [file, line] of [[hostPath, "vm showUpdateNotice"], [appPath, "vm terminalCommand"],
       [resource, "vm install"], [resource, "vm telegramAccept"],
+      [appPath, "wait 45 provider=routerKeyRendered"], [appPath, "wait 45 provider=chooserRendered"],
+      [appPath, "assert provider=routerSelected"],
       [appPath, "settings keepAwakeOff"], [hostPath, "settings keepAwakeOn"], [resource, "setup keepAwake on"],
       [resource, "sleep 8"], [resource, "shot 01-main"]]) {
       check(file, Buffer.from(line), 1, '"story command"');
@@ -152,8 +156,11 @@ test("release refuses standalone VM conditions while allowing shared production 
     const check = fixture(dir, "release");
     check(resource, Buffer.from("reinstalled\0answered\0earlier\0manifest:not_current\0ready\0clean\0off"), 0, "release-config check:");
     check(resource, Buffer.from("restoredStarter=off", "utf16le"), 1, '"story command"');
+    check(resource, Buffer.from("provider=routerSelected", "utf16le"), 1, '"story command"');
     for (const condition of ["guest=reinstalled", "guest=answered", "signin=earlier", "notice=manifest:not_current",
       "updateCheck=ready", "updateDisplay=clean", "restoredStarter=off",
+      "setup=openrouter-key", "setup=provider-choice", "provider=routerKeyRendered", "provider=chooserRendered",
+      "provider=routerSelected", "provider=localActive", "provider=routerActive",
       "signin=paste", "notice=network:state", "notice=network:eligibility_503", "notice=up_to_date", "offer=1.0.2",
       "found=installed", "reinstall=copied", "reinstall=interference", "install=interrupted", "packs=ready", "leave=done", "media=openrouter",
       "provider=router", "pairing=consent", "pairing=paired", "action=installUpdate", "failure=proof_b", "transaction=rolled_back"]) {
@@ -163,7 +170,7 @@ test("release refuses standalone VM conditions while allowing shared production 
 });
 
 test("release refuses VM driver names independently in resources and symbols", () => {
-  for (const type of ["VMStory", "VMRun", "vmRecoveryNoticeIsClean"]) {
+  for (const type of ["VMStory", "VMRun", "vmRecoveryNoticeIsClean", "vmSetupTrace", "vmRouterKeyMounted", "vmRouterDefault", "localActive"]) {
     scratch(dir => {
       const check = fixture(dir, "release");
       check("Contents/Resources/en.lproj/nested/fixture.bin", Buffer.from(type), 1, '"' + type + '"');

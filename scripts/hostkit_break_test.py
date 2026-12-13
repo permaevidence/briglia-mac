@@ -816,7 +816,7 @@ BUGS = [
     ('P23', 'a read that a later read overtook used', 'ProvidersTests/testAReadOvertakenByALaterOneIsNotUsed',
      [(U + 'AppModel+Providers.swift', '            guard seq > self.providerReadApplied else {', '            guard seq > -1 else {')]),
     ('P24', 'a list offered while it is being read again', 'ProvidersTests/testAListBeingReadOrThatCouldNotBeReadOffersNoChange',
-     [(U + 'AppModel+Providers.swift', '        settings.providers.stale = true\n        apply([:], operation: "status", limit: 30, pin: pin) {', '        apply([:], operation: "status", limit: 30, pin: pin) {')]),
+     [(U + 'AppModel+Providers.swift', '        let seq = providerReadSeq\n        settings.providers.stale = true\n', '        let seq = providerReadSeq\n')]),
     ('P25', 'an unconfirmed save not ending the sheet', 'ProvidersTests/testAnUnconfirmedSaveEndsTheSheetWhateverIsTypedAfterwards',
      [(U + 'AppModel+Providers.swift', '$0.pendingRequest = nil; $0.ended = true }', '$0.pendingRequest = nil }')]),
     ('P26', 'a server saved again from an ended sheet', 'ProvidersTests/testAnUnconfirmedSaveEndsTheSheetWhateverIsTypedAfterwards',
@@ -2348,15 +2348,15 @@ BUGS = [
      "AccessRecheckTests/testRapidActivationsCoalesceAndFullIsNeverRewritten",
      [(U + "AppModel.swift", 'guard report.state == .full, current.permissionsPassed != "full" else {',
        "guard report.state == .full else {")]),
-    # 0.1.1 item 2: OpenRouter first on a clean Mac, including recovery across setup attempts.
+    # 0.1.2: provider steps depend on the CLI's current providers, including on adoption and relaunch.
     ("VL1", "a clean install opens the provider chooser before asking for the key",
      "InstallScreenTests/testProviderOrderForCleanInstallAndExistingCLI",
-     [(U + "AppModel.swift", "if installedForSetup, snapshot?.adoption?.executable == setupBinary { return beginProviderSetup() }",
-       "if installedForSetup, snapshot?.adoption?.executable == setupBinary { return beginProviderSetup(choosing: true) }")]),
-    ("VL2", "adopting an existing CLI at the install path adds the key screen",
+     [(U + "AppModel.swift", "beginProviderSetup(choosing: currentProviderStatus?.openRouter != nil, reload: false)",
+       "beginProviderSetup(choosing: true, reload: false)")]),
+    ("VL2", "adopting an existing CLI skips the provider steps even with no provider",
      "InstallScreenTests/testProviderOrderForCleanInstallAndExistingCLI",
-     [(U + "AppModel.swift", "if installedForSetup, snapshot?.adoption?.executable == setupBinary { return beginProviderSetup() }",
-       "if snapshot?.adoption?.executable == setupBinary { return beginProviderSetup() }")]),
+     [(U + "AppModel.swift", "if hasSetupProvider {",
+       "if !installedForSetup || hasSetupProvider {")]),
     ("VL3", "a saved OpenRouter key leaves the chooser without a default selection",
      "SetupWindowTests/testReturnInProviderSetupUsesTheVisiblePrimaryOnly",
      [(U + "ProviderViews.swift", "let selected = setupStep == .choose && page == .openrouter && status?.openRouter != nil",
@@ -2393,8 +2393,8 @@ BUGS = [
      "ProvidersTests/testOptionalSetupKeyWaitsForItsOwnReadAndRetriesWithoutSavingAgain",
      [(U + "ProviderViews.swift", "var canGoBackInSetup: Bool { !busy && pendingRequest == nil && !(afterChatGPT && (saved || ended)) }",
        "var canGoBackInSetup: Bool { !busy && pendingRequest == nil && !(afterChatGPT && ended) }")]),
-    ("VL12", "relaunch treats the unfinished clean install as adoption and skips both provider screens",
-     "InstallScreenTests/testRelaunchResumesProviderSetupOnlyForTheCLIThisSetupInstalled",
+    ("VL12", "relaunch forgets the pending setup of the CLI this app installed",
+     "InstallScreenTests/testRelaunchRequiresAProviderEvenWhenTheInstalledBinaryWasReplaced",
      [(U + "AppModel.swift", "let pending = onboarding.providerSetupPending == true && !onboarding.setupCompleted && path == setupBinary",
        "let pending = onboarding.providerSetupPending == true && onboarding.setupCompleted && path == setupBinary")]),
     ("VL13", "Back from email makes the user configure the active custom server again",
@@ -2439,6 +2439,95 @@ BUGS = [
     ("VL23", "the Italian provider chooser loses its translated question",
      "ProvidersTests/testProviderSetupCopyAndScreensInBothLanguages",
      [(U + "SetupViews.swift", 'self("Which provider?", "Quale fornitore?")', 'self("Which provider?", "Which provider?")')]),
+    # 0.1.2: provider decisions on adoption, on entry to Done and on its actions.
+    ("VM1", "only the CLI installed by this setup gets the provider steps after permissions",
+     "InstallScreenTests/testCheckAgainAdoptsAHealthyCLIAndRequiresAProvider",
+     [(U + "AppModel.swift", "        checkProviders(for: target)\n",
+       "        if installedForSetup, target.executable == setupBinary { return beginProviderSetup() }\n"
+       "        afterProviderSetup()\n")]),
+    ("VM2", "Finish, Pair and Open settings complete setup without the provider guard",
+     "InstallScreenTests/testDoneActionsReturnToProvidersWithoutOpeningAnything",
+     [(U + "AppModel.swift",
+       "        guard readyToFinishSetup(resume: { model in\n"
+       "            model.finishScreen()\n"
+       "            model.setup(action)\n"
+       "        }) else { return }\n", "")]),
+    ("VM3", "Skip on email reaches Done even after the provider was lost",
+     "InstallScreenTests/testProviderLostOnTheLastPageOverridesTheEarlierActiveList",
+     [(U + "AppModel.swift", "        guard readyToFinishSetup(resume: { $0.finishScreen() }) else { return }\n", "")]),
+    ("VM4", "unknown status after both checks counts as a usable provider",
+     "InstallScreenTests/testUnknownProviderAfterRetryCannotSkipOrReuseAnOldList",
+     [(U + "AppModel.swift", "if hasSetupProvider {", "if hasSetupProvider || currentProviderStatus == nil {")]),
+    ("VM5", "a saved inactive OpenRouter key is requested again before the chooser",
+     "InstallScreenTests/testSavedKeyWithoutAUsableMainProviderOnlyAddsTheChooser",
+     [(U + "AppModel.swift", "beginProviderSetup(choosing: currentProviderStatus?.openRouter != nil, reload: false)",
+       "beginProviderSetup(choosing: false, reload: false)")]),
+    ("VM6", "an active OpenRouter profile still sends the user to the chooser",
+     "InstallScreenTests/testAdoptionSkipsBothPagesForEachProviderInUse",
+     [(U + "AppModel.swift", "openRouter?.inUse == true || chatGPTInUse || activeServer != nil",
+       "chatGPTInUse || activeServer != nil")]),
+    ("VM7", "an active ChatGPT login still sends the user through provider setup",
+     "InstallScreenTests/testAdoptionSkipsBothPagesForEachProviderInUse",
+     [(U + "AppModel.swift", "openRouter?.inUse == true || chatGPTInUse || activeServer != nil",
+       "openRouter?.inUse == true || activeServer != nil")]),
+    ("VM8", "an active server still sends the user through provider setup",
+     "InstallScreenTests/testAdoptionSkipsBothPagesForEachProviderInUse",
+     [(U + "AppModel.swift", "openRouter?.inUse == true || chatGPTInUse || activeServer != nil",
+       "openRouter?.inUse == true || chatGPTInUse")]),
+    ("VM9", "Back from email follows install ownership even when adoption showed the chooser",
+     "InstallScreenTests/testBackFromEmailAfterAdoptionReturnsToTheProviderChooser",
+     [(U + "AppModel.swift", "if providerStepsUsed != .skipped { return beginProviderSetup(choosing: true) }",
+       "if installedForSetup { return beginProviderSetup(choosing: true) }")]),
+    ("VM10", "Try again forgets the key and chooser steps already shown",
+     "InstallScreenTests/testRetryAfterBackingFromASavedKeyKeepsBothProviderSteps",
+     [(U + "AppModel.swift", "            checkProviders(for: target, retrying: step)",
+       "            providerStepsUsed = .skipped\n            checkProviders(for: target, retrying: step)")]),
+    # Independent observations, outstanding reads and the discovery time carried over XPC.
+    ("VM11", "a positive chooser reply predating a new negative discovery can still finish setup",
+     "InstallScreenTests/testChooserReplyFromBeforeANewNegativeDiscoveryCannotFinishOrPair",
+     [(U + "AppModel.swift",
+       "            if self.needsSetup, status.hasSetupProvider, observation < self.providerEvidence.lastLoss {\n"
+       "                return then(.overtaken)\n"
+       "            }\n", "")]),
+    ("VM12", "a pending Pair accepts a positive recheck overtaken by a second provider loss",
+     "InstallScreenTests/testProviderLossDuringPairRecheckCannotCompleteSetup",
+     [(U + "AppModel.swift", "if self.needsSetup, status.hasSetupProvider, observation < self.providerEvidence.lastLoss {",
+       "if self.needsSetup, self.providerDecision?.resume == nil, status.hasSetupProvider, observation < self.providerEvidence.lastLoss {")]),
+    ("VM13", "each starter pass counts the same cached discovery as fresh provider evidence",
+     "ProvidersTests/testSuccessivePassesWithCachedDiscoveryKeepTheChooserUsableAfterSave",
+     [(U + "AppModel.swift", "            if let discovery, discovery == fact { return }\n", "")]),
+    ("VM14", "a superseded setup read publishes its list before the attempt is checked",
+     "InstallScreenTests/testSilentProviderReadsAreBoundedAndLateAnswersCannotNavigate",
+     [(U + "AppModel.swift", "            then(.status(status, after: observation))",
+       "            self.settings.providers.status = status\n            then(.status(status, after: observation))")]),
+    ("VM15", "Try again expires at the short automatic deadline",
+     "InstallScreenTests/testTryAgainAcceptsASlowStatusAfterBothAutomaticDeadlines",
+     [(U + "AppModel.swift", "            guard decision.retrying == nil else { return }\n", "")]),
+    ("VM16", "the decoded XPC snapshot loses the stored facts' read time",
+     "DriverLabTests/testStoredFactsKeepTheirReadTimeAcrossPassesUntilRediscovery",
+     [(H + "XPC.swift", "try? JSONDecoder().decode(HostReply.self, from: data)",
+       "var reply = try? JSONDecoder().decode(HostReply.self, from: data); reply?.snapshot?.storedAt = nil; return reply")]),
+    ("VM17", "the finish guard blocks explicit deferral for an unreadable provider journal",
+     "InstallScreenTests/testOnlyExplicitUnreadableJournalDeferralAllowsFinishingWithoutAProvider",
+     [(U + "AppModel.swift", "guard providerSetupDeferred || hasSetupProvider else {", "guard hasSetupProvider else {")]),
+    ("VM18", "a missing provider reopens a completed setup",
+     "InstallScreenTests/testCompletedSetupWithoutAProviderKeepsTheBannerAndDoesNotReopen",
+     [(U + "AppModel.swift", "        providerEvidence.observe(new)\n",
+       "        providerEvidence.observe(new)\n        if onboarding.setupCompleted, new?.setupProviderConfigured == false { reopenSetup() }\n")]),
+    ("VM19", "failed checks revive a cached positive discovery that the CLI contradicted",
+     "InstallScreenTests/testFailedChecksCannotRestoreACachedPositiveContradictedByTheCLI",
+     [(U + "AppModel.swift", "        if !status.hasSetupProvider, observation == revision { positiveFallback = false }\n", "")]),
+    ("VM20", "starting the automatic retry discards a successful first answer from the same attempt",
+     "InstallScreenTests/testFirstSuccessfulStatusBetweenDeadlinesStillDecidesSetup",
+     [(U + "AppModel.swift", "        readProviderStatus(pin: nil, then: answer)\n",
+       "        readProviderStatus(pin: nil) { if !retryStarted { answer($0) } }\n")]),
+    ("VM21", "the fresh list from earlier sign-in recovery cannot resolve the setup decision",
+     "InstallScreenTests/testEarlierSignInChildGoneWaitsForItsOwnReadBeforeSkippingProviderSetup",
+     [(U + "AppModel+Providers.swift",
+       "            if seq == self.providerReadSeq { self.resolveProviderDecision() }\n"
+       "            if self.setup != .checkingProviders {",
+       "            if !retry, seq == self.providerReadSeq { self.resolveProviderDecision() }\n"
+       "            if self.setup != .checkingProviders {")]),
 ]
 
 
@@ -2555,8 +2644,8 @@ def main():
             print(f"✖ {bug_id} MISSED: {what}   (output kept: {log})")
             missed += 1
         else:
-            # Each DRIVER or VL filter names one method. A thrown setup error cannot catch its bug.
-            required = filt.split("/")[-1] if filt.startswith("DRIVER:") or bug_id.startswith("VL") else None
+            # Each DRIVER, VL or VM filter names one method. A thrown setup error cannot catch its bug.
+            required = filt.split("/")[-1] if filt.startswith("DRIVER:") or bug_id.startswith(("VL", "VM")) else None
             names = failed_tests(log, required)
             if not names:
                 print(f"✖ {bug_id} INVALID: the tests ended badly without a failed assertion ({log}): {what}")

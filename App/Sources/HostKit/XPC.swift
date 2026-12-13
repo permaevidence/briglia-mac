@@ -87,6 +87,8 @@ public struct Snapshot: Codable, Equatable, Sendable {
     public var leaseLabel: String?
     /// The stored facts, as last read while nothing answered.
     public var stored: Discovered?
+    /// When the starter read these facts. Passes that reuse the discovery share this value.
+    public var storedAt: Date?
     public var toolFolders: ToolFolders?
     public var toolFoldersChanged: Bool
     public var sweepNotExamined: Int

@@ -17,9 +17,20 @@ extension L {
              "Briglia non riesce a leggere il registro delle modifiche in sospeso. Una modifica precedente potrebbe ancora avere effetto. Puoi proseguire senza fare altre modifiche. Controlla più tardi in Impostazioni → Fornitori. A Briglia serve un fornitore funzionante per risponderti.")
     }
     var providerQuestion: String { self("Which provider?", "Quale fornitore?") }
+    var providerCheckFailed: String {
+        self("Briglia couldn’t read your provider settings. Try again to check for a working provider before continuing setup.",
+             "Briglia non è riuscito a leggere le impostazioni dei fornitori. Riprova per verificare se hai un fornitore funzionante prima di continuare la configurazione.")
+    }
     var setupSaveUnconfirmed: String {
         self("Briglia couldn’t confirm the save. Choose Done to check the provider settings again.",
              "Briglia non è riuscito a confermare il salvataggio. Scegli Fine per ricontrollare le impostazioni del fornitore.")
+    }
+}
+
+extension ProvidersPane {
+    func canRetrySetupCheck(_ step: SetupScreen.ProviderStep) -> Bool {
+        guard step == .key || step == .choose, readFailed, !open, let sheet else { return false }
+        return !sheet.busy && !sheet.ended && !sheet.saved && sheet.pendingRequest == nil
     }
 }
 
@@ -30,6 +41,7 @@ public enum SetupScreen: Equatable, Sendable {
     /// The second consent, on a Mac that already has Briglia.
     case fullAccess(found: Found, understood: Bool)
     case permissions(Permissions)
+    case checkingProviders
     case provider(ProviderStep)
     public enum ProviderStep: Equatable, Sendable { case key, skipWarning, choose, details }
     case email(Email)
@@ -158,6 +170,7 @@ public enum SetupScreen: Equatable, Sendable {
         case .welcome: return "welcome"
         case .fullAccess: return "full-access"
         case .permissions: return "permissions"
+        case .checkingProviders: return "checking-providers"
         case .provider(let step):
             switch step {
             case .key: return "openrouter-key"
@@ -209,6 +222,7 @@ extension SetupScreen {
             return Primary(event: found.isConsentToInstall ? .install : .next, enabled: understood && found.canContinue)
         case .permissions(let p):
             return Primary(event: .next, enabled: !p.lessAccessSheet && p.adopted && (p.access == .full || p.access == .partial))
+        case .checkingProviders: return nil
         case .provider(.skipWarning): return Primary(event: .next, enabled: true)
         case .provider: return nil // The shared provider pages own their primary shortcuts.
         case .email(let e):
@@ -303,6 +317,8 @@ public struct SetupView: View {
         case .welcome(let accepted): welcome(accepted)
         case .fullAccess(let found, let understood): fullAccess(found, understood)
         case .permissions(let p): permissions(p)
+        case .checkingProviders:
+            ProgressView(l("Checking…", "Verifica…")).controlSize(.small)
         case .provider(let step): providerPage(step)
         case .email(let e): email(e)
         case .move(let busy, let problem): move(busy, problem)
@@ -325,6 +341,14 @@ public struct SetupView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     if sheet.needsSetupReadBack {
                         providerRead(failed: sheet.canRetryReadBack)
+                    } else if providers.canRetrySetupCheck(step) {
+                        Text(l.providerCheckFailed).font(Theme.body()).foregroundStyle(Theme.warn)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack {
+                            Button(l("Back", "Indietro")) { send(.back) }.buttonStyle(LinkStyle())
+                            Spacer()
+                            Button(l("Try again", "Riprova")) { send(.tryAgain) }.buttonStyle(Pill()).keyboardShortcut(.defaultAction)
+                        }
                     } else if !sheet.busy, sheet.pendingRequest == nil, !sheet.ended, !sheet.saved,
                               sheet.signIn.phase == nil, sheet.page != .voiceImages,
                               providers.needsProviderCheck {

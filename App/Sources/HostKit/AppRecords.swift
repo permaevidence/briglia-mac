@@ -19,8 +19,8 @@ public struct AppOnboarding: Codable, Equatable, Sendable {
     /// With this field absent, older builds' incomplete setup counts as a leave.
     /// Those records cannot distinguish a leave from reopening setup while still registered.
     package var registrationRequested: Bool?
-    /// Set before this onboarding installs the CLI. Only the binary in the completed
-    /// install journal can resume the extra provider steps.
+    /// Set before this onboarding installs the CLI. A matching install can still
+    /// own pending provider changes on relaunch.
     package var providerSetupPending: Bool?
     public var emailStepSeen = false
     public var language: String?

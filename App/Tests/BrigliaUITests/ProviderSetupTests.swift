@@ -2,32 +2,49 @@ import XCTest
 import HostKit
 @testable import BrigliaUI
 
+private func savedOpenRouterStatus(active: String = "chatgpt") -> [String: Any] {
+    var status = ProvidersTests.status()
+    status["providers"] = ["active": active, "profiles": [
+        "openrouter": ["configured": true, "model": "chosen", "text_only": false, "effort": "high"]
+    ]] as [String: Any]
+    return status
+}
+
 extension InstallScreenTests {
-    private func providerOutside(clean: Bool) -> AppOutside {
+    private func providerOutside(clean: Bool, configured: Bool? = false, storedAt: Date? = nil, running: Bool = false) -> AppOutside {
         let path = CLIPaths.binFolder(home: FileManager.default.homeDirectoryForCurrentUser).appendingPathComponent(CLIPaths.binaryName).path
         let candidate = foundCLI(path, version: "0.2.80")
-        let snapshot = Screenshots.snap(view: "off", desired: "stopped") {
+        let snapshot = Screenshots.snap(view: running ? "running" : "off", owner: running ? Screenshots.owner() : nil,
+                                        own: running, desired: running ? "running" : "stopped") {
             $0.adoption?.executable = path
-            $0.stored = Screenshots.stored(provider: false)
+            if !running {
+                $0.stored = Screenshots.stored(provider: configured == true)
+                $0.stored?.providerConfigured = configured
+                $0.storedAt = storedAt
+            }
         }
         return AppOutside(send: { request, reply in
             if request == .findBriglia { return reply(HostReply(code: "ok", candidates: [candidate])) }
             reply(HostReply(code: "ok", snapshot: snapshot))
-        }, findBriglia: { _ in clean ? [] : [candidate] },
+        }, cli: { _, _, reply in reply(ProvidersTests.status()) },
+        findBriglia: { _ in clean ? [] : [candidate] },
         installCLI: { _ in .installed(version: "0.2.80", sequence: 136) },
         cleanCheck: { .clean }, freeBytes: { 120_000_000_000 }, installAdvance: 0.01)
     }
 
     private func reachPermissions(_ m: AppModel, clean: Bool) async {
         await toConsent(m)
+        await acceptConsent(m, clean: clean)
+    }
+
+    private func acceptConsent(_ m: AppModel, clean: Bool) async {
         m.setup(.understood(true))
         m.setup(clean ? .install : .next)
         await waitUntil { m.setup.name == "permissions" && m.adoptionCounts }
         XCTAssertEqual(m.setup.name, "permissions")
     }
 
-    /// Same path and empty provider list in both cases. Only the install performed
-    /// by this setup adds steps between permissions and email.
+    /// Same path and empty provider list in both cases, including a CLI left by 0.1.0.
     func testProviderOrderForCleanInstallAndExistingCLI() async {
         for clean in [false, true] {
             var calls: [String] = []
@@ -40,28 +57,803 @@ extension InstallScreenTests {
             await reachPermissions(m, clean: clean)
             XCTAssertTrue(calls.isEmpty)
             m.setup(.next)
-            if clean {
-                XCTAssertEqual(m.setup, .provider(.key))
-                XCTAssertEqual(m.setupStep, 3)
-                XCTAssertEqual(m.settings.providers.sheet?.page, .openrouter)
-                XCTAssertEqual(calls, ["status"])
-                m.setup(.skipOpenRouter)
-                XCTAssertEqual(m.setup, .provider(.skipWarning))
-                m.setup(.next)
-                XCTAssertEqual(m.setup, .provider(.choose))
-                XCTAssertEqual(m.setupStep, 4)
-                m.setup(.back)
-                XCTAssertEqual(m.setup, .provider(.key))
-                m.setup(.back)
-                XCTAssertEqual(m.setup.name, "permissions")
-            } else {
-                XCTAssertEqual(m.setup, .email(.init()))
-                XCTAssertEqual(m.setupSteps, 5)
-                XCTAssertTrue(calls.isEmpty)
-                m.setup(.back)
-                XCTAssertEqual(m.setup.name, "permissions")
+            XCTAssertEqual(m.setup, .provider(.key))
+            XCTAssertEqual(m.setupSteps, 7)
+            XCTAssertEqual(m.setupStep, 3)
+            XCTAssertEqual(m.settings.providers.sheet?.page, .openrouter)
+            XCTAssertEqual(calls, ["status"])
+            m.setup(.skipOpenRouter)
+            XCTAssertEqual(m.setup, .provider(.skipWarning))
+            m.setup(.next)
+            XCTAssertEqual(m.setup, .provider(.choose))
+            XCTAssertEqual(m.setupStep, 4)
+            m.setup(.back)
+            XCTAssertEqual(m.setup, .provider(.key))
+            m.setup(.back)
+            XCTAssertEqual(m.setup.name, "permissions")
+        }
+    }
+
+    func testAdoptionSkipsBothPagesForEachProviderInUse() async {
+        for status in [ProvidersTests.status(rows: true, active: "openrouter"),
+                       ChatGPTTests.status(chatgpt: true),
+                       ProvidersTests.status(servers: [["id": "local", "active": true]])] {
+            var outside = providerOutside(clean: false)
+            outside.cli = { _, operation, reply in
+                XCTAssertEqual(operation, "status")
+                reply(status)
+            }
+            let m = AppModel(outside: outside)
+            await reachPermissions(m, clean: false)
+            m.setup(.next)
+            XCTAssertEqual(m.setup, .email(.init()))
+            XCTAssertEqual(m.setupSteps, 5)
+            XCTAssertEqual(m.setupStep, 3)
+            XCTAssertNil(m.settings.providers.sheet)
+            m.setup(.back)
+            XCTAssertEqual(m.setup.name, "permissions")
+        }
+    }
+
+    func testRepairChecksTheProviderEvenForTheAppsOwnInstall() async {
+        for configured in [false, true] {
+            var outside = providerOutside(clean: true)
+            outside.cli = { _, _, reply in reply(configured ? ChatGPTTests.status(chatgpt: true) : ProvidersTests.status()) }
+            let m = AppModel(outside: outside)
+            unfinishedJournal(m)
+            await toConsent(m)
+            m.setup(.understood(true))
+            m.setup(.install)
+            m.setup(.repair)
+            await waitUntil { m.setup.name == "permissions" && m.adoptionCounts }
+            m.setup(.next)
+            XCTAssertEqual(m.setup, configured ? .email(.init()) : .provider(.key))
+        }
+    }
+
+    func testSavedKeyWithoutAUsableMainProviderOnlyAddsTheChooser() async throws {
+        var outside = providerOutside(clean: false, configured: true)
+        // The CLI names ChatGPT as active, but there is no configured login.
+        var status = savedOpenRouterStatus()
+        var changes: [[String: Any]] = []
+        outside.cli = { body, operation, reply in
+            if operation == "status" { return reply(status) }
+            XCTAssertEqual(operation, "apply")
+            changes.append(body)
+            status = savedOpenRouterStatus(active: "openrouter")
+            reply(["ok": true])
+        }
+        let m = AppModel(outside: outside)
+        await reachPermissions(m, clean: false)
+        m.setup(.next)
+        XCTAssertEqual(m.setup, .provider(.choose))
+        XCTAssertEqual(m.setupSteps, 6)
+        XCTAssertEqual(m.setupStep, 3)
+        XCTAssertEqual(m.settings.providers.sheet?.page, .choose)
+        m.setup(.back)
+        XCTAssertEqual(m.setup.name, "permissions")
+        m.setup(.next)
+        XCTAssertEqual(m.setup, .provider(.choose))
+        XCTAssertEqual(m.settings.providers.sheet?.key, "")
+        m.setup(.provider(.choose(.openrouter)))
+        XCTAssertEqual(changes.count, 1)
+        let change = try XCTUnwrap(changes.first)
+        XCTAssertNotNil(change["request_id"])
+        let profile = try XCTUnwrap(change["provider"] as? [String: Any])
+        XCTAssertEqual(profile["profile"] as? String, "openrouter")
+        XCTAssertEqual(profile["activate"] as? Bool, true)
+        XCTAssertEqual(profile["model"] as? String, "chosen")
+        XCTAssertEqual(profile["text_only"] as? Bool, false)
+        XCTAssertEqual(profile["effort"] as? String, "high")
+        XCTAssertNil(profile["api_key"])
+        XCTAssertNil(change["api_key"])
+        XCTAssertEqual(m.settings.providers.status?.openRouter?.inUse, true)
+        XCTAssertEqual(m.setup, .email(.init()))
+        XCTAssertEqual(m.setupSteps, 6)
+    }
+
+    func testEarlierSignInChildGoneWaitsForItsOwnReadBeforeSkippingProviderSetup() async throws {
+        var outside = providerOutside(clean: false, running: true)
+        outside.onboardingFile = try onboardingFile()
+        outside.childState = { _ in .gone }
+        var reads = 0
+        var held: (([String: Any]?) -> Void)?
+        let active = ChatGPTTests.status(chatgpt: true)
+        outside.cli = { _, operation, reply in
+            XCTAssertEqual(operation, "status")
+            reads += 1
+            if reads == 1 { reply(active) } else { held = reply }
+        }
+        let m = AppModel(outside: outside)
+        let child = SignInChildRecord(identity: .init(pid: 4242, startTime: 7, boot: "test-boot"), unique: 99,
+                                      imageVersion: 3, expiresAt: Int(Date().timeIntervalSince1970) + 300)
+        XCTAssertTrue(SignInChildFile.write(child, m.signInRecordFile))
+        await reachPermissions(m, clean: false)
+        m.setup(.next)
+        XCTAssertEqual(m.snapshot?.owner?.mode, "full")
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(m.setup, .checkingProviders)
+        XCTAssertNil(m.settings.providers.sheet)
+        XCTAssertEqual(SignInChildFile.read(m.signInRecordFile), child)
+        let second = try XCTUnwrap(held)
+        second(active)
+        XCTAssertNil(SignInChildFile.read(m.signInRecordFile))
+        XCTAssertEqual(m.settings.providers.earlierSignInNote, "signed_in")
+        XCTAssertEqual(m.setup, .email(.init()))
+        XCTAssertNil(m.settings.providers.sheet)
+        XCTAssertEqual(m.setupSteps, 5)
+        m.setup(.emailSkip)
+        XCTAssertEqual(m.setup.name, "done")
+        XCTAssertEqual(reads, 2)
+    }
+
+    func testFailedChecksCannotRestoreACachedPositiveContradictedByTheCLI() async throws {
+        let cached = Date()
+        var outside = providerOutside(clean: false, configured: true, storedAt: cached)
+        outside.providerCheckInterval = 0.02
+        var reads = 0
+        outside.cli = { _, operation, reply in
+            XCTAssertEqual(operation, "status")
+            reads += 1
+            reply(reads == 1 ? ProvidersTests.status() : nil)
+        }
+        let m = AppModel(outside: outside)
+        await reachPermissions(m, clean: false)
+        m.setup(.next)
+        XCTAssertEqual(m.setup, .provider(.key))
+        m.setup(.back)
+        XCTAssertEqual(m.setup.name, "permissions")
+        m.setup(.next)
+        await waitUntil { m.setup != .checkingProviders }
+        XCTAssertEqual(reads, 3)
+        XCTAssertEqual(m.snapshot?.storedAt, cached)
+        XCTAssertEqual(m.setup, .provider(.key))
+        XCTAssertTrue(m.settings.providers.canRetrySetupCheck(.key))
+        m.setup(.emailSkip)
+        m.setup(.finish)
+        XCTAssertFalse(m.onboarding.setupCompleted)
+
+        var discovered = try XCTUnwrap(m.snapshot)
+        discovered.storedAt = cached.addingTimeInterval(15)
+        m.take(discovered)
+        m.setup(.tryAgain)
+        await waitUntil { m.setup != .checkingProviders }
+        XCTAssertEqual(m.setup, .email(.init()))
+        XCTAssertEqual(m.setupSteps, 7)
+    }
+
+    func testUnknownProviderRetriesBeforeSkippingForAFreshActiveProvider() async {
+        var outside = providerOutside(clean: false, configured: nil)
+        outside.providerCheckInterval = 0.02
+        var reads = 0
+        outside.cli = { _, _, reply in
+            reads += 1
+            reply(reads == 1 ? nil : ChatGPTTests.status(chatgpt: true))
+        }
+        let m = AppModel(outside: outside)
+        await reachPermissions(m, clean: false)
+        m.setup(.next)
+        XCTAssertEqual(m.setup, .checkingProviders)
+        XCTAssertNil(m.setup.primary)
+        XCTAssertNil(m.settings.providers.sheet)
+        await waitUntil { m.setup != .checkingProviders }
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(m.setup, .email(.init()))
+        XCTAssertEqual(m.setupSteps, 5)
+    }
+
+    func testFirstSuccessfulStatusBetweenDeadlinesStillDecidesSetup() async throws {
+        for saved in [false, true] {
+            var outside = providerOutside(clean: false, configured: nil)
+            outside.providerCheckInterval = 0.02
+            var held: [([String: Any]?) -> Void] = []
+            outside.cli = { _, operation, reply in
+                XCTAssertEqual(operation, "status")
+                held.append(reply)
+                // Release the first call only once the retry is in flight.
+                if held.count == 2 {
+                    held[0](saved ? savedOpenRouterStatus() : ChatGPTTests.status(chatgpt: true))
+                }
+            }
+            let m = AppModel(outside: outside)
+            await reachPermissions(m, clean: false)
+            m.setup(.next)
+            XCTAssertEqual(m.setup, .checkingProviders)
+            await waitUntil { m.setup != .checkingProviders }
+            XCTAssertEqual(held.count, 2)
+            let expected: SetupScreen = saved ? .provider(.choose) : .email(.init())
+            XCTAssertEqual(m.setup, expected)
+            XCTAssertEqual(m.setupSteps, saved ? 6 : 5)
+            XCTAssertFalse(m.providerChangeBlocked)
+            let accepted = m.settings.providers
+            let retry = try XCTUnwrap(held.last)
+            retry(nil)
+            XCTAssertEqual(m.settings.providers, accepted)
+            XCTAssertEqual(m.setup, expected)
+        }
+    }
+
+    func testUnknownProviderAfterRetryCannotSkipOrReuseAnOldList() async throws {
+        var outside = providerOutside(clean: false, configured: nil)
+        outside.providerCheckInterval = 0.02
+        var reads = 0
+        var status: [String: Any]?
+        outside.cli = { _, operation, reply in
+            XCTAssertEqual(operation, "status")
+            reads += 1
+            reply(status)
+        }
+        let m = AppModel(outside: outside)
+        await reachPermissions(m, clean: false)
+        m.settings.providers.status = ProviderStatus.parse(ProvidersTests.status(rows: true, active: "openrouter"))
+        m.setup(.next)
+        XCTAssertEqual(m.setup, .checkingProviders)
+        await waitUntil { m.setup != .checkingProviders }
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(m.setup, .provider(.key))
+        XCTAssertEqual(m.setupSteps, 7)
+        XCTAssertTrue(m.providerChangeBlocked)
+        m.setup(.skipOpenRouter)
+        m.setup(.deferProviderSetup)
+        m.setup(.provider(.saveOpenRouter))
+        XCTAssertEqual(m.setup, .provider(.key))
+        let actions = try returnEvents(on: m.setup, providers: m.settings.providers)
+        XCTAssertEqual(actions, [.tryAgain])
+        m.setup(try XCTUnwrap(actions.first))
+        XCTAssertEqual(m.setup, .checkingProviders)
+        await waitUntil { m.setup != .checkingProviders }
+        XCTAssertEqual(reads, 4)
+        XCTAssertTrue(m.settings.providers.canRetrySetupCheck(.key))
+        XCTAssertFalse(m.onboarding.setupCompleted)
+        status = ChatGPTTests.status(chatgpt: true)
+        m.setup(.tryAgain)
+        XCTAssertEqual(reads, 5)
+        XCTAssertEqual(m.setup, .email(.init()))
+        XCTAssertNil(m.settings.providers.sheet)
+        XCTAssertEqual(m.setupSteps, 5)
+        m.setup(.emailSkip)
+        m.setup(.finish)
+        XCTAssertTrue(m.onboarding.setupCompleted)
+    }
+
+    func testTryAgainAcceptsASlowStatusAfterBothAutomaticDeadlines() async throws {
+        var outside = providerOutside(clean: false, configured: nil)
+        outside.providerCheckInterval = 0.02
+        var held: [([String: Any]?) -> Void] = []
+        outside.cli = { _, operation, reply in
+            XCTAssertEqual(operation, "status")
+            held.append(reply)
+        }
+        let m = AppModel(outside: outside)
+        await reachPermissions(m, clean: false)
+        m.setup(.next)
+        await waitUntil { m.setup != .checkingProviders }
+        XCTAssertTrue(m.settings.providers.canRetrySetupCheck(.key))
+        XCTAssertEqual(held.count, 2)
+        let expired = held
+        held.removeAll()
+        m.setup(.tryAgain)
+        await waitUntil { held.count == 2 }
+        // Even the second command has now had more than its old interval.
+        try await Task.sleep(nanoseconds: 60_000_000)
+        for reply in expired { reply(savedOpenRouterStatus()) }
+        XCTAssertEqual(m.setup, .checkingProviders)
+        XCTAssertNil(m.settings.providers.status)
+        let slow = try XCTUnwrap(held.first)
+        slow(ChatGPTTests.status(chatgpt: true))
+        XCTAssertEqual(m.setup, .email(.init()))
+        XCTAssertEqual(m.setupSteps, 5)
+        XCTAssertEqual(m.settings.providers.status?.chatGPTInUse, true)
+        let other = try XCTUnwrap(held.last)
+        other(ProvidersTests.status())
+        XCTAssertEqual(m.settings.providers.status?.chatGPTInUse, true)
+    }
+
+    func testSilentProviderReadsAreBoundedAndLateAnswersCannotNavigate() async throws {
+        var outside = providerOutside(clean: false, configured: nil)
+        outside.providerCheckInterval = 0.02
+        var held: [([String: Any]?) -> Void] = []
+        outside.cli = { _, _, reply in held.append(reply) }
+        let m = AppModel(outside: outside)
+        await reachPermissions(m, clean: false)
+        m.setup(.next)
+        await waitUntil { m.setup != .checkingProviders }
+        XCTAssertEqual(held.count, 2)
+        XCTAssertEqual(m.setup, .provider(.key))
+        XCTAssertTrue(m.settings.providers.readFailed)
+        let firstAttempt = held
+        m.setup(.back)
+        XCTAssertEqual(m.setup.name, "permissions")
+        m.setup(.next)
+        let early = try XCTUnwrap(firstAttempt.first)
+        early(ChatGPTTests.status(chatgpt: true))
+        XCTAssertEqual(m.setup, .checkingProviders)
+        XCTAssertNil(m.settings.providers.status)
+        await waitUntil { m.setup != .checkingProviders }
+        XCTAssertEqual(held.count, 4)
+        let recovery = m.settings.providers
+        XCTAssertTrue(recovery.canRetrySetupCheck(.key))
+        XCTAssertEqual(try returnEvents(on: m.setup, providers: recovery), [.tryAgain])
+        let late = try XCTUnwrap(firstAttempt.last)
+        late(ChatGPTTests.status(chatgpt: true))
+        XCTAssertEqual(m.settings.providers, recovery)
+        XCTAssertEqual(m.setup, .provider(.key))
+        XCTAssertEqual(m.settings.providers.sheet?.canGoBackInSetup, true)
+        let actions = try returnEvents(on: m.setup, providers: m.settings.providers)
+        XCTAssertEqual(actions, [.tryAgain])
+        m.setup(try XCTUnwrap(actions.first))
+        XCTAssertEqual(held.count, 5)
+        let current = try XCTUnwrap(held.last)
+        current(savedOpenRouterStatus())
+        XCTAssertEqual(m.setup, .provider(.choose))
+        XCTAssertFalse(m.providerChangeBlocked)
+    }
+
+    func testSetupAfterStopUsingTheAppChecksTheAdoptedCLI() async throws {
+        let file = try onboardingFile(setupCompleted: true)
+        var record = try XCTUnwrap(JSONFile.read(Onboarding.self, at: file).value)
+        record.warningAccepted = Onboarding.warningVersion
+        record.providerSetupPending = true
+        XCTAssertTrue(JSONFile.write(record, to: file))
+        let leave = LeaveRecord(phase: .done, started: Date(), phaseAt: Date(), executable: "/x/briglia")
+        XCTAssertTrue(JSONFile.write(leave, to: file.appendingPathExtension("leave")))
+        var outside = providerOutside(clean: false)
+        outside.onboardingFile = file
+        outside.background = { .enabled }
+        let m = AppModel(outside: outside)
+        XCTAssertTrue(m.needsSetup)
+        XCTAssertNil(m.onboarding.providerSetupPending)
+        XCTAssertFalse(m.showsLeave)
+        m.startWatching()
+        await waitUntil { if case .fullAccess(.installed, _) = m.setup { return true }; return false }
+        await acceptConsent(m, clean: false)
+        m.setup(.next)
+        XCTAssertEqual(m.setup, .provider(.key))
+    }
+
+    func testCheckAgainAdoptsAHealthyCLIAndRequiresAProvider() async {
+        let m = AppModel(outside: providerOutside(clean: false))
+        m.setup = .reinstall(.init(command: ReinstallCommand.line))
+        m.setup(.checkAgain)
+        await waitUntil { m.setup.name == "full-access" }
+        await acceptConsent(m, clean: false)
+        m.setup(.next)
+        XCTAssertEqual(m.setup, .provider(.key))
+    }
+
+    func testCompletedSetupWithoutAProviderKeepsTheBannerAndDoesNotReopen() throws {
+        let file = try onboardingFile(setupCompleted: true)
+        var record = try XCTUnwrap(JSONFile.read(Onboarding.self, at: file).value)
+        record.warningAccepted = Onboarding.warningVersion
+        XCTAssertTrue(JSONFile.write(record, to: file))
+        var outside = providerOutside(clean: false)
+        outside.onboardingFile = file
+        outside.background = { .enabled }
+        outside.cli = { _, _, _ in XCTFail("No provider setup read on an already configured Mac") }
+        let m = AppModel(outside: outside)
+        m.startWatching()
+        XCTAssertFalse(m.needsSetup)
+        XCTAssertTrue(m.onboarding.setupCompleted)
+        XCTAssertEqual(m.face.banner?.action, .addProvider)
+        XCTAssertNil(m.settings.providers.sheet)
+    }
+
+    func testDoneActionsReturnToProvidersWithoutOpeningAnything() async {
+        for action in [SetupEvent.finish, .pair, .openFullSettings] {
+            var outside = providerOutside(clean: false)
+            outside.workspace = { _ in XCTFail("Unexpected opening"); return false }
+            let m = AppModel(outside: outside)
+            await reachPermissions(m, clean: false)
+            // Simulate a future path going directly to the last page.
+            m.setup = .done(.init(state: "off", keepAwake: nil, laptop: false, noChannel: true))
+            m.setup(action)
+            XCTAssertEqual(m.setup, .provider(.key))
+            XCTAssertFalse(m.onboarding.setupCompleted)
+            XCTAssertFalse(m.pairingWanted)
+        }
+    }
+
+    func testOnlyTheRetryCanConfirmAProviderAfterAnInterveningRediscovery() async throws {
+        let cached = Date()
+        var outside = providerOutside(clean: false, storedAt: cached)
+        outside.providerCheckInterval = 0.02
+        var first: (([String: Any]?) -> Void)?
+        outside.cli = { _, operation, reply in
+            XCTAssertEqual(operation, "status")
+            guard let earlier = first else { first = reply; return }
+            earlier(savedOpenRouterStatus(active: "openrouter"))
+            reply(ChatGPTTests.status(chatgpt: true))
+        }
+        let m = AppModel(outside: outside)
+        await reachPermissions(m, clean: false)
+        m.setup(.next)
+        var rediscovered = try XCTUnwrap(m.snapshot)
+        rediscovered.storedAt = cached.addingTimeInterval(15)
+        m.take(rediscovered)
+        await waitUntil { m.setup != .checkingProviders }
+        XCTAssertEqual(m.setup, .email(.init()))
+        XCTAssertEqual(m.settings.providers.status?.chatGPTInUse, true)
+        XCTAssertNil(m.settings.providers.status?.openRouter)
+        XCTAssertEqual(m.setupSteps, 5)
+    }
+
+    func testProviderLossDuringInitialDecisionRejectsTheOlderActiveList() async throws {
+        var outside = providerOutside(clean: false, configured: true)
+        var held: (([String: Any]?) -> Void)?
+        outside.cli = { _, _, reply in held = reply }
+        let m = AppModel(outside: outside)
+        await reachPermissions(m, clean: false)
+        m.onboarding.emailStepSeen = true
+        m.setup(.next)
+        XCTAssertEqual(m.setup, .checkingProviders)
+        let initial = try XCTUnwrap(held)
+        var lost = try XCTUnwrap(m.snapshot)
+        lost.stored = Screenshots.stored(provider: false)
+        m.take(lost)
+        initial(ChatGPTTests.status(chatgpt: true))
+        XCTAssertNil(m.settings.providers.status)
+        XCTAssertEqual(m.setup, .provider(.key))
+        XCTAssertTrue(m.settings.providers.canRetrySetupCheck(.key))
+        XCTAssertFalse(m.onboarding.setupCompleted)
+
+        m.setup(.tryAgain)
+        let fresh = try XCTUnwrap(held)
+        fresh(ProvidersTests.status())
+        XCTAssertEqual(m.setup, .provider(.key))
+        XCTAssertFalse(m.providerChangeBlocked)
+    }
+
+    func testProviderLostOnTheLastPageOverridesTheEarlierActiveList() async throws {
+        for duringEmail in [true, false] {
+            var outside = providerOutside(clean: false, configured: true)
+            var status = ChatGPTTests.status(chatgpt: true)
+            outside.cli = { _, _, reply in reply(status) }
+            let m = AppModel(outside: outside)
+            await reachPermissions(m, clean: false)
+            m.setup(.next)
+            XCTAssertEqual(m.setup, .email(.init()))
+            if !duringEmail {
+                m.setup(.emailSkip)
+                XCTAssertEqual(m.setup.name, "done")
+            }
+            var changed = try XCTUnwrap(m.snapshot)
+            changed.owner = Screenshots.owner(mode: "setup", telegram: false, phones: [])
+            changed.ownerIsOwnChild = true
+            m.take(changed)
+            status = ProvidersTests.status()
+            m.setup(duringEmail ? .emailSkip : .finish)
+            XCTAssertEqual(m.setup, .provider(.key))
+            XCTAssertFalse(m.onboarding.setupCompleted)
+            XCTAssertFalse(m.pairingWanted)
+        }
+    }
+
+    func testProviderLostOnTheChooserCannotReachFinishOrPair() async throws {
+        for action in [SetupEvent.finish, .pair] {
+            var outside = providerOutside(clean: false, configured: true)
+            var status = ProvidersTests.status()
+            var holdRefresh = false
+            var refresh: (([String: Any]?) -> Void)?
+            outside.cli = { _, operation, reply in
+                XCTAssertEqual(operation, "status")
+                if holdRefresh { refresh = reply; return }
+                reply(status)
+            }
+            let m = AppModel(outside: outside)
+            await reachPermissions(m, clean: false)
+            m.setup(.next)
+            m.setup(.skipOpenRouter)
+            m.setup(.next)
+            status = ChatGPTTests.status(chatgpt: true)
+            m.setup(.provider(.refresh))
+            m.setup(.provider(.choose(.chatgpt)))
+            XCTAssertEqual(m.setup, .email(.init()))
+            m.setup(.back)
+            XCTAssertEqual(m.setup, .provider(.choose))
+            XCTAssertEqual(m.settings.providers.status?.chatGPTInUse, true)
+            XCTAssertFalse(m.providerChangeBlocked)
+
+            var lost = try XCTUnwrap(m.snapshot)
+            lost.stored = Screenshots.stored(provider: false, telegram: action == .finish, phones: [])
+            if action == .pair {
+                holdRefresh = true
+                m.setup(.provider(.refresh))
+                holdRefresh = false
+            }
+            status = ProvidersTests.status()
+            m.take(lost)
+            if action == .pair {
+                let old = try XCTUnwrap(refresh)
+                old(ChatGPTTests.status(chatgpt: true))
+            }
+            XCTAssertEqual(m.settings.providers.status?.chatGPTInUse, false)
+            m.setup(.provider(.choose(.chatgpt)))
+            XCTAssertEqual(m.setup, .provider(.details))
+            m.take(lost)
+            m.setup(action)
+            XCTAssertEqual(m.setup, .provider(.details))
+            XCTAssertFalse(m.onboarding.setupCompleted)
+            XCTAssertFalse(m.pairingWanted)
+
+            // Recover, then lose the login again on the actual Finish or Pair page.
+            m.setup(.back)
+            status = ChatGPTTests.status(chatgpt: true)
+            m.setup(.provider(.refresh))
+            m.setup(.provider(.choose(.chatgpt)))
+            m.setup(.emailSkip)
+            XCTAssertEqual(m.setup.primary?.event, action)
+            lost.pass = 2
+            lost.storedAt = Date()
+            status = ProvidersTests.status()
+            m.take(lost)
+            m.setup(action)
+            XCTAssertEqual(m.setup, .provider(.key))
+            XCTAssertFalse(m.onboarding.setupCompleted)
+            XCTAssertFalse(m.pairingWanted)
+        }
+    }
+
+    func testChooserReplyFromBeforeANewNegativeDiscoveryCannotFinishOrPair() async throws {
+        for action in [SetupEvent.finish, .pair] {
+            let cached = Date()
+            var outside = providerOutside(clean: false, storedAt: cached)
+            var status = ProvidersTests.status()
+            var holdNext = false
+            var held: (([String: Any]?) -> Void)?
+            outside.cli = { _, operation, reply in
+                if operation == "subscription" {
+                    status = ChatGPTTests.status(chatgpt: true)
+                    return reply(["owner": "daemon", "state": "done", "outcome": "signed_in"])
+                }
+                XCTAssertEqual(operation, "status")
+                if holdNext { holdNext = false; held = reply; return }
+                reply(status)
+            }
+            let m = AppModel(outside: outside)
+            await reachPermissions(m, clean: false)
+            m.setup(.next)
+            m.setup(.skipOpenRouter)
+            m.setup(.next)
+            m.setup(.provider(.choose(.chatgpt)))
+            m.setup(.provider(.signIn))
+            m.setup(.provider(.skipVoiceKey))
+            XCTAssertEqual(m.setup, .email(.init()))
+            XCTAssertEqual(m.settings.providers.status?.chatGPTInUse, true)
+            var discovery = try XCTUnwrap(m.snapshot)
+            XCTAssertEqual(discovery.stored?.providerConfigured, false)
+            XCTAssertEqual(discovery.storedAt, cached)
+            holdNext = true
+            m.setup(.back)
+            XCTAssertEqual(m.setup, .provider(.choose))
+            let chooser = try XCTUnwrap(held)
+            let oldPositive = status
+            status = ProvidersTests.status()
+            discovery.stored = Screenshots.stored(provider: false, telegram: action == .finish, phones: [])
+            discovery.storedAt = cached.addingTimeInterval(15)
+            m.take(discovery)
+            chooser(oldPositive)
+            m.setup(.provider(.choose(.chatgpt)))
+            XCTAssertEqual(m.setup, .provider(.details))
+            discovery.pass = 2
+            m.take(discovery)
+            m.setup(.emailSkip)
+            m.setup(action)
+            XCTAssertEqual(m.setup, .provider(.details))
+            XCTAssertFalse(m.onboarding.setupCompleted)
+            XCTAssertFalse(m.pairingWanted)
+        }
+    }
+
+    func testRepeatedPreSaveSnapshotDoesNotUndoReadBackButANewDiscoveryCanReportLoss() async throws {
+        var outside = providerOutside(clean: false)
+        var status = ProvidersTests.status()
+        outside.cli = { _, operation, reply in
+            if operation == "subscription" {
+                status = ChatGPTTests.status(chatgpt: true)
+                return reply(["owner": "daemon", "state": "done", "outcome": "signed_in"])
+            }
+            reply(status)
+        }
+        let m = AppModel(outside: outside)
+        await reachPermissions(m, clean: false)
+        m.setup(.next)
+        var observed = try XCTUnwrap(m.snapshot)
+        observed.starter = "starter"
+        observed.pass = 1
+        observed.storedAt = Date()
+        m.take(observed)
+        m.setup(.skipOpenRouter)
+        m.setup(.next)
+        m.setup(.provider(.choose(.chatgpt)))
+        m.setup(.provider(.signIn))
+        m.setup(.provider(.skipVoiceKey))
+        m.take(observed)
+        XCTAssertFalse(m.settings.providers.stale)
+        m.setup(.emailSkip)
+        XCTAssertEqual(m.setup.name, "done")
+        observed.pass = 2
+        observed.storedAt = observed.storedAt?.addingTimeInterval(15)
+        status = ProvidersTests.status()
+        m.take(observed)
+        m.setup(.finish)
+        XCTAssertEqual(m.setup, .provider(.key))
+        XCTAssertFalse(m.onboarding.setupCompleted)
+    }
+
+    func testPairResumesOnceWhenTheStarterLagsAnActiveProvider() async throws {
+        var outside = providerOutside(clean: false)
+        var held: [([String: Any]?) -> Void] = []
+        outside.cli = { _, _, reply in held.append(reply) }
+        let m = AppModel(outside: outside)
+        await reachPermissions(m, clean: false)
+        m.setup(.next)
+        let initial = try XCTUnwrap(held.first)
+        initial(ChatGPTTests.status(chatgpt: true))
+        var lagging = try XCTUnwrap(m.snapshot)
+        lagging.stored = Screenshots.stored(provider: false, telegram: false, phones: [])
+        m.take(lagging)
+        m.setup(.emailSkip)
+        XCTAssertEqual(m.setup.primary?.event, .pair)
+        lagging.pass = 2
+        lagging.storedAt = Date()
+        m.take(lagging)
+        m.setup(.pair)
+        XCTAssertEqual(m.setup, .checkingProviders)
+        XCTAssertFalse(m.pairingWanted)
+        XCTAssertEqual(held.count, 2)
+        let recheck = try XCTUnwrap(held.last)
+        // A new pass with the same discovery cannot cancel the pending action.
+        lagging.pass = 3
+        m.take(lagging)
+        recheck(ChatGPTTests.status(chatgpt: true))
+        XCTAssertEqual(m.setup.name, "done")
+        XCTAssertTrue(m.onboarding.setupCompleted)
+        XCTAssertTrue(m.pairingWanted)
+    }
+
+    func testProviderLossDuringPairRecheckCannotCompleteSetup() async throws {
+        var outside = providerOutside(clean: false, configured: true)
+        var held: [([String: Any]?) -> Void] = []
+        outside.cli = { _, _, reply in held.append(reply) }
+        let m = AppModel(outside: outside)
+        await reachPermissions(m, clean: false)
+        var observed = try XCTUnwrap(m.snapshot)
+        m.setup(.next)
+        let initial = try XCTUnwrap(held.first)
+        initial(ChatGPTTests.status(chatgpt: true))
+        observed.stored = Screenshots.stored(provider: true, telegram: false, phones: [])
+        m.take(observed)
+        m.setup(.emailSkip)
+        XCTAssertEqual(m.setup.primary?.event, .pair)
+
+        observed.stored = Screenshots.stored(provider: false, telegram: false, phones: [])
+        observed.storedAt = Date()
+        m.take(observed)
+        m.setup(.pair)
+        XCTAssertEqual(m.setup, .checkingProviders)
+        XCTAssertEqual(held.count, 2)
+        let recheck = try XCTUnwrap(held.last)
+        // A second, independent discovery confirms the loss after Pair started.
+        observed.storedAt = observed.storedAt?.addingTimeInterval(15)
+        m.take(observed)
+        recheck(savedOpenRouterStatus(active: "openrouter"))
+        XCTAssertNil(m.settings.providers.status?.openRouter)
+        XCTAssertTrue(m.settings.providers.stale)
+        XCTAssertEqual(m.setup, .provider(.key))
+        XCTAssertTrue(m.settings.providers.canRetrySetupCheck(.key))
+        XCTAssertFalse(m.onboarding.setupCompleted)
+        XCTAssertFalse(m.pairingWanted)
+    }
+
+    func testAdoptionRecoversAnEarlierSetupRefusalOnTheKeyForm() async throws {
+        var outside = providerOutside(clean: false)
+        outside.cli = { _, operation, reply in
+            if operation == "result" { return reply(["ok": true, "state": "refused"]) }
+            reply(ProvidersTests.status())
+        }
+        let m = AppModel(outside: outside)
+        await reachPermissions(m, clean: false)
+        let request = ProviderRequest(id: "mac-earlier", what: "openrouter", sent: Date(), row: "openrouter", fromSetup: true)
+        XCTAssertTrue(ProviderRequestsFile.write([request], m.providerRequestsFile))
+        m.setup(.next)
+        XCTAssertEqual(m.setup, .provider(.key))
+        XCTAssertEqual(m.settings.providers.sheet?.status, "save_failed")
+        XCTAssertNil(m.settingsForWindow.providers.notice)
+    }
+
+    func testOnlyExplicitUnreadableJournalDeferralAllowsFinishingWithoutAProvider() async throws {
+        var outside = providerOutside(clean: false)
+        outside.onboardingFile = try onboardingFile()
+        let m = AppModel(outside: outside)
+        let damaged = Data("not json".utf8)
+        try damaged.write(to: m.providerRequestsFile)
+        await reachPermissions(m, clean: false)
+        m.setup(.next)
+        XCTAssertEqual(m.setup, .provider(.key))
+        m.setup(.deferProviderSetup)
+        XCTAssertEqual(m.setup, .email(.init()))
+        m.setup(.emailSkip)
+        m.setup(.finish)
+        XCTAssertTrue(m.onboarding.setupCompleted)
+        XCTAssertEqual(try Data(contentsOf: m.providerRequestsFile), damaged)
+    }
+
+    func testRetryAfterBackingFromASavedKeyKeepsBothProviderSteps() async {
+        var outside = providerOutside(clean: false)
+        var status: [String: Any]? = ProvidersTests.status()
+        outside.cli = { _, operation, reply in
+            switch operation {
+            case "status": reply(status)
+            case "probe": reply(["ok": true])
+            case "apply":
+                status = savedOpenRouterStatus(active: "openrouter")
+                reply(["ok": true])
+            default: XCTFail("Unexpected operation \(operation)")
             }
         }
+        let m = AppModel(outside: outside)
+        await reachPermissions(m, clean: false)
+        m.setup(.next)
+        m.setup(.provider(.key("fixture-key")))
+        m.setup(.provider(.saveOpenRouter))
+        XCTAssertEqual(m.setup, .provider(.choose))
+        XCTAssertEqual(m.settings.providers.status?.openRouter?.inUse, true)
+        status = nil
+        m.setup(.back)
+        XCTAssertEqual(m.setup, .provider(.key))
+        XCTAssertTrue(m.settings.providers.canRetrySetupCheck(.key))
+        status = savedOpenRouterStatus(active: "openrouter")
+        m.setup(.tryAgain)
+        XCTAssertEqual(m.setup, .email(.init()))
+        XCTAssertEqual(m.setupSteps, 7)
+        XCTAssertEqual(m.setupStep, 5)
+        m.setup(.back)
+        XCTAssertEqual(m.setup, .provider(.choose))
+        XCTAssertEqual(m.setupStep, 4)
+        m.setup(.back)
+        XCTAssertEqual(m.setup, .provider(.key))
+        XCTAssertEqual(m.setupStep, 3)
+    }
+
+    func testBackFromEmailAfterAdoptionReturnsToTheProviderChooser() async {
+        var outside = providerOutside(clean: false)
+        var status: [String: Any]? = ProvidersTests.status()
+        outside.cli = { _, _, reply in reply(status) }
+        let m = AppModel(outside: outside)
+        await reachPermissions(m, clean: false)
+        m.setup(.next)
+        m.setup(.skipOpenRouter)
+        m.setup(.next)
+        status = ChatGPTTests.status(chatgpt: true)
+        m.setup(.provider(.refresh))
+        m.setup(.provider(.choose(.chatgpt)))
+        XCTAssertEqual(m.setup, .email(.init()))
+        XCTAssertEqual(m.setupStep, 5)
+        status = nil
+        m.setup(.back)
+        XCTAssertEqual(m.setup, .provider(.choose))
+        XCTAssertEqual(m.setupStep, 4)
+        XCTAssertTrue(m.settings.providers.canRetrySetupCheck(.choose))
+        status = ChatGPTTests.status(chatgpt: true)
+        m.setup(.tryAgain)
+        XCTAssertEqual(m.setup, .email(.init()))
+        XCTAssertEqual(m.setupSteps, 7)
+        XCTAssertEqual(m.setupStep, 5)
+        m.setup(.back)
+        XCTAssertEqual(m.setup, .provider(.choose))
+        XCTAssertEqual(m.setupSteps, 7)
+        XCTAssertEqual(m.setupStep, 4)
+        status = nil
+        m.setup(.back)
+        XCTAssertEqual(m.setup, .provider(.key))
+        XCTAssertTrue(m.settings.providers.canRetrySetupCheck(.key))
+        status = ChatGPTTests.status(chatgpt: true)
+        m.setup(.tryAgain)
+        XCTAssertEqual(m.setup, .email(.init()))
+        XCTAssertEqual(m.setupSteps, 7)
+        m.setup(.back)
+        XCTAssertEqual(m.setup, .provider(.choose))
+        XCTAssertEqual(m.setupStep, 4)
     }
 
     func testInstallWaitsUntilTheProviderSetupIntentIsSaved() async {
@@ -91,7 +883,7 @@ extension InstallScreenTests {
         XCTAssertEqual(JSONFile.read(Onboarding.self, at: m.onboardingFile).value?.providerSetupPending, true)
     }
 
-    func testRelaunchResumesProviderSetupOnlyForTheCLIThisSetupInstalled() async throws {
+    func testRelaunchRequiresAProviderEvenWhenTheInstalledBinaryWasReplaced() async throws {
         for replaced in [false, true] {
             let file = try onboardingFile()
             var install = providerOutside(clean: true)
@@ -105,9 +897,13 @@ extension InstallScreenTests {
             var reopen = providerOutside(clean: false)
             reopen.onboardingFile = file
             reopen.setupBinaryIdentity = { _ in .item(ItemIdentity(device: 1, inode: replaced ? 43 : 42, type: 32768, owner: 501)) }
+            var status = ProvidersTests.status()
             reopen.cli = { _, operation, reply in
-                if operation == "subscription" { return reply(["owner": "daemon", "state": "done", "outcome": "signed_in"]) }
-                reply(ProvidersTests.status())
+                if operation == "subscription" {
+                    status = ChatGPTTests.status(chatgpt: true)
+                    return reply(["owner": "daemon", "state": "done", "outcome": "signed_in"])
+                }
+                reply(status)
             }
             let m = AppModel(outside: reopen)
             // Each test model has a private journal directory. Recreate the installer's
@@ -120,24 +916,20 @@ extension InstallScreenTests {
             XCTAssertTrue(InstallJournalFile.write(journal, m.installPaths))
             await reachPermissions(m, clean: false)
             m.setup(.next)
-            if replaced {
-                XCTAssertEqual(m.setup, .email(.init()))
-                XCTAssertEqual(m.setupSteps, 5)
-            } else {
-                XCTAssertEqual(m.setupSteps, 7)
-                XCTAssertEqual(m.setup, .provider(.key))
-                m.setup(.skipOpenRouter)
-                XCTAssertEqual(m.setup, .provider(.skipWarning))
-                m.setup(.next)
-                XCTAssertEqual(m.setup, .provider(.choose))
-                m.setup(.provider(.choose(.chatgpt)))
-                m.setup(.provider(.signIn))
-                m.setup(.provider(.close))
-                XCTAssertEqual(m.setup, .email(.init()))
-                m.setup(.emailSkip)
-                m.setup(.finish)
-                XCTAssertTrue(m.onboarding.setupCompleted)
-            }
+            XCTAssertEqual(m.onboarding.providerSetupPending, replaced ? nil : true)
+            XCTAssertEqual(m.setupSteps, 7)
+            XCTAssertEqual(m.setup, .provider(.key))
+            m.setup(.skipOpenRouter)
+            XCTAssertEqual(m.setup, .provider(.skipWarning))
+            m.setup(.next)
+            XCTAssertEqual(m.setup, .provider(.choose))
+            m.setup(.provider(.choose(.chatgpt)))
+            m.setup(.provider(.signIn))
+            m.setup(.provider(.skipVoiceKey))
+            XCTAssertEqual(m.setup, .email(.init()))
+            m.setup(.emailSkip)
+            m.setup(.finish)
+            XCTAssertTrue(m.onboarding.setupCompleted)
             XCTAssertNil(try XCTUnwrap(JSONFile.read(Onboarding.self, at: file).value).providerSetupPending)
         }
     }
@@ -210,15 +1002,47 @@ extension ProvidersTests {
         return m
     }
 
-    private func savedKey(_ cli: CLI) -> AppModel {
+    private func savedKey(_ cli: CLI, snapshot: Snapshot? = nil) -> AppModel {
         cli.answers["probe"] = { _ in ["ok": true] }
         cli.answers["apply"] = { [weak cli] _ in
             cli?.status = Self.status(rows: true, active: "openrouter")
             return ["ok": true]
         }
         let m = keyPage(cli)
+        if let snapshot { m.take(snapshot) }
         m.setup(.provider(.saveOpenRouter))
         return m
+    }
+
+    func testSuccessivePassesWithCachedDiscoveryKeepTheChooserUsableAfterSave() throws {
+        let cli = CLI()
+        var snapshot = Screenshots.snap(view: "off", desired: "stopped")
+        snapshot.starter = "starter"
+        snapshot.pass = 1
+        snapshot.stored = Screenshots.stored(provider: false)
+        snapshot.storedAt = Date()
+        let m = savedKey(cli, snapshot: snapshot)
+        XCTAssertEqual(m.setup, .provider(.choose))
+        XCTAssertEqual(m.settings.providers.status?.openRouter?.inUse, true)
+        let reads = cli.ops("status").count
+        cli.hold.insert("status")
+        for pass in 2...5 {
+            snapshot.pass = pass
+            snapshot.at += 1
+            m.take(snapshot)
+            XCTAssertEqual(cli.ops("status").count, reads)
+            XCTAssertFalse(m.providerChangeBlocked)
+            XCTAssertFalse(m.settings.providers.needsProviderCheck)
+        }
+        snapshot.pass = 6
+        snapshot.storedAt = snapshot.storedAt?.addingTimeInterval(15)
+        m.take(snapshot)
+        XCTAssertEqual(cli.ops("status").count, reads + 1)
+        XCTAssertTrue(m.providerChangeBlocked)
+        let refresh = try XCTUnwrap(cli.held.first)
+        refresh.reply(Self.status())
+        XCTAssertNil(m.settings.providers.status?.openRouter)
+        XCTAssertFalse(m.providerChangeBlocked)
     }
 
     func testSetupUsesTheFirstKeyOnceAndOnlyAfterReadBack() throws {
@@ -245,11 +1069,7 @@ extension ProvidersTests {
     func testSetupActivatesASavedInactiveProfileWithoutSendingTheKeyAgain() throws {
         let cli = CLI()
         let m = savedKey(cli)
-        var inactive = Self.status(rows: true, active: "chatgpt")
-        inactive["providers"] = ["active": "chatgpt", "profiles": [
-            "openrouter": ["configured": true, "model": "chosen", "text_only": false, "effort": "high"]
-        ]] as [String: Any]
-        cli.status = inactive
+        cli.status = savedOpenRouterStatus()
         m.loadProviders()
         m.setup(.provider(.choose(.openrouter)))
         let use = try XCTUnwrap(cli.ops("apply").last)
@@ -377,8 +1197,10 @@ extension ProvidersTests {
             let cli = CLI()
             let m = saved ? savedKey(cli) : keyPage(cli)
             if !saved { m.setup(.skipOpenRouter); m.setup(.next) }
-            cli.status["media"] = ["openai_key_optional": saved]
-            cli.answers["subscription"] = { _ in ["owner": "daemon", "state": "done", "outcome": "signed_in"] }
+            cli.answers["subscription"] = { [weak cli] _ in
+                cli?.status = ChatGPTTests.status(chatgpt: true, openrouter: saved)
+                return ["owner": "daemon", "state": "done", "outcome": "signed_in"]
+            }
             m.setup(.provider(.choose(.chatgpt)))
             m.setup(.provider(.signIn))
             XCTAssertEqual(cli.ops("subscription").first?["action"] as? String, "siwc_start")
@@ -916,6 +1738,8 @@ extension ProvidersTests {
         XCTAssertTrue(it.skipKeyWarning.contains("Impostazioni → Fornitori"))
         XCTAssertTrue(en.providerJournalWarning.contains("Settings → Providers"))
         XCTAssertTrue(it.providerJournalWarning.contains("Impostazioni → Fornitori"))
+        XCTAssertTrue(en.providerCheckFailed.contains("Try again"))
+        XCTAssertTrue(it.providerCheckFailed.contains("Riprova"))
         XCTAssertEqual(en.providerQuestion, "Which provider?")
         XCTAssertEqual(it.providerQuestion, "Quale fornitore?")
         XCTAssertTrue(en.setupSaveUnconfirmed.contains("Done to check the provider settings again"))

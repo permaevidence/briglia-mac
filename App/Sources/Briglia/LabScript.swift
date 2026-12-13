@@ -3,6 +3,9 @@ import SwiftUI
 import AppKit
 import BrigliaUI
 import HostKit
+#if DRIVER
+import Combine
+#endif
 
 /// Lab builds only: the real app driven by a small script instead of a hand
 /// on the mouse, so that a whole story (setup, On, Off, the move) can be run
@@ -25,6 +28,40 @@ final class LabScript {
     let model: AppModel
     let out: URL
     var lines: [String]
+
+    #if DRIVER
+    // Record publications synchronously. A page that comes and goes between
+    // two waits must still count, including a premature Done or pairing request.
+    private var vmSetupTrace = [String]()
+    private var observations = Set<AnyCancellable>()
+
+    private func observeSetup() {
+        // Placement consumes a completed leave before deciding which window to show.
+        model.$placing.combineLatest(model.$onboarding).filter { !$0.0 }.map { pair in
+            let record = pair.1
+            return !record.setupCompleted || record.termsAccepted < AppOnboarding.termsVersion ||
+                record.warningAccepted < AppOnboarding.warningVersion
+        }.removeDuplicates().sink { [weak self] required in
+            self?.vmSetupTrace.append(required ? "setup" : "main")
+        }.store(in: &observations)
+        model.$setup.map { $0.name }.removeDuplicates().sink { [weak self] page in
+            guard let self else { return }
+            switch page {
+            case "email", "done":
+                if VMStory.holds("provider", "routerActive", on: model) { vmSetupTrace.append("routerActive") }
+            case "permissions", "openrouter-key", "openrouter-skip", "provider-choice", "provider-details", "move": break
+            default: return
+            }
+            vmSetupTrace.append(page)
+        }.store(in: &observations)
+        model.$pairingWanted.filter { $0 }.sink { [weak self] _ in
+            self?.vmSetupTrace.append("pair")
+        }.store(in: &observations)
+        model.$pairingScreen.compactMap { $0 }.sink { [weak self] _ in
+            self?.vmSetupTrace.append("pair")
+        }.store(in: &observations)
+    }
+    #endif
 
     /// The story and the folder this run reads and writes, from the command line. The tester build takes them
     /// only inside its own root (`support/runs`) and, without `--lab-out`, writes a dated folder there.
@@ -67,6 +104,7 @@ final class LabScript {
             exit(64)
         }
         log("VM story launched")
+        observeSetup()
         #endif
         model.refusedOpening = { [weak self] opening in
             #if DRIVER
@@ -113,9 +151,11 @@ final class LabScript {
         case "assert":
             // Observe once. Waiting here could let a later publication hide a stale display.
             guard holds(parts[1]) else { log("BAD \(line)"); exit(65) }
+            if line == "assert provider=routerSelected" { vmSetupTrace.append("routerSelected") }
             log("ok \(line)")
             run()
         case "vm":
+            if line == "vm openrouter" { vmSetupTrace.append("openrouter") }
             guard VMStory.perform(line, on: model) else { log("BAD VM action"); exit(65) }
             log("ok vm \(parts[1])")
             next()
@@ -173,6 +213,9 @@ final class LabScript {
             shot(parts.count > 1 ? parts[1] : "shot")
             next()
         case "quit":
+            #if DRIVER
+            log("vmSetupTrace " + vmSetupTrace.joined(separator: " "))
+            #endif
             log("END")
             NSApp.terminate(nil)
         default:

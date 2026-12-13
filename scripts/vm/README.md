@@ -76,7 +76,7 @@ staged-copy notarization assessment is disabled for these local copies.
 They also enable TEST_RELEASE_POLICY for the signed development CLI.
 The M6b packager signs two channels containing the same 0.2.80-dev executable.
 The app reads the development version from loopback. The shell installer
-requires a numeric manifest, so V1x and V2 use 0.2.80 metadata and the
+requires a numeric manifest, so V1x, V2 and V8 use 0.2.80 metadata and the
 official installer with an ephemeral public key on the guest file channel.
 
 Each case gets a new headless clone. The first V4a case is `full`. To run
@@ -99,7 +99,10 @@ or the exchange before its journal write in `swapped`. A matching one-shot
 marker and the resulting journal are required. The guest checks the final
 version, both CDHashes, staging cleanup, proof outcomes and swap-back count.
 
-Use the same prepared artifacts for the remaining suites in order.
+Use the same prepared artifacts for the remaining suites in order. The host
+checks SHA-256 fingerprints of the checkout inputs and staged payload before
+reading the test key for any suite. Repeat `prepare` after changing those
+inputs. An older empty `ready` file cannot authorize a run.
 
 ```sh
 "$B7" scripts/vm/b7.py run V1x
@@ -108,6 +111,7 @@ Use the same prepared artifacts for the remaining suites in order.
 "$B7" scripts/vm/b7.py run V1
 "$B7" scripts/vm/b7.py run V5
 "$B7" scripts/vm/b7.py run V7
+"$B7" scripts/vm/b7.py run V8
 "$B7" scripts/vm/b7.py teardown
 ```
 
@@ -116,7 +120,10 @@ Use the same prepared artifacts for the remaining suites in order.
   child, then reopens, cancels the recorded child and exercises daemon paste.
   Only the loopback issuer receives the fake browser request. The final
   optional OpenRouter step checks the media route.
-- V2 installs in Terminal, moves the running owner and cycles Off and On.
+- V2 installs in Terminal, checks that adoption with an active provider
+  skips both provider pages, moves the running owner and cycles Off and On.
+  The host also requires the exact adoption trace in the first launch's
+  scanned log.
   It checks that the same hosted daemon holds an idle-sleep assertion before
   turning keep-awake off, releases it while off and reacquires it when turned
   back on. It then observes the starter recover a killed hosted daemon.
@@ -134,13 +141,27 @@ Use the same prepared artifacts for the remaining suites in order.
   schedules a clean macOS shutdown. The host waits for Tart to exit before
   booting the same clone. Only the restart checks can produce `PASS`.
   V7 checks both commands on the result sheet and runs its exact chat command.
+- V8 checks provider setup after Terminal installation (`nokey`), with a
+  saved but inactive key (`haskey`), after removal and Stop using the app
+  (`stopusing`), and after Terminal repair (`checkagain`). Each launch has
+  its own setup history in `lab.log`. The driver checks the rendered
+  OpenRouter button's default action before choosing it in `haskey`.
+  While Off, `stopusing` signs in through the guest's loopback issuer,
+  removes the now inactive OpenRouter profile and signs out with
+  `subscription logout --official`. It requires an empty provider list
+  before and after Stop using the app. A signed-out ChatGPT name can
+  remain active without a configured profile. The `reinstall` case keeps
+  the data and verifies the same named local server ID, endpoint and model
+  across setup and reinstall, including the active Settings row.
 
 The host reads only the test assistant's OpenRouter key at run time. It
 scans all returned bytes and each tar member in memory before retaining
 anything. The scanner checks an independent synthetic positive control.
-A hit discards the entire pull and fails the run. Only V3 and V1 phone
-receive that key, over SSH stdin into a guest-only 0600 file. No credential,
-callback or pairing payload belongs in a story, command argument or picture.
+A hit discards the entire pull and fails the run. Only V3, V1 phone and
+the four V8 OpenRouter cases receive that key, over SSH stdin into a
+guest-only 0600 file. The `haskey` case deletes that input before the app
+opens. No credential, callback or pairing payload belongs in a story,
+command argument or picture.
 The driver accepts fixed guest paths for router, custom server and Telegram
 input. Use Telegram pairing in a separate clone because its setup probe
 redirects to the fake Bot API. Alongside the main and Settings windows, the
@@ -161,7 +182,8 @@ the coordinator that Matteo revokes the test key and the test assistant
 needs a replacement.
 
 The author can check driver units, the stripped VM controls, release scan
-fixtures and the pull filter independently.
+fixtures and the pull filter independently. The Python tests use the cached
+Node (or `node` on PATH) with synthetic data and simulated loopback responses.
 
 ```sh
 "$HOME/.cache/briglia-mac-app/slot.sh" mac-b7d-tests scripts/flavor_test.sh

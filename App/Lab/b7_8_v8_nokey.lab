@@ -1,0 +1,30 @@
+wait 60 setup=welcome
+setup acceptTerms
+setup next
+wait 60 found=installed
+setup understood
+setup next
+wait 90 background=enabled
+wait 90 adopted=yes
+wait 60 access=not_detected
+shot permissions
+setup lessAccess
+setup lessAccessConfirmed
+wait 45 setup=openrouter-key
+wait 45 provider=ready
+wait 45 provider=routerKeyRendered
+shot openrouter-key
+vm routerFile /Users/bri/vmapp/private/router
+vm routerSave
+wait 150 setup=provider-choice
+wait 45 provider=chooserRendered
+shot provider-choice
+vm openrouter
+wait 45 setup=email
+setup emailSkip
+wait 45 setup=done
+shot done
+setup finish
+wait 60 row=15
+shot off
+quit

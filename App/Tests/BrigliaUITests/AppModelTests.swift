@@ -219,6 +219,7 @@ final class AppModelTests: XCTestCase {
     func testASetupMoveThatBrigliaRefusesLaterComesBackToItsStep() {
         let o = Outside()
         let m = model(o, setupDone: false)
+        m.settings.providers.status = ProviderStatus.parse(ProvidersTests.status(rows: true, active: "openrouter"))
         let terminal = terminalOwner()
         m.take(terminal)
         m.setup = .move(busy: false, problem: nil)
@@ -344,6 +345,7 @@ final class AppModelTests: XCTestCase {
     func testTheLastScreenSaysNothingAboutSleepWhenTheChoiceIsNotKnown() {
         let o = Outside()
         let m = model(o, setupDone: false)
+        m.settings.providers.status = ProviderStatus.parse(ProvidersTests.status(rows: true, active: "openrouter"))
         var unknown = off
         unknown.stored?.keepAwake = nil
         m.take(unknown)
@@ -413,6 +415,7 @@ final class AppModelTests: XCTestCase {
     func testTheOutcomeOfSetupsMoveIsHeardAlsoWhenItIsOld() {
         let o = Outside()
         let m = model(o, setupDone: false)
+        m.settings.providers.status = ProviderStatus.parse(ProvidersTests.status(rows: true, active: "openrouter"))
         let terminal = terminalOwner()
         m.take(terminal)
         m.setup = .move(busy: false, problem: nil)
@@ -547,6 +550,7 @@ final class AppModelTests: XCTestCase {
         do {
             let o = Outside()
             let m = model(o, setupDone: false)
+            m.settings.providers.status = ProviderStatus.parse(ProvidersTests.status(rows: true, active: "openrouter"))
             m.take(terminalOwner())
             m.setup = .move(busy: false, problem: nil)
             o.answer = { isMove($0) ? .some(HostReply(code: "recorded", snapshot: refused)) : .some(HostReply(code: "ok")) }

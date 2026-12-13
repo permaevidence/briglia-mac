@@ -136,6 +136,88 @@ final class VMStoryTests: XCTestCase {
         }
     }
 
+    func testV8RequiresMountedKeyFieldAndChooserEvenWithReadySheets() throws {
+        VMStory.vmRouterKeyMounted = false
+        VMStory.vmRouterDefault = nil
+        defer {
+            VMStory.vmRouterKeyMounted = false
+            VMStory.vmRouterDefault = nil
+        }
+        let model = AppModel(outside: AppOutside())
+        func rendered(_ value: String) -> Bool { VMStory.holds("provider", value, on: model) }
+
+        model.setup = .provider(.key)
+        model.settings.providers.status = ProviderStatus.parse(ProvidersTests.status())
+        model.settings.providers.sheet = ProviderSheet(page: .openrouter, first: true)
+        XCTAssertTrue(VMStory.holds("provider", "ready", on: model))
+        XCTAssertFalse(rendered("routerKeyRendered"))
+        _ = try returnEvents(on: model.setup, providers: model.settings.providers) {
+            XCTAssertTrue(rendered("routerKeyRendered"))
+        }
+
+        // After the first save OpenRouter is already active, even before the chooser appears.
+        model.setup = .provider(.choose)
+        model.settings.providers.status = ProviderStatus.parse(ProvidersTests.status(rows: true, active: "openrouter"))
+        model.settings.providers.sheet = ProviderSheet(first: true)
+        XCTAssertTrue(VMStory.holds("provider", "ready", on: model))
+        XCTAssertFalse(rendered("chooserRendered"))
+        let events = try returnEvents(on: model.setup, providers: model.settings.providers) {
+            XCTAssertTrue(rendered("chooserRendered"))
+        }
+        XCTAssertEqual(events, [.provider(.choose(.openrouter))])
+    }
+
+    func testSavedRouterIsSelectedOnlyOnTheReadySetupChooser() throws {
+        VMStory.vmRouterDefault = nil
+        defer { VMStory.vmRouterDefault = nil }
+        XCTAssertTrue(VMStory.accepts("assert provider=routerSelected"))
+        XCTAssertFalse(VMStory.accepts("assert provider=routerSelected extra"))
+        let model = AppModel(outside: AppOutside())
+        func selected() -> Bool { VMStory.holds("provider", "routerSelected", on: model) }
+        model.settings.providers.status = ProviderStatus.parse(ProvidersTests.status(rows: true))
+        model.settings.providers.sheet = ProviderSheet(first: true)
+        XCTAssertFalse(selected())
+        model.setup = .provider(.choose)
+        XCTAssertFalse(VMStory.holds("provider", "chooserRendered", on: model))
+        XCTAssertFalse(selected())
+        // Same saved profile, same ready chooser, no default button.
+        VMStory.vmRouterDefault = false
+        XCTAssertTrue(VMStory.holds("provider", "chooserRendered", on: model))
+        XCTAssertTrue(VMStory.holds("provider", "ready", on: model))
+        XCTAssertFalse(selected())
+        VMStory.vmRouterDefault = nil
+        let events = try returnEvents(on: model.setup, providers: model.settings.providers) {
+            XCTAssertTrue(selected())
+        }
+        XCTAssertEqual(events, [.provider(.choose(.openrouter))])
+        VMStory.vmRouterDefault = true
+        model.settings.providers.stale = true
+        XCTAssertFalse(selected())
+        model.settings.providers.stale = false
+        model.settings.providers.status = ProviderStatus.parse(ProvidersTests.status())
+        XCTAssertFalse(selected())
+        model.settings.providers.status = ProviderStatus.parse(ProvidersTests.status(rows: true, active: "openrouter"))
+        XCTAssertFalse(selected())
+    }
+
+    func testReinstallRequiresTheSameNamedServerInSettings() {
+        let binding = "srv-0123abcd"
+        let carrier: [String: Any] = ["configured": true, "model": "vm-model", "endpoint": "http://127.0.0.1:47393/v1"]
+        func matches(_ id: String?, model: String = "vm-model") -> Bool {
+            var providers: [String: Any] = ["active": "local", "profiles": ["local": carrier]]
+            if let id {
+                providers["active_server"] = id
+                providers["servers"] = [["id": id, "model": model, "active": true, "keyed": false] as [String: Any]]
+            }
+            let status = ProviderStatus.parse(["ok": true, "providers": providers])
+            return VMStory.localActive(status, binding: binding)
+        }
+        XCTAssertTrue(matches(binding))
+        XCTAssertFalse(matches(nil))
+        XCTAssertFalse(matches("srv-ffffffff"))
+        XCTAssertFalse(matches(binding, model: "changed"))
+    }
+
     func testInstallAndProviderActionsRequireTheirScreens() {
         let model = AppModel(outside: AppOutside())
         XCTAssertFalse(VMStory.perform("vm install", on: model))

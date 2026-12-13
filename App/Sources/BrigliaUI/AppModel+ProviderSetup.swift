@@ -26,13 +26,22 @@ extension AppModel {
         return state
     }
 
-    func beginProviderSetup(choosing: Bool = false) {
-        if choosing { showProviderChoice() }
-        else {
-            setup = .provider(.key)
-            settings.providers.sheet = ProviderSheet(page: .openrouter, first: true)
+    func beginProviderSetup(choosing: Bool = false, reload: Bool = true) {
+        providerDecision = nil
+        providerSetupDeferred = false
+        if choosing {
+            if providerStepsUsed == .skipped { providerStepsUsed = .chooser }
+            showProviderChoice()
+        } else {
+            providerStepsUsed = .keyAndChooser
+            showProviderKey()
         }
-        loadProviders()
+        if reload { loadProviders() }
+    }
+
+    func showProviderKey() {
+        setup = .provider(.key)
+        settings.providers.sheet = ProviderSheet(page: .openrouter, first: true)
     }
 
     func showProviderChoice() {
@@ -57,14 +66,15 @@ extension AppModel {
 
     private func backFromProvider(_ step: SetupScreen.ProviderStep, sheet: ProviderSheet) {
         guard sheet.canGoBackInSetup else { return }
+        providerDecision = nil
         switch step {
-        case .key:
+        case .choose where providerStepsUsed == .keyAndChooser:
+            beginProviderSetup()
+        case .key, .choose:
             settings.providers.sheet = nil
             setup = permissionsScreen()
         case .skipWarning:
             setup = .provider(.key)
-        case .choose:
-            beginProviderSetup()
         case .details:
             if sheet.signIn.attempt != 0 { abandonSignIn() }
             if sheet.afterChatGPT {

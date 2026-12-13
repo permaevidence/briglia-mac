@@ -110,6 +110,8 @@ struct AppOutside {
     var installRetry: Double?
     /// How long the Installing screen shows "installed" before the next screen (tests make it short).
     var installAdvance: Double?
+    /// Delay before the second setup status read and, for automatic checks, the final timeout.
+    var providerCheckInterval: TimeInterval = 2
     /// `packs.setup` on the CLI this app's own install completed, and on nothing else (B2b round 1, finding 2): what the
     /// bound start found, and the child it started. Tests stand in, and see the release it is bound to.
     var startTools: (@Sendable (PlacedRelease) -> (outcome: PlacedStart, child: SetupChildHandle?))?
@@ -356,6 +358,50 @@ actor UpdateDesk {
 private extension Snapshot.AdoptionFacts {
     func sameInstallation(as other: Snapshot.AdoptionFacts?) -> Bool {
         executable == other?.executable && dataRoot == other?.dataRoot
+    }
+}
+
+private extension Snapshot {
+    var setupProviderConfigured: Bool? {
+        if let owner { return owner.mode == "setup" ? false : nil }
+        return stored?.providerConfigured
+    }
+}
+
+private extension ProviderStatus {
+    var hasSetupProvider: Bool { openRouter?.inUse == true || chatGPTInUse || activeServer != nil }
+}
+
+// Count independent facts in the order take() accepts them. A stopped CLI's
+// discovery can span many passes, even across a missing snapshot. The date
+// identifies that discovery, never the order of two replies.
+struct ProviderEvidence {
+    private var discovery: (starter: String?, storedAt: Date?, configured: Bool)?
+    private var ownerPoll: (starter: String?, pass: Int?, at: Int)?
+    private(set) var revision = 0
+    private(set) var lastLoss = 0
+    private(set) var positiveFallback = false
+
+    mutating func observe(_ snapshot: Snapshot?) {
+        guard let snapshot, let configured = snapshot.setupProviderConfigured else { return }
+        if snapshot.owner == nil {
+            let fact = (snapshot.starter, snapshot.storedAt, configured)
+            if let discovery, discovery == fact { return }
+            discovery = fact
+        } else {
+            // A live owner is polled on every pass, independently of the cache.
+            let poll = (snapshot.starter, snapshot.pass, snapshot.pass == nil ? snapshot.at : 0)
+            if let ownerPoll, ownerPoll == poll { return }
+            ownerPoll = poll
+        }
+        revision += 1
+        positiveFallback = configured
+        if !configured { lastLoss = revision }
+    }
+
+    mutating func read(_ status: ProviderStatus, after observation: Int) {
+        // A subsequent failure cannot revive a discovery the CLI contradicted.
+        if !status.hasSetupProvider, observation == revision { positiveFallback = false }
     }
 }
 
@@ -1145,7 +1191,10 @@ public final class AppModel: ObservableObject {
 
     /// Reopening setup alone does not unregister the background item.
     private func reopenSetup() {
-        if onboarding.setupCompleted { onboarding.registrationRequested = true }
+        if onboarding.setupCompleted {
+            onboarding.registrationRequested = true
+            resetProviderSetup()
+        }
         onboarding.setupCompleted = false
         save()
     }
@@ -1268,7 +1317,15 @@ public final class AppModel: ObservableObject {
             adoption.permissionsPassed = previous
             pendingAccessSave = adoption
         }
+        let lastLoss = providerEvidence.lastLoss
+        providerEvidence.observe(new)
         snapshot = new
+        if needsSetup, providerEvidence.lastLoss != lastLoss, currentProviderStatus?.hasSetupProvider == true {
+            settings.providers.stale = true
+            // The chooser needs an actionable list. Elsewhere recheck at the
+            // finish guard, so a lagging starter never forces a second setup.
+            if inProviderSetup { loadProviders() }
+        }
         refreshSettings()
         reactToView()
         checkAccessIfWanted()
@@ -2030,6 +2087,7 @@ public final class AppModel: ObservableObject {
         }
         leave = nil
         installedForSetup = false
+        resetProviderSetup()
         leaveNotSaved = false
         if onboarding.termsAccepted >= Onboarding.termsVersion { setup = .fullAccess(found: .looking, understood: false) }
         refreshSettings()
@@ -2447,8 +2505,7 @@ public final class AppModel: ObservableObject {
 
     // MARK: setup
 
-    // A completed journal alone can belong to an earlier, finished setup. Conversely,
-    // an install intent alone doesn't mean we placed the binary found on relaunch.
+    // Install identity only decides whether to retain the pending install record.
     private var installedForSetup = false
     private var setupBinary: String { CLIPaths.binFolder(home: home).appendingPathComponent(CLIPaths.binaryName).path }
 
@@ -2460,14 +2517,39 @@ public final class AppModel: ObservableObject {
         return identify(path) == .item(placed)
     }
 
-    public var setupSteps: Int { installedForSetup ? 7 : 5 }
+    enum ProviderSteps: Int { case skipped = 0, chooser = 1, keyAndChooser = 2 }
+    // Only pages actually offered as steps belong to the route. An unknown
+    // result can borrow the key page for Try again without adding either step.
+    var providerStepsUsed = ProviderSteps.skipped
+    var providerSetupDeferred = false
+    private(set) var providerCheck = 0
+    var providerEvidence = ProviderEvidence()
+    struct ProviderDecision {
+        let target: Snapshot.AdoptionFacts
+        let retrying: SetupScreen.ProviderStep?
+        let resume: ((AppModel) -> Void)?
+    }
+    var providerDecision: ProviderDecision?
+
+    private func resetProviderSetup() {
+        providerCheck += 1
+        providerDecision = nil
+        providerStepsUsed = .skipped
+        providerSetupDeferred = false
+    }
+
+    public var setupSteps: Int {
+        // Keep the key page's progress indicator while a first check is unknown.
+        if setup == .provider(.key), providerStepsUsed == .skipped { return 5 + ProviderSteps.keyAndChooser.rawValue }
+        return 5 + providerStepsUsed.rawValue
+    }
     public var setupStep: Int {
         switch setup {
         case .welcome: return 0
         case .fullAccess, .reinstall, .installing: return 1
-        case .permissions: return 2
+        case .permissions, .checkingProviders: return 2
         case .provider(.key), .provider(.skipWarning): return 3
-        case .provider: return 4
+        case .provider: return setupSteps - 3
         case .email, .move: return setupSteps - 2
         case .done: return setupSteps - 1
         }
@@ -2520,6 +2602,7 @@ public final class AppModel: ObservableObject {
     /// Every adoption attempt still on its way is given up (its answers do nothing).
     private func newAdoptAttempt() {
         adoptGeneration += 1
+        resetProviderSetup()
         adopting = false
         adoptedPath = nil
     }
@@ -3151,13 +3234,126 @@ public final class AppModel: ObservableObject {
     }
 
     private func afterPermissions() {
-        if installedForSetup, snapshot?.adoption?.executable == setupBinary { return beginProviderSetup() }
-        installedForSetup = false
-        if onboarding.providerSetupPending != nil { onboarding.providerSetupPending = nil; save() }
-        afterProviderSetup()
+        guard let target = snapshot?.adoption else { return }
+        if onboarding.providerSetupPending != nil, !installedForSetup || target.executable != setupBinary {
+            onboarding.providerSetupPending = nil
+            save()
+        }
+        checkProviders(for: target)
+    }
+
+    private func checkProviders(for target: Snapshot.AdoptionFacts, retrying step: SetupScreen.ProviderStep? = nil,
+                                resume: ((AppModel) -> Void)? = nil) {
+        providerCheck += 1
+        providerDecision = ProviderDecision(target: target, retrying: step, resume: resume)
+        providerSetupDeferred = false
+        settings.providers.sheet = nil
+        setup = .checkingProviders
+        loadProviders(retry: false)
+    }
+
+    private func stillAdopted(_ decision: ProviderDecision) -> Bool {
+        guard adoptionCounts, decision.target.sameInstallation(as: snapshot?.adoption) else {
+            providerDecision = nil
+            settings.providers.sheet = nil
+            setup = permissionsScreen()
+            return false
+        }
+        return true
+    }
+
+    enum ProviderRead {
+        case status(ProviderStatus, after: Int)
+        case overtaken, failed
+    }
+
+    // Every status command, including the second command of a bounded check,
+    // starts from the independent evidence available when it actually begins.
+    private func readProviderStatus(pin: CodePin?, then: @escaping (ProviderRead) -> Void) {
+        let observation = providerEvidence.revision
+        apply([:], operation: "status", limit: 30, pin: pin) { [weak self] reply in
+            guard let self else { return }
+            guard let status = reply.flatMap(ProviderStatus.parse) else { return then(.failed) }
+            if self.needsSetup, status.hasSetupProvider, observation < self.providerEvidence.lastLoss {
+                return then(.overtaken)
+            }
+            then(.status(status, after: observation))
+        }
+    }
+
+    // Both calls belong to one list read. The first valid answer wins, even after
+    // the retry starts. Neither process can publish anything once the check ends.
+    func readProviders(pin: CodePin?, then: @escaping (ProviderRead) -> Void) {
+        guard setup == .checkingProviders, let decision = providerDecision, pin == nil else {
+            return readProviderStatus(pin: pin, then: then)
+        }
+        let check = providerCheck
+        let seq = providerReadSeq
+        let current = { [weak self] () -> AppModel? in
+            guard let self, self.providerCheck == check, self.providerReadSeq == seq, self.setup == .checkingProviders else { return nil }
+            return self.stillAdopted(decision) ? self : nil
+        }
+        var retryStarted = false
+        var failures = 0
+        let answer: (ProviderRead) -> Void = { result in
+            guard current() != nil else { return }
+            if case .status = result { return then(result) }
+            if case .overtaken = result, !retryStarted { return then(.failed) }
+            failures += 1
+            if failures == 2 { then(.failed) }
+        }
+        readProviderStatus(pin: nil, then: answer)
+        DispatchQueue.main.asyncAfter(deadline: .now() + outside.providerCheckInterval) {
+            guard let model = current() else { return }
+            retryStarted = true
+            model.readProviderStatus(pin: nil, then: answer)
+            // Try again lets the commands reach their own limit. Two failures
+            // still return to recovery immediately, and either success wins.
+            guard decision.retrying == nil else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + model.outside.providerCheckInterval) {
+                if current() != nil { then(.failed) }
+            }
+        }
+    }
+
+    // A fresh list distinguishes a saved key from the main provider. The starter
+    // can lag a just-confirmed save, so use its facts only without a current list.
+    private var currentProviderStatus: ProviderStatus? {
+        let pane = settings.providers
+        return pane.stale || pane.readFailed ? nil : pane.status
+    }
+
+    private var hasSetupProvider: Bool {
+        currentProviderStatus?.hasSetupProvider ?? (providerEvidence.positiveFallback && snapshot?.setupProviderConfigured == true)
+    }
+
+    // The decision belongs to setup, not to the callback that started it.
+    // Earlier sign-in recovery can require a newer list before we may route.
+    func resolveProviderDecision() {
+        // A failed refresh of a real step offers the same recovery as a failed
+        // initial check. A later successful refresh can resolve either one.
+        if case .provider(let step) = setup, settings.providers.canRetrySetupCheck(step), let target = snapshot?.adoption {
+            providerDecision = ProviderDecision(target: target, retrying: step, resume: nil)
+            return
+        }
+        guard let decision = providerDecision,
+              setup == .checkingProviders || (inProviderSetup && currentProviderStatus != nil),
+              stillAdopted(decision) else { return }
+        if hasSetupProvider {
+            providerDecision = nil
+            if let resume = decision.resume, setup == .checkingProviders { return resume(self) }
+            return afterProviderSetup()
+        }
+        guard currentProviderStatus != nil else {
+            settings.providers.readFailed = true
+            if decision.retrying == .choose { return showProviderChoice() }
+            return showProviderKey()
+        }
+        beginProviderSetup(choosing: currentProviderStatus?.openRouter != nil, reload: false)
     }
 
     func afterProviderSetup() {
+        providerDecision = nil
         if inProviderSetup { settings.providers.sheet = nil }
         // The step is offered when it is known that no key is saved. Unknown is not "none": the step is
         // then left for later (Settings has the same row), and it is not marked as seen.
@@ -3172,6 +3368,7 @@ public final class AppModel: ObservableObject {
     private func afterEmail(seen: Bool = true) {
         if seen { onboarding.emailStepSeen = true; save() }
         if let owner = snapshot?.owner, snapshot?.ownerIsOwnChild == false, owner.ownerKind != "supervised" {
+            guard readyToFinishSetup(resume: { $0.afterEmail(seen: false) }) else { return }
             setup = .move(busy: owner.taskActive, problem: nil)
             return
         }
@@ -3185,7 +3382,21 @@ public final class AppModel: ObservableObject {
         return snapshot?.view == "starting" ? "moving" : "off"
     }
 
+    // Recheck the same condition on entry and on every action that leaves setup.
+    private func readyToFinishSetup(resume: @escaping (AppModel) -> Void) -> Bool {
+        guard providerSetupDeferred || hasSetupProvider else {
+            if currentProviderStatus == nil, adoptionCounts, let target = snapshot?.adoption {
+                checkProviders(for: target, resume: resume)
+            } else {
+                beginProviderSetup(choosing: currentProviderStatus?.openRouter != nil)
+            }
+            return false
+        }
+        return true
+    }
+
     private func finishScreen() {
+        guard readyToFinishSetup(resume: { $0.finishScreen() }) else { return }
         setup = .done(.init(state: doneState(), keepAwake: setupKeepAwake, laptop: laptop, noChannel: knownWithoutChannel()))
     }
 
@@ -3248,6 +3459,10 @@ public final class AppModel: ObservableObject {
             recordPermissions(p.access == .full ? "full" : "partial")
         case (.provider(let event), .provider):
             provider(event)
+        case (.tryAgain, .provider(let step)):
+            guard settings.providers.canRetrySetupCheck(step), providerInFlight.isEmpty else { return }
+            guard adoptionCounts, let target = snapshot?.adoption else { setup = permissionsScreen(); return }
+            checkProviders(for: target, retrying: step)
         case (.back, .provider):
             provider(.back)
         case (.reselectProvider, .provider(.details)):
@@ -3259,9 +3474,11 @@ public final class AppModel: ObservableObject {
             // If the record became readable, return to normal reconciliation.
             // Otherwise leave it intact and keep all changes blocked in Settings.
             guard ProviderRequestsFile.read(providerRequestsFile) == nil else { return provider(.refresh) }
+            providerSetupDeferred = true
             afterProviderSetup()
         case (.skipOpenRouter, .provider(.key)):
-            guard let sheet = settings.providers.sheet, !sheet.busy, sheet.pendingRequest == nil,
+            guard !settings.providers.canRetrySetupCheck(.key),
+                  let sheet = settings.providers.sheet, !sheet.busy, sheet.pendingRequest == nil,
                   !sheet.saved, !sheet.ended else { return }
             setup = .provider(.skipWarning)
         case (.next, .provider(.skipWarning)):
@@ -3337,7 +3554,7 @@ public final class AppModel: ObservableObject {
         case (.back, .email(let e)):
             guard e.status != "saving" else { return }
             mailEdit += 1
-            if installedForSetup { return beginProviderSetup(choosing: true) }
+            if providerStepsUsed != .skipped { return beginProviderSetup(choosing: true) }
             setup = permissionsScreen()
         case (.moveNow, .move), (.moveWhenIdle, .move):
             guard let instance = snapshot?.owner?.instanceID else { return afterEmail() }
@@ -3372,28 +3589,27 @@ public final class AppModel: ObservableObject {
             }
         case (.notNow, .move):
             finishScreen()
-        case (.finish, .done):
-            completeSetup()
-        case (.openFullSettings, .done):
-            // "One step left" (no working channel): setup ends, and Briglia's own settings open, where Telegram is connected.
-            if completeSetup() { openFullSettings() }
-        case (.pair, .done):
-            // "One step left": setup ends, and the pairing window opens.
-            if completeSetup() { pairingWanted = true }
+        case (.finish, .done), (.openFullSettings, .done), (.pair, .done):
+            completeSetup(event)
         default:
             break
         }
     }
 
     /// Setup is complete only for an install the starter has adopted, with its permissions decision stored.
-    @discardableResult
-    private func completeSetup() -> Bool {
-        guard adoptionCounts, let adoption = snapshot?.adoption, adoption.permissionsPassed != nil else { setup = permissionsScreen(); return false }
+    private func completeSetup(_ action: SetupEvent) {
+        guard adoptionCounts, let adoption = snapshot?.adoption, adoption.permissionsPassed != nil else { setup = permissionsScreen(); return }
+        guard readyToFinishSetup(resume: { model in
+            model.finishScreen()
+            model.setup(action)
+        }) else { return }
         installedForSetup = false
+        providerSetupDeferred = false
         onboarding.providerSetupPending = nil
         onboarding.setupCompleted = true; save()
         updateSetupAssertion()
-        return true
+        if action == .openFullSettings { openFullSettings() }
+        if action == .pair { pairingWanted = true }
     }
 
     /// The permissions decision is stored by the starter, for an adopted install; the next step follows only then.

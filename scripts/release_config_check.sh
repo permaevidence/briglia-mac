@@ -52,12 +52,14 @@ LAB_TEXT=("com.permaevidence.briglia.mac.lab" "BRIGLIA_MAC_LAB_ROOT" ".cache/bri
 LAB_CODE=("labProbe" "labRoot")
 DRIVER_TEXT=("--lab-unregister")
 DRIVER_CODE=("LabScript")
-VM_CODE=("VMStory" "VMRun" "vmCheckAttempt" "vmCheckedNotice" "vmPublishedSerial" "vmRecoveryNoticeIsClean")
+VM_CODE=("VMStory" "VMRun" "vmCheckAttempt" "vmCheckedNotice" "vmPublishedSerial" "vmRecoveryNoticeIsClean"
+         "vmSetupTrace" "vmRouterKeyMounted" "vmRouterDefault" "localActive")
 # These strings are unique to the driver. Shared UI terms like "install" are
 # forbidden only in command form. Short literals can disappear into immediates.
 STORY_TEXT=("LabScript" "--lab-script" "--lab-out" "--lab-status" "--lab-unregister"
             "showUpdateNotice" "routerFile" "serverFile" "telegramFile"
             "providerAdd" "providerClose" "serverSave" "routerSave" "voiceKey"
+            "routerKeyRendered" "chooserRendered" "routerSelected" "localActive" "routerActive" "vmLocalBinding"
             "interruptChild" "pasteCallback" "iphoneContinue" "simulateScan" "pairedDone"
             "pairing-consent"
             "telegramBegin" "telegramStart" "telegramAccept" "telegramReject"
@@ -104,7 +106,8 @@ command = re.compile(rb"|".join((
     rb"|offer=[0-9]+\.[0-9]+\.[0-9]+"
     rb"|found=(?:install|installed|resume)|reinstall=(?:broken|copied|interference)"
     rb"|install=(?:interrupted|installed)|packs=ready|leave=done|media=openrouter"
-    rb"|provider=(?:ready|saved|router|models|voice)"
+    rb"|provider=(?:ready|saved|router|models|voice|routerKeyRendered|chooserRendered|routerSelected|localActive|routerActive)"
+    rb"|setup=(?:openrouter-key|provider-choice)"
     rb"|pairing=(?:choose|consent|starting|code|ended|paired|intro|preparing|token|waiting"
     rb"|candidate|saving|notFinished|failed|closed)"
     rb"|action=(?:installUpdate|leaveQuit|stopUsingApp)|failure=proof_[abc]"

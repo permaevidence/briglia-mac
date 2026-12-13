@@ -22,6 +22,24 @@ final class DriverLabTests: LabCase {
         XCTAssertEqual(lab.tick().view, "off")
     }
 
+    func testStoredFactsKeepTheirReadTimeAcrossPassesUntilRediscovery() throws {
+        lab.adopt()
+        let first = lab.tick()
+        let readAt = try XCTUnwrap(first.storedAt)
+        let cached = lab.tick()
+        XCTAssertNotEqual(cached.pass, first.pass)
+        XCTAssertEqual(cached.stored, first.stored)
+        XCTAssertEqual(cached.storedAt, readAt)
+
+        let adoption = try XCTUnwrap(lab.adoption)
+        let driver = lab.driver
+        driver.queue.sync { _ = driver.discover(adoption, fresh: true) }
+        let refreshed = lab.tick()
+        XCTAssertNotEqual(try XCTUnwrap(refreshed.storedAt), readAt)
+        let reply = HostReply(code: "ok", snapshot: refreshed)
+        XCTAssertEqual(HostXPCCodec.decodeReply(HostXPCCodec.encode(reply))?.snapshot?.storedAt, refreshed.storedAt)
+    }
+
     func testOnThenOff() {
         let running = on()
         XCTAssertTrue(running.ownerIsOwnChild)

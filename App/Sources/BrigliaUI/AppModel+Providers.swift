@@ -20,23 +20,31 @@ extension AppModel {
     /// read is made again, once); one that a later read overtook is not used either; a failed read leaves the list shown
     /// but not actionable.
     func loadProviders(pin: CodePin? = nil, retry: Bool = true, askUncertain: Bool = true, then: ((Bool) -> Void)? = nil) {
+        let attempt = providerCheck
         let changesBefore = providerChanges
         providerReadSeq += 1
         let seq = providerReadSeq
         settings.providers.stale = true
-        apply([:], operation: "status", limit: 30, pin: pin) { [weak self] reply in
-            guard let self else { return }
+        readProviders(pin: pin) { [weak self] result in
+            // Even a read started on a previous setup sheet must not update this attempt.
+            guard let self, self.providerCheck == attempt else { return }
             if self.providerChanges != changesBefore {
                 // A change was sent or settled while this read ran: its list may be older than the change.
                 if retry { return self.loadProviders(pin: pin, retry: false, askUncertain: askUncertain, then: then) }
+                if seq == self.providerReadSeq { self.resolveProviderDecision() }
                 return then?(false) ?? ()
             }
             guard seq > self.providerReadApplied else {
                 // A later read already answered: its list stands (a read learning a CLI's code is not that read).
                 return then?(pin == nil && !self.settings.providers.stale && !self.settings.providers.readFailed) ?? ()
             }
+            // Replace a list invalidated by discovery unless a newer read is already doing so.
+            if case .overtaken = result, retry, seq == self.providerReadSeq {
+                return self.loadProviders(pin: pin, retry: false, askUncertain: askUncertain, then: then)
+            }
             var fresh = false
-            if let reply, let parsed = ProviderStatus.parse(reply) {
+            if case .status(let parsed, let observation) = result {
+                self.providerEvidence.read(parsed, after: observation)
                 self.providerReadApplied = seq
                 self.settings.providers.status = parsed
                 self.settings.providers.readFailed = false
@@ -53,7 +61,9 @@ extension AppModel {
             self.settings.providers.canRestart = self.snapshot?.ownerIsOwnChild == true
             self.lookAtEarlierSignIn(fresh: fresh, seq: seq)
             self.showOpenRequests()
-            self.reconcileOpenRequests(askUncertain: askUncertain)
+            // Setup first needs to choose the sheet that can receive a recovered save.
+            if seq == self.providerReadSeq { self.resolveProviderDecision() }
+            if self.setup != .checkingProviders { self.reconcileOpenRequests(askUncertain: askUncertain) }
             // A synchronous recovery above may itself have installed a newer list. Only this read belongs to its pin.
             then?(fresh && (pin == nil || self.providerReadApplied == seq))
         }

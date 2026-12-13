@@ -30,11 +30,14 @@ final class SetupWindowTests: XCTestCase {
         XCTAssertEqual(tall.height, 668)
         XCTAssertEqual(SetupWindowFrame.frame(size: visible.size, visible: visible), visible)
     }
+}
 
+extension XCTestCase {
     /// Ask AppKit to resolve Return against the hosted page's shortcuts. Sending keyDown
     /// to the focused page instead could exercise only its onKeyPress fallback.
     @MainActor
-    private func returnEvents(on page: SetupScreen, providers: ProvidersPane = .init()) throws -> [SetupEvent] {
+    func returnEvents(on page: SetupScreen, providers: ProvidersPane = .init(),
+                      beforeReturn: () -> Void = {}) throws -> [SetupEvent] {
         _ = NSApplication.shared
         var events: [SetupEvent] = []
         let view = SetupView(screen: page, step: 0, steps: 5, lang: .en, providers: providers) { events.append($0) }
@@ -50,6 +53,7 @@ final class SetupWindowTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         events.removeAll()
+        beforeReturn()
         let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
                                                 timestamp: ProcessInfo.processInfo.systemUptime,
                                                 windowNumber: window.windowNumber, context: nil,
@@ -59,7 +63,9 @@ final class SetupWindowTests: XCTestCase {
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         return events
     }
+}
 
+extension SetupWindowTests {
     @MainActor
     func testEachPagesPrimaryButtonUsesReturn() throws {
         let install = SetupScreen.Found.install(toolsBytes: 1, freeBytes: nil)

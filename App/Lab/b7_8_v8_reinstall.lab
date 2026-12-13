@@ -1,0 +1,8 @@
+wait 60 row=15
+wait 60 adopted=yes
+shot off
+settings open
+settings providers
+wait 45 provider=localActive
+shot settings-provider
+quit

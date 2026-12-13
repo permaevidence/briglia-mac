@@ -275,6 +275,7 @@ public final class Driver: @unchecked Sendable {
         var obs: Observations
         var owner: OwnerStatus?
         var stored: Discovered?
+        var storedAt: Date?
     }
 
     /// The next pass's number, taken as its observation begins.
@@ -352,8 +353,9 @@ public final class Driver: @unchecked Sendable {
             if let supervisor = fresh?.supervisor { obs.supervisor = supervisor } else { obs.supervisorNotKnown = true }
             stored = fresh ?? discovered?.value          // the window may show an older one
         }
+        let storedAt = stored == nil ? nil : discovered?.at
         afterLook?()
-        return Seen(pass: pass, records: records, obs: obs, owner: owner, stored: stored)
+        return Seen(pass: pass, records: records, obs: obs, owner: owner, stored: stored, storedAt: storedAt)
     }
 
     func makeFresh(_ adoption: Adoption?) -> Fresh {
@@ -461,6 +463,7 @@ public final class Driver: @unchecked Sendable {
         s.leaseHeld = seen.obs.leaseHeld
         s.leaseLabel = seen.obs.leaseLabel
         s.stored = seen.stored
+        s.storedAt = seen.storedAt
         let folders = JSONFile.read(ToolFolders.self, at: config.paths.toolFolders).value
         s.toolFolders = folders
         s.toolFoldersChanged = folders?.changed() ?? false

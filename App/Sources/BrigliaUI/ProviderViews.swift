@@ -179,6 +179,18 @@ struct ProviderSheetView: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
         .keyboardShortcut(selected && !disabled ? .defaultAction : nil)
         .disabled(disabled)
+        #if DRIVER
+        // Observe the actual button values when SwiftUI mounts the chooser.
+        .onChange(of: selected && !disabled, initial: true) { _, isDefault in
+            if setupStep == .choose && page == .openrouter {
+                // A later refresh cannot repair an initially absent default.
+                VMStory.vmRouterDefault = (VMStory.vmRouterDefault ?? true) && isDefault
+            }
+        }
+        .onDisappear {
+            if setupStep == .choose && page == .openrouter { VMStory.vmRouterDefault = nil }
+        }
+        #endif
     }
 
     @ViewBuilder private var choose: some View {
@@ -332,7 +344,11 @@ struct ProviderSheetView: View {
             }
             .padding(.top, 12)
             field(l("Paste the key", "Incolla la chiave"), sheet.key, secure: true) { .key($0) }.padding(.top, 10)
-            if !sheet.replacing {
+                #if DRIVER
+                .onAppear { if setupStep == .key { VMStory.vmRouterKeyMounted = true } }
+                .onDisappear { if setupStep == .key { VMStory.vmRouterKeyMounted = false } }
+                #endif
+            if !sheet.replacing, setupStep != .key || status != nil {
                 Picker(l("Model", "Modello"), selection: Binding(get: { sheet.model ?? status?.setupDefault?.model }, set: { send(.model($0)) })) {
                     if let model = status?.setupDefault?.model { Text(model).tag(Optional(model)) }
                     Text(l("Another model…", "Un altro modello…")).tag(Optional(ProviderSheet.otherModelTag))
@@ -355,7 +371,7 @@ struct ProviderSheetView: View {
                     Button(l("Check again", "Controlla di nuovo")) { send(.checkSaved) }.buttonStyle(Pill()).disabled(sheet.busy).keyboardShortcut(.defaultAction)
                 } else if formEnded {
                     Button(l("Done", "Fine")) { send(.close) }.buttonStyle(Pill()).keyboardShortcut(.defaultAction)
-                } else {
+                } else if setupStep != .key || status != nil {
                     Button(l("Check and save", "Verifica e salva")) { send(.saveOpenRouter) }.buttonStyle(Pill())
                         .disabled(sheet.busy || sheet.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                   || (!sheet.replacing && (sheet.model == ProviderSheet.otherModelTag ? sheet.chosenModel == nil : (sheet.chosenModel == nil && status?.setupDefault == nil))))

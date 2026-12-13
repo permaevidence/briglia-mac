@@ -6,13 +6,17 @@ import HostKit
 /// The VM vocabulary is deliberately closed. Never echo a rejected line or file contents.
 @MainActor
 public enum VMStory {
+    static var vmRouterKeyMounted = false
+    // nil until the setup choice appears. A rendered false must fail immediately.
+    static var vmRouterDefault: Bool?
+
     public static func accepts(_ line: String) -> Bool {
         let words = line.split(separator: " ").map(String.init)
         guard let command = words.first, words.joined(separator: " ") == line else { return false }
         let name = words.dropFirst().first ?? ""
         switch command {
         case "quit": return words.count == 1
-        case "assert": return words == ["assert", "updateDisplay=clean"]
+        case "assert": return words == ["assert", "updateDisplay=clean"] || words == ["assert", "provider=routerSelected"]
         case "wait": return words.count == 3 && seconds(name) && words[2].contains("=")
         case "sleep": return words.count == 2 && seconds(name)
         case "shot": return words.count == 2 && LabPaths.plainName(name)
@@ -249,6 +253,12 @@ public enum VMStory {
         return WindowModel.face(WindowInput(snapshot: snapshot), lang: model.lang).row == "15"
     }
 
+    static func localActive(_ status: ProviderStatus?, binding: String) -> Bool {
+        guard let status, status.active == "local", !status.serversDamaged, status.count == 1,
+              let row = status.activeServer else { return false }
+        return row.id == "server:" + binding && row.model == "vm-model"
+    }
+
     public static func holds(_ field: String, _ value: String, on model: AppModel) -> Bool {
         guard !model.placing else { return false }
         let pane = model.settings.providers
@@ -275,6 +285,19 @@ public enum VMStory {
         case "provider":
             switch value {
             case "ready": return !model.providerChangeBlocked
+            case "routerKeyRendered":
+                return vmRouterKeyMounted && model.needsSetup && model.setup == .provider(.key) &&
+                    sheet?.page == .openrouter && sheet?.key.isEmpty == true
+            case "chooserRendered":
+                return vmRouterDefault != nil && model.needsSetup && model.setup == .provider(.choose) && sheet?.page == .choose
+            case "routerSelected":
+                guard vmRouterDefault == true, model.needsSetup, model.setup == .provider(.choose), let sheet, sheet.page == .choose,
+                      sheet.key.isEmpty, !sheet.busy, sheet.pendingRequest == nil, !sheet.ended else { return false }
+                return !model.providerChangeBlocked && !pane.readFailed && pane.status?.openRouter?.inUse == false
+            case "localActive":
+                guard let id = input(VMRun.root.appendingPathComponent("vmLocalBinding").path) else { return false }
+                return !model.needsSetup && model.settings.pane == .providers && !model.providerChangeBlocked &&
+                    !pane.readFailed && sheet == nil && localActive(pane.status, binding: id)
             case "routerActive": return !model.providerChangeBlocked && sheet == nil && pane.status?.openRouter?.inUse == true
             case "saved": return sheet?.saved == true && sheet?.readBack == "done"
             case "router": return sheet?.saved == true && sheet?.readBack == "done" &&
