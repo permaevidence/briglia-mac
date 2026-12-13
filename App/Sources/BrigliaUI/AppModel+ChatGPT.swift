@@ -354,8 +354,12 @@ extension AppModel {
     }
 
     private func stopUnrecorded(_ session: SignInSession, _ attempt: Int) {
+        updateSignIn(attempt) { s in
+            s.phase = "ended"; s.state = "unknown"; s.outcome = "not_recorded"
+            s.awaitingChild = false
+            s.stoppingUnrecordedChild = true
+        }
         session.cancel()
-        updateSignIn(attempt) { s in s.phase = "ended"; s.state = "unknown"; s.outcome = "not_recorded"; s.awaitingChild = false }
     }
 
     /// The child has ended, with its final object (or none). Its session goes, and its record, only if that record is
@@ -366,6 +370,9 @@ extension AppModel {
             signInSession = nil
             signInSessionAttempt = 0
             signInChildRecord = nil
+            if settings.providers.sheet?.signIn.stoppingUnrecordedChild == true {
+                updateSignIn(attempt) { $0.stoppingUnrecordedChild = false }
+            }
         }
         // A running Briglia took the request meanwhile (it started between the app's two requests): the child only
         // forwarded it, and that attempt is the running Briglia's (round 1, note).
@@ -609,6 +616,11 @@ extension AppModel {
     func lookAtEarlierSignIn(fresh: Bool, seq: Int) {
         lookAtEarlierChild(fresh: fresh, seq: seq)
         lookAtEarlierDaemonAttempt()
+        // A failed write or read-back can still leave a record that blocks another attempt.
+        if inProviderSetup, signInSession == nil, let sheet = settings.providers.sheet, sheet.signIn.phase == "ended",
+           sheet.signIn.outcome == "not_recorded" || sheet.status == "earlier_sign_in" {
+            settings.providers.sheet?.status = earlierChildMayRun() ? "earlier_sign_in" : nil
+        }
         guard fresh else { return }
         let signedIn = chatgptSignedIn
         // An ending nobody was shown: said from this read, begun after it (round 2, finding 3).

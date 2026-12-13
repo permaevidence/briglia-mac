@@ -379,6 +379,71 @@ extension ChatGPTTests {
         XCTAssertEqual(fake2.session?.cancelled, 1)
     }
 
+    func testSetupWaitsForAnUnrecordedChildToEndBeforeOfferingSignInAgain() throws {
+        for cannotWrite in [false, true] {
+            let fake = Fake()
+            childStart(fake)
+            let m = model(fake)
+            m.beginProviderSetup(choosing: true)
+            m.setup(.provider(.choose(.chatgpt)))
+            m.setup(.provider(.signIn))
+            let authorize = try XCTUnwrap(fake.authorize)
+            let ended = try XCTUnwrap(fake.ended)
+            let url = URL(string: "https://auth.openai.com/e")!
+            if cannotWrite {
+                XCTAssertEqual(chmod(folder.path, 0o500), 0)
+                defer { chmod(folder.path, 0o700) }
+                authorize(url, 1_900_000_000)
+            } else {
+                fake.session?.seen = nil
+                authorize(url, 1_900_000_000)
+            }
+            XCTAssertTrue(fake.opened.isEmpty)
+            XCTAssertEqual(fake.session?.cancelled, 1)
+            let s = try XCTUnwrap(m.settings.providers.sheet?.signIn)
+            XCTAssertEqual(s.phase, "ended")
+            XCTAssertEqual(s.outcome, "not_recorded")
+            XCTAssertEqual(m.settings.providers.sheet?.busy, false, "Done stays available")
+            XCTAssertFalse(m.settings.providers.needsProviderCheck)
+            XCTAssertNil(m.settings.providers.setupSignInRetry)
+            for lang in [Lang.en, .it] {
+                let waiting = try XCTUnwrap(SignIn.sentence(state: s.state, outcome: s.outcome, l: L(lang),
+                                                           inSetup: true, childEnding: s.stoppingUnrecordedChild))
+                XCTAssertFalse(waiting.again)
+                XCTAssertTrue(waiting.text.contains(lang == .en ? "Wait" : "Attendi"))
+                XCTAssertTrue(waiting.text.contains(lang == .en ? "Done" : "Fine"))
+            }
+            m.setup(.provider(.signIn))
+            XCTAssertEqual(fake.subscription("siwc_start").count, 1)
+            XCTAssertEqual(fake.sessions.count, 1)
+
+            fake.holdReads = true
+            ended(["state": "cancelled", "outcome": "cancelled"])
+            XCTAssertEqual(m.settings.providers.sheet?.signIn.outcome, "not_recorded")
+            XCTAssertEqual(m.settings.providers.setupSignInRetry, .refresh)
+            let read = try XCTUnwrap(fake.heldReads.popLast())
+            // Even after the callback, a record that cannot be read must still block another start.
+            if cannotWrite { try Data("{not json".utf8).write(to: recordFile) }
+            read(fake.status)
+            if cannotWrite {
+                XCTAssertFalse(m.settings.providers.needsProviderCheck)
+                XCTAssertEqual(m.settings.providers.setupSignInRetry, .refresh)
+                try FileManager.default.removeItem(at: recordFile)
+                fake.holdReads = false
+                m.setup(.provider(try XCTUnwrap(m.settings.providers.setupSignInRetry)))
+            }
+            let retry = try XCTUnwrap(m.settings.providers.setupSignInRetry)
+            XCTAssertEqual(retry, .signIn)
+            let stopped = try XCTUnwrap(m.settings.providers.sheet?.signIn)
+            XCTAssertEqual(SignIn.sentence(state: stopped.state, outcome: stopped.outcome, l: L(.en),
+                                           inSetup: true, childEnding: stopped.stoppingUnrecordedChild)?.again, true)
+            m.setup(.provider(retry))
+            XCTAssertEqual(fake.subscription("siwc_start").count, 2)
+            XCTAssertEqual(fake.sessions.count, 2)
+            XCTAssertNotEqual(m.settings.providers.sheet?.signIn.attempt, s.attempt)
+        }
+    }
+
     func testASavedSignInIsSentToTheFullSettingsAndTheKeysWordsWaitForTheRead() {
         XCTAssertTrue(SignIn.sentence(state: "done", outcome: "saved", l: L(.en))?.text.contains("open the full settings") == true)
         XCTAssertFalse(SignIn.sentence(state: "cancelled", outcome: "saved", l: L(.en))?.text.contains("Click ChatGPT") == true)

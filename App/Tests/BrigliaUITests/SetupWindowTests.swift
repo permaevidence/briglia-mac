@@ -34,10 +34,10 @@ final class SetupWindowTests: XCTestCase {
     /// Ask AppKit to resolve Return against the hosted page's shortcuts. Sending keyDown
     /// to the focused page instead could exercise only its onKeyPress fallback.
     @MainActor
-    private func returnEvents(on page: SetupScreen) throws -> [SetupEvent] {
+    private func returnEvents(on page: SetupScreen, providers: ProvidersPane = .init()) throws -> [SetupEvent] {
         _ = NSApplication.shared
         var events: [SetupEvent] = []
-        let view = SetupView(screen: page, step: 0, steps: 5, lang: .en) { events.append($0) }
+        let view = SetupView(screen: page, step: 0, steps: 5, lang: .en, providers: providers) { events.append($0) }
         let host = NSHostingView(rootView: view)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: Theme.setupSize),
                               styleMask: [.titled], backing: .buffered, defer: false)
@@ -71,6 +71,7 @@ final class SetupWindowTests: XCTestCase {
             (.fullAccess(found: install, understood: true), .install),
             (.fullAccess(found: .resume(), understood: true), .install),
             (.permissions(permissions), .next),
+            (.provider(.skipWarning), .next),
             (.email(.init()), .emailSkip),
             (.email(.init(entering: true, key: "abcdefgh")), .emailSave),
             (.email(.init(entering: true, status: "saved_unchecked")), .emailSkip),
@@ -85,6 +86,58 @@ final class SetupWindowTests: XCTestCase {
         for (page, event) in pages {
             XCTAssertEqual(try returnEvents(on: page), [event], page.name)
         }
+    }
+
+    @MainActor
+    func testReturnInProviderSetupUsesTheVisiblePrimaryOnly() throws {
+        var pane = ProvidersPane()
+        pane.status = ProviderStatus.parse(ProvidersTests.status())
+        pane.sheet = ProviderSheet(page: .openrouter, first: true)
+        XCTAssertEqual(try returnEvents(on: .provider(.key), providers: pane), [])
+        pane.sheet?.key = "fixture"
+        XCTAssertEqual(try returnEvents(on: .provider(.key), providers: pane), [.provider(.saveOpenRouter)])
+        pane.sheet?.status = "checking"
+        XCTAssertEqual(try returnEvents(on: .provider(.key), providers: pane), [])
+        pane.sheet = ProviderSheet(first: true)
+        XCTAssertEqual(try returnEvents(on: .provider(.choose), providers: pane), [])
+        pane.status = ProviderStatus.parse(ProvidersTests.status(rows: true, active: "openrouter"))
+        XCTAssertEqual(try returnEvents(on: .provider(.choose), providers: pane), [.provider(.choose(.openrouter))])
+        pane.sheet?.page = .chatgpt
+        XCTAssertEqual(try returnEvents(on: .provider(.details), providers: pane), [.provider(.signIn)])
+        pane.sheet?.signIn.attempt = 1
+        pane.sheet?.signIn.owner = .daemon
+        pane.sheet?.signIn.phase = "waiting"
+        pane.sheet?.signIn.late = true
+        XCTAssertEqual(try returnEvents(on: .provider(.details), providers: pane), [])
+        pane.sheet?.signIn.paste = "https://example.invalid/callback"
+        XCTAssertEqual(try returnEvents(on: .provider(.details), providers: pane), [.provider(.sendPaste)])
+        pane.sheet?.signIn.phase = "finishing"
+        XCTAssertEqual(try returnEvents(on: .provider(.details), providers: pane), [])
+    }
+
+    @MainActor
+    func testReturnRetriesAnUnreadableProviderJournalInsteadOfDeferringSetup() throws {
+        var pane = ProvidersPane()
+        pane.status = ProviderStatus.parse(ProvidersTests.status())
+        pane.sheet = ProviderSheet(page: .openrouter, first: true)
+        pane.journalUnreadable = true
+        pane.open = true
+        XCTAssertEqual(try returnEvents(on: .provider(.key), providers: pane), [.provider(.refresh)])
+    }
+
+    @MainActor
+    func testReturnWaitsForTheOptionalSetupKeyReadBack() throws {
+        var pane = ProvidersPane()
+        pane.status = ProviderStatus.parse(ChatGPTTests.status(chatgpt: true, openrouter: true))
+        pane.sheet = ProviderSheet(page: .openrouter)
+        pane.sheet?.afterChatGPT = true
+        pane.sheet?.saved = true
+        pane.sheet?.savedFor = "fixture"
+        XCTAssertEqual(try returnEvents(on: .provider(.details), providers: pane), [])
+        pane.sheet?.readBack = "failed"
+        XCTAssertEqual(try returnEvents(on: .provider(.details), providers: pane), [.provider(.refresh)])
+        pane.sheet?.readBack = "done"
+        XCTAssertEqual(try returnEvents(on: .provider(.details), providers: pane), [.provider(.close)])
     }
 
     @MainActor

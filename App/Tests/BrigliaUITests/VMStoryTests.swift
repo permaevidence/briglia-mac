@@ -19,10 +19,18 @@ final class VMStoryTests: XCTestCase {
                 .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("#") }
             XCTAssertTrue(lines.contains { $0.hasPrefix("shot ") }, file.lastPathComponent)
             if file.lastPathComponent == "b7_5_v1_01_scratch.lab" {
+                let permissions = try XCTUnwrap(lines.firstIndex(of: "setup lessAccessConfirmed"))
+                XCTAssertEqual(Array(lines[permissions...].prefix(10)), [
+                    "setup lessAccessConfirmed", "wait 45 setup=openrouter-key", "wait 45 provider=ready", "shot openrouter-key",
+                    "vm routerFile /Users/bri/vmapp/private/router", "vm routerSave", "wait 150 setup=provider-choice",
+                    "shot provider-choice", "vm openrouter", "wait 45 setup=email",
+                ])
+                XCTAssertEqual(lines.filter { $0 == "vm routerSave" }.count, 1)
                 let ready = try XCTUnwrap(lines.firstIndex(of: "wait 900 packs=ready"))
-                XCTAssertEqual(Array(lines[ready...].prefix(8)), [
+                XCTAssertEqual(Array(lines[ready...].prefix(10)), [
                     "wait 900 packs=ready", "shot done", "settings open", "settings general", "wait 60 updateCheck=ready",
                     "vm checkForUpdates", "wait 75 notice=up_to_date", "settings providers",
+                    "wait 45 provider=routerActive", "shot settings-provider",
                 ])
             }
             if file.lastPathComponent == "b7_1_v4a_05_recover.lab" {

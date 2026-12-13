@@ -31,13 +31,15 @@ public struct ProviderSheet: Equatable, Sendable {
     public var savedFor: String?
     /// A save whose reply never came: its id, asked about by [Check again]; Save stays off meanwhile.
     public var pendingRequest: String?
+    /// An earlier setup save this initial key form is reconciling after a relaunch.
+    var recoveringRequest: String?
     /// Briglia could not confirm whether this sheet's save was made: the form is over for the rest of its life (only
     /// Done), whatever is typed into it afterwards (round 2, finding 2).
     public var ended: Bool = false
     /// The OpenRouter key added after Sign in with ChatGPT (§21.5.2a): saved without becoming the one in use.
     public var afterChatGPT: Bool = false
     /// After that save, from the read that follows it (B3b round 1, note): `readBack` nil while it runs, `done` or
-    /// `failed`; then where voice and images go (`openai`, `openrouter`, or nil) and whether ChatGPT is the one in use.
+    /// `failed`, or in setup `conflict` for a settled save with different settings.
     public var readBack: String?
     public var mediaVia: String?
     public var chatgptInUse: Bool?
@@ -48,6 +50,10 @@ public struct ProviderSheet: Equatable, Sendable {
         status == "checking" || status == "saving" || status == "looking"
             || ["starting", "finishing", "cancelling"].contains(signIn.phase ?? "")
     }
+    var needsSetupReadBack: Bool { saved && page != .server && readBack != "done" }
+    var canRetryReadBack: Bool { readBack == "failed" || readBack == "conflict" }
+    // The voice and images offer (including Skip) belongs only to an unsubmitted form.
+    var canGoBackInSetup: Bool { !busy && pendingRequest == nil && !(afterChatGPT && (saved || ended)) }
     /// The model the save will name.
     public var chosenModel: String? {
         if model == ProviderSheet.otherModelTag { return otherModel.trimmingCharacters(in: .whitespaces).isEmpty ? nil : otherModel.trimmingCharacters(in: .whitespaces) }
@@ -87,6 +93,22 @@ public struct ProvidersPane: Equatable, Sendable {
     public var open = false
     /// The app's own record of open changes could not be read: no change is offered until it can be (round 2, finding 4).
     public var journalUnreadable = false
+    /// Only the journal error offers deferral. Keep checking a known unanswered
+    /// request by its id and let any save or sign-in already under way finish.
+    var canDeferProviderSetup: Bool {
+        guard journalUnreadable, let sheet, !sheet.busy, sheet.pendingRequest == nil,
+              !sheet.ended, sheet.signIn.phase == nil, sheet.page != .voiceImages else { return false }
+        return !sheet.saved || (sheet.needsSetupReadBack && sheet.canRetryReadBack)
+    }
+    var needsProviderCheck: Bool { stale || open || status?.canSave != true }
+    var setupSignInRetry: ProviderEvent? {
+        if sheet?.signIn.stoppingUnrecordedChild == true { return nil }
+        return needsProviderCheck || sheet?.status == "earlier_sign_in" ? .refresh : .signIn
+    }
+    var canReselectProvider: Bool {
+        guard let sheet, sheet.afterChatGPT, sheet.saved, sheet.readBack == "conflict" else { return false }
+        return !needsProviderCheck && (status?.openRouter == nil || status?.chatGPTInUse != true)
+    }
     /// Tickets whose cancellation is under way.
     public var cancelling: Set<String> = []
     /// Said once: `not_confirmed`, `restart_needed`, `applying_now`, `already_applied`, or `refused:<code>`. Any new
@@ -117,6 +139,8 @@ struct ProviderSheetView: View {
     var sheet: ProviderSheet
     var status: ProviderStatus?
     var canRestart: Bool = false
+    var setupStep: SetupScreen.ProviderStep? = nil
+    var signInRetry: ProviderEvent? = .signIn
     var lang: Lang
     var name: String
     var send: (ProviderEvent) -> Void
@@ -135,7 +159,9 @@ struct ProviderSheetView: View {
     }
 
     private func choice(_ title: String, _ text: String, _ page: ProviderSheet.Page, enabled: Bool = true) -> some View {
-        Button { send(.choose(page)) } label: {
+        let selected = setupStep == .choose && page == .openrouter && status?.openRouter != nil
+        let disabled = !enabled || sheet.busy || sheet.pendingRequest != nil || sheet.ended
+        return Button { send(.choose(page)) } label: {
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(Theme.body(13, weight: .semibold)).foregroundStyle(enabled ? Theme.ink : Theme.faint)
                 Text(text).font(Theme.body(11.5)).foregroundStyle(Theme.soft).fixedSize(horizontal: false, vertical: true)
@@ -143,24 +169,56 @@ struct ProviderSheetView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
             .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Theme.surface))
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.line, lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(selected ? Theme.chestnut : Theme.line, lineWidth: selected ? 2 : 1))
+            .overlay(alignment: .topTrailing) {
+                if selected { Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.chestnut).padding(10) }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!enabled)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .keyboardShortcut(selected && !disabled ? .defaultAction : nil)
+        .disabled(disabled)
     }
 
     @ViewBuilder private var choose: some View {
-        Text(l("Add a provider", "Aggiungi un fornitore")).font(Theme.title(19)).foregroundStyle(Theme.ink)
+        let choosing = setupStep == .choose
+        let useSavedKey = choosing && status?.openRouter != nil
+        let keepChatGPT = choosing && status?.chatGPTInUse == true
+        let server = choosing ? status?.activeServer : nil
+        Text(choosing ? l.providerQuestion : l("Add a provider", "Aggiungi un fornitore")).font(Theme.title(19)).foregroundStyle(Theme.ink)
         VStack(spacing: 8) {
-            choice(l("OpenRouter · Recommended", "OpenRouter · Consigliato"), l("One key, many models. You pay for what you use.", "Una chiave, molti modelli. Paghi quello che usi."),
-                   .openrouter, enabled: status?.canAddOpenRouter == true)
-            choice("ChatGPT", l("Use your ChatGPT subscription. You sign in with your browser.", "Usa il tuo abbonamento ChatGPT. Accedi con il browser."),
+            choice(choosing && !useSavedKey ? "OpenRouter" : l("OpenRouter · Recommended", "OpenRouter · Consigliato"),
+                   useSavedKey ? l("Use the key you saved.", "Usa la chiave che hai salvato.") :
+                       l("One key, many models. You pay for what you use.", "Una chiave, molti modelli. Paghi quello che usi."),
+                   .openrouter, enabled: useSavedKey || status?.canAddOpenRouter == true)
+            choice(choosing && !keepChatGPT ? l("ChatGPT sign-in", "Accesso a ChatGPT") : "ChatGPT",
+                   keepChatGPT ? l("Continue with ChatGPT.", "Continua con ChatGPT.") :
+                       l("Use your ChatGPT subscription. You sign in with your browser.", "Usa il tuo abbonamento ChatGPT. Accedi con il browser."),
                    .chatgpt, enabled: status?.capabilities.contains("request_id") == true)
-            choice(l("Your own server", "Il tuo server"), l("A model running on your computer or your network.", "Un modello che gira sul tuo computer o nella tua rete."),
-                   .server, enabled: status?.canAddServer == true)
+            choice(choosing ? l("Custom server", "Server personalizzato") : l("Your own server", "Il tuo server"),
+                   server == nil ? l("A model running on your computer or your network.", "Un modello che gira sul tuo computer o nella tua rete.") :
+                       l("Continue with {server}.", "Continua con {server}.")
+                           .replacingOccurrences(of: "{server}", with: server?.name ?? l("the current server", "il server attuale")),
+                   .server, enabled: server != nil || status?.canAddServer == true)
         }
         .padding(.top, 12)
+        if choosing {
+            if sheet.busy { ProgressView().controlSize(.small).padding(.top, 10) }
+            if let text = openRouterError {
+                error(sheet.status == "save_failed" || sheet.status == "full_settings"
+                      ? l("Briglia could not switch to OpenRouter.", "Briglia non è riuscito a passare a OpenRouter.") : text).padding(.top, 8)
+            }
+            HStack {
+                Button(l("Back", "Indietro")) { send(.back) }.buttonStyle(LinkStyle()).disabled(sheet.busy || sheet.pendingRequest != nil)
+                Spacer()
+                if sheet.pendingRequest != nil {
+                    Button(l("Check again", "Controlla di nuovo")) { send(.checkSaved) }.buttonStyle(Pill()).disabled(sheet.busy).keyboardShortcut(.defaultAction)
+                } else if sheet.ended {
+                    Button(l("Done", "Fine")) { send(.close) }.buttonStyle(Pill()).keyboardShortcut(.defaultAction)
+                }
+            }.padding(.top, 12)
+        }
         Text(l("You can add several and switch between them whenever you like.", "Puoi aggiungerne più di uno e passare dall'uno all'altro quando vuoi."))
             .font(Theme.body(11.5)).foregroundStyle(Theme.soft).padding(.top, 10)
         if status != nil, status?.canSave != true {
@@ -186,6 +244,12 @@ struct ProviderSheetView: View {
 
     // MARK: OpenRouter (plan §21.5.1)
 
+    private var saveUnconfirmed: String {
+        if setupStep != nil { return l.setupSaveUnconfirmed }
+        return l("Briglia could not confirm whether the change was saved. The list shows what is saved now.",
+                 "Briglia non è riuscito a confermare se la modifica è stata salvata. L'elenco mostra cosa è salvato ora.")
+    }
+
     private var openRouterError: String? {
         switch sheet.status {
         case "refused"?: return l("OpenRouter refused this key. Check that you copied all of it.", "OpenRouter ha rifiutato questa chiave. Controlla di averla copiata tutta.")
@@ -193,8 +257,7 @@ struct ProviderSheetView: View {
                                     "Questa chiave non ha più credito su OpenRouter. Aggiungi credito e riprova.")
         case "offline"?: return l("Briglia could not reach OpenRouter. Check the internet connection.", "Briglia non è riuscito a raggiungere OpenRouter. Controlla la connessione a internet.")
         case "save_failed"?: return l("The key works, but Briglia could not save it. Try again.", "La chiave funziona, ma Briglia non è riuscito a salvarla. Riprova.")
-        case "not_confirmed"?: return l("Briglia could not confirm whether the change was saved. The list shows what is saved now.",
-                                        "Briglia non è riuscito a confermare se la modifica è stata salvata. L'elenco mostra cosa è salvato ora.")
+        case "not_confirmed"?: return saveUnconfirmed
         case "unanswered"?: return l("Briglia has not answered yet. Check again in a moment.", "Briglia non ha ancora risposto. Controlla di nuovo tra poco.")
         case "restart_needed"?: return canRestart ? l("Restart Briglia to save this.", "Riavvia Briglia per salvare.")
                                                   : l("Restart Briglia to save this: turn it off and on again.", "Riavvia Briglia per salvare: spegnilo e riaccendilo.")
@@ -237,7 +300,13 @@ struct ProviderSheetView: View {
     }
 
     @ViewBuilder private var openrouter: some View {
-        Text(sheet.replacing ? l("Replace the OpenRouter key", "Sostituisci la chiave OpenRouter") : "OpenRouter").font(Theme.title(19)).foregroundStyle(Theme.ink)
+        if setupStep == .key {
+            Text(l.openRouterKeyTitle).font(Theme.title(22)).foregroundStyle(Theme.ink)
+            Text(l.openRouterMedia).font(Theme.body(13)).foregroundStyle(Theme.ink)
+                .fixedSize(horizontal: false, vertical: true).padding(.top, 10)
+        } else {
+            Text(sheet.replacing ? l("Replace the OpenRouter key", "Sostituisci la chiave OpenRouter") : "OpenRouter").font(Theme.title(19)).foregroundStyle(Theme.ink)
+        }
         if sheet.saved, sheet.afterChatGPT {
             Text(afterChatGPTWords).font(Theme.body(12.5)).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true).padding(.top, 12)
             HStack { Spacer(); Button(l("Done", "Fine")) { send(.close) }.buttonStyle(Pill()).keyboardShortcut(.defaultAction) }.padding(.top, 14)
@@ -311,14 +380,19 @@ struct ProviderSheetView: View {
         let s = sheet.signIn
         Text("ChatGPT").font(Theme.title(19)).foregroundStyle(Theme.ink)
         if s.phase == "ended" {
-            if let said = SignIn.sentence(state: s.state, outcome: s.outcome, l: l) {
+            if let said = SignIn.sentence(state: s.state, outcome: s.outcome, l: l, inSetup: setupStep != nil,
+                                          needsProviderCheck: signInRetry == .refresh, childEnding: s.stoppingUnrecordedChild) {
                 Text(said.text.replacingOccurrences(of: "{t}", with: s.expiresAt.map(time) ?? "—"))
                     .font(Theme.body(12.5)).foregroundStyle(said.success ? Theme.ink : Theme.warn).fixedSize(horizontal: false, vertical: true).padding(.top, 12)
                 if s.outcome == "refused", let m = s.message { Text(m).font(Theme.body(11)).foregroundStyle(Theme.soft).padding(.top, 4) }
                 HStack {
                     if s.outcome == "saved" { Button(l("Open full settings", "Apri le impostazioni complete")) { send(.openFullSettings) }.buttonStyle(LinkStyle()) }
                     Spacer()
-                    if said.again { Button(l("Sign in again", "Accedi di nuovo")) { send(.signIn) }.buttonStyle(Pill(filled: false)) }
+                    if said.again, let signInRetry {
+                        Button(signInRetry == .refresh ? l("Check again", "Controlla di nuovo") : l("Sign in again", "Accedi di nuovo")) {
+                            send(signInRetry)
+                        }.buttonStyle(Pill(filled: false))
+                    }
                     Button(l("Done", "Fine")) { send(.close) }.buttonStyle(Pill()).keyboardShortcut(.defaultAction)
                 }
                 .padding(.top, 14)
@@ -346,7 +420,10 @@ struct ProviderSheetView: View {
                     HStack {
                         SecureField(l("The address", "L'indirizzo"), text: Binding(get: { s.paste }, set: { send(.signInPaste($0)) }))
                             .textFieldStyle(.roundedBorder).font(Theme.body(12))
-                        Button(l("Send", "Invia")) { send(.sendPaste) }.buttonStyle(Pill(small: true)).disabled(s.paste.isEmpty || sheet.busy)
+                        let canSend = !s.paste.isEmpty && !sheet.busy
+                        Button(l("Send", "Invia")) { send(.sendPaste) }.buttonStyle(Pill(small: true))
+                            .disabled(!canSend)
+                            .keyboardShortcut(setupStep != nil && canSend ? .defaultAction : nil)
                     }
                     .padding(.top, 6)
                 } else {
@@ -421,8 +498,7 @@ struct ProviderSheetView: View {
         case "save_failed"?: return l("The server works, but Briglia could not save it. Try again.", "Il server funziona, ma Briglia non è riuscito a salvarlo. Riprova.")
         case "invalid"?: return (sheet.reason.map { l("Briglia did not save the server: {r}", "Briglia non ha salvato il server: {r}").replacingOccurrences(of: "{r}", with: $0) })
             ?? l("Briglia did not save the server.", "Briglia non ha salvato il server.")
-        case "not_confirmed"?: return l("Briglia could not confirm whether the change was saved. The list shows what is saved now.",
-                                        "Briglia non è riuscito a confermare se la modifica è stata salvata. L'elenco mostra cosa è salvato ora.")
+        case "not_confirmed"?: return saveUnconfirmed
         case "unanswered"?: return l("Briglia has not answered yet. Check again in a moment.", "Briglia non ha ancora risposto. Controlla di nuovo tra poco.")
         case "update_needed"?: return l("Update Briglia to send a key to a server from here.", "Aggiorna Briglia per inviare una chiave a un server da qui.")
         case "cli_changed"?: return l("Briglia was updated meanwhile, so the key was not sent. Try again.",

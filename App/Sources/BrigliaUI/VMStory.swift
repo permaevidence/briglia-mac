@@ -275,6 +275,7 @@ public enum VMStory {
         case "provider":
             switch value {
             case "ready": return !model.providerChangeBlocked
+            case "routerActive": return !model.providerChangeBlocked && sheet == nil && pane.status?.openRouter?.inUse == true
             case "saved": return sheet?.saved == true && sheet?.readBack == "done"
             case "router": return sheet?.saved == true && sheet?.readBack == "done" &&
                 pane.status?.rows.contains(where: { $0.id == "openrouter" && $0.inUse }) == true

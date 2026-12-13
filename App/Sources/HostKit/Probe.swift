@@ -20,9 +20,11 @@ public enum AccessProbe {
         public var unavailable: [String]
     }
 
+    private static let protectedFolders = ["Mail", "Safari", "Messages"]
+
     public static func paths(home: String) -> (database: String, folders: [(name: String, path: String)]) {
         (home + "/Library/Application Support/com.apple.TCC/TCC.db",
-         [("Mail", home + "/Library/Mail"), ("Safari", home + "/Library/Safari"), ("Messages", home + "/Library/Messages")])
+         protectedFolders.map { ($0, home + "/Library/" + $0) })
     }
 
     /// The child's side: one errno per probe path (0: readable; ENOENT: not on this account).
@@ -31,8 +33,20 @@ public enum AccessProbe {
         var result: [String: Int32] = [:]
         let fd = open(set.database, O_RDONLY | O_CLOEXEC)
         if fd >= 0 { result["database"] = 0; close(fd) } else { result["database"] = errno }
+        let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC
+        // The home can be reached through links (including /var). When folder reads
+        // can establish full access, refuse links at both components below it.
+        let fallback = result["database"] == ENOENT
+        let library = fallback ? open(home + "/Library", flags | O_NOFOLLOW) : -1
+        if fallback && library < 0 {
+            let failure = errno
+            for folder in set.folders { result[folder.name] = failure }
+            return result
+        }
+        defer { if library >= 0 { close(library) } }
         for folder in set.folders {
-            if let dir = opendir(folder.path) { result[folder.name] = 0; closedir(dir) } else { result[folder.name] = errno }
+            let dir = fallback ? openat(library, folder.name, flags | O_NOFOLLOW) : open(folder.path, flags)
+            if dir >= 0 { result[folder.name] = 0; close(dir) } else { result[folder.name] = errno }
         }
         return result
     }
@@ -45,9 +59,16 @@ public enum AccessProbe {
         let refused = folders.filter { $0.value == EPERM }.keys.sorted()
         let readable = folders.filter { $0.value == 0 }
         let other = folders.filter { $0.value != 0 && $0.value != EPERM }
-        // No privacy database at all (a fresh account has none yet): nothing has been granted, so it reads like a
-        // refusal. A refusal for a reason that is not the privacy system's: the results do not fit.
         if (database != EPERM && database != ENOENT) || !other.isEmpty { return Report(state: .couldNotCheck, unavailable: refused) }
+        // A per-user database can be absent even after a grant. Only then use the existing
+        // FDA-protected folders. Require a positive read and an answer for every path so
+        // a missing observation cannot hide a refusal. ENOENT explicitly accounts for a path.
+        if database == ENOENT && refused.isEmpty {
+            guard !readable.isEmpty, Set(observed.keys) == Set(protectedFolders + ["database"]) else {
+                return Report(state: .couldNotCheck, unavailable: [])
+            }
+            return Report(state: .full, unavailable: [])
+        }
         if !readable.isEmpty { return Report(state: .partial, unavailable: refused) }
         return Report(state: .notDetected, unavailable: refused)
     }

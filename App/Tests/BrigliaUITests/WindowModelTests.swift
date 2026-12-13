@@ -455,4 +455,25 @@ final class WindowModelTests: XCTestCase {
         XCTAssertTrue(waiting.line.contains("tool folders"))
         XCTAssertEqual(waiting.banner?.action, .stop(instance: nil, confirmed: false))
     }
+
+    func testAdvancedTerminalProgramsSummaryInBothLanguages() {
+        var state = SettingsState(pane: .advanced, name: "Bree")
+        func summary(_ lang: Lang) -> String {
+            SettingsView(state: state, lang: lang).terminalProgramsSummary
+        }
+        XCTAssertEqual(summary(.en), "Bree looks for programs in the standard folders.")
+        XCTAssertEqual(summary(.it), "Bree cerca i programmi nelle cartelle standard.")
+
+        var folders = ToolFolders()
+        folders.shell.entries = [.init(p: "/usr/bin", e: true)]
+        state.toolFolders = folders
+        XCTAssertEqual(summary(.en), "Bree uses the same programs you have in Terminal (1 folder).")
+        XCTAssertEqual(summary(.it), "Bree usa gli stessi programmi che hai nel Terminale (1 cartella).")
+
+        folders.ran.from = "live"
+        folders.ran.entries = [.init(p: "/opt/homebrew/bin", e: true), .init(p: "/usr/local/bin", e: true)]
+        state.toolFolders = folders
+        XCTAssertEqual(summary(.en), "Bree uses the same programs you have in Terminal (3 folders).")
+        XCTAssertEqual(summary(.it), "Bree usa gli stessi programmi che hai nel Terminale (3 cartelle).")
+    }
 }

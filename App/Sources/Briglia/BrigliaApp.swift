@@ -50,6 +50,7 @@ struct BrigliaApp: App {
 struct Root: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.appearsActive) private var appearsActive
 
     var body: some View {
         Group {
@@ -57,7 +58,8 @@ struct Root: View {
             if model.placing {
                 PlacementView(model: model)
             } else if model.needsSetup && !model.showsLeave {
-                SetupView(screen: model.setup, step: model.setupStep, steps: model.setupSteps, lang: model.lang, name: model.name) { model.setup($0) }
+                SetupView(screen: model.setup, step: model.setupStep, steps: model.setupSteps, lang: model.lang, name: model.name,
+                          providers: model.settings.providers) { model.setup($0) }
                     .disabled(model.question?.action == .openAgain)
                     // A rollback at launch can need another opening even before setup is finished.
                     .overlay {
@@ -72,6 +74,11 @@ struct Root: View {
             } else {
                 MainWindowView(face: model.face, lang: model.lang, question: model.question,
                                perform: { model.perform($0) }, answer: { model.answer($0) }, openSettings: { openWindow(id: "settings") })
+                    .onAppear { model.mainWindow(visible: true) }
+                    .onDisappear { model.mainWindow(visible: false) }
+                    .onChange(of: appearsActive) { _, active in
+                        if active { model.becameActive() }
+                    }
             }
         }
         #if LAB || DRIVER
@@ -108,7 +115,7 @@ struct SettingsHost: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.openWindow) private var openWindow
     var body: some View {
-        SettingsView(state: model.settings, lang: model.lang) { event in
+        SettingsView(state: model.settingsForWindow, lang: model.lang) { event in
             // "Stop using the app" is asked, and then followed, over the main window.
             if event == .stopUsingApp {
                 openWindow(id: "main")

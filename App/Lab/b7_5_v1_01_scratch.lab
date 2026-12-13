@@ -14,6 +14,14 @@ wait 60 setupAwake=working
 shot keep-awake
 setup lessAccess
 setup lessAccessConfirmed
+wait 45 setup=openrouter-key
+wait 45 provider=ready
+shot openrouter-key
+vm routerFile /Users/bri/vmapp/private/router
+vm routerSave
+wait 150 setup=provider-choice
+shot provider-choice
+vm openrouter
 wait 45 setup=email
 setup emailSkip
 wait 45 setup=done
@@ -25,14 +33,8 @@ wait 60 updateCheck=ready
 vm checkForUpdates
 wait 75 notice=up_to_date
 settings providers
-wait 45 provider=ready
-vm providerAdd
-vm openrouter
-vm routerFile /Users/bri/vmapp/private/router
-vm routerSave
-wait 150 provider=router
+wait 45 provider=routerActive
 shot settings-provider
-vm providerClose
 vm pair
 wait 45 pairing=choose
 vm iphone

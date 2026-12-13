@@ -190,6 +190,9 @@ public struct Adoption: Codable, Equatable, Sendable {
     public var hostedConsent: Bool
     public var hostedEstablished: Bool
     public var permissionsPassed: String?
+    /// Replaced in the same rename as a promotion. A new starter can recover the
+    /// previous decision if it cannot confirm the directory entry yet.
+    public var permissionsBeforeFull: String?
     public var lastSeq: Int
 
     public init(executable: String, dataRoot: String, hostedConsent: Bool = false, hostedEstablished: Bool = false,
@@ -199,6 +202,6 @@ public struct Adoption: Codable, Equatable, Sendable {
     }
     enum CodingKeys: String, CodingKey {
         case schema, executable, dataRoot = "data_root", hostedConsent, hostedEstablished
-        case permissionsPassed, lastSeq = "last_seq"
+        case permissionsPassed, permissionsBeforeFull, lastSeq = "last_seq"
     }
 }

@@ -83,6 +83,13 @@ extension AppModel {
         for request in open where !providerAsking.contains(request.id) && !providerInFlight.contains(request.id)
             && (askUncertain || !providerUncertain.contains(request.id)) {
             providerAsking.insert(request.id)
+            // Only the form that asked about a journalled save may report its failure.
+            // A live submission already has its own pendingRequest or savedFor.
+            if setup == .provider(.key), request.what == "openrouter", setupOwnsRequest(request),
+               let sheet = settings.providers.sheet, !sheet.busy, !sheet.ended, sheet.key.isEmpty,
+               sheet.savedFor == nil, sheet.pendingRequest == nil {
+                settings.providers.sheet?.recoveringRequest = request.id
+            }
             apply(["request_id": request.id], operation: "result", limit: 20) { [weak self] reply in
                 guard let self else { return }
                 self.providerAsking.remove(request.id)
@@ -112,7 +119,7 @@ extension AppModel {
     /// be read or still holds one (round 2, finding 4). `pin`: only in a process of that code (round 3, finding 4).
     func sendProviderChange(_ body: [String: Any], what: String, row: String, pin: CodePin? = nil,
                             done: @escaping (ProviderOutcome, String) -> Void) {
-        let request = ProviderRequest(id: ProviderRequest.newID(), what: what, sent: Date(), row: row)
+        let request = ProviderRequest(id: ProviderRequest.newID(), what: what, sent: Date(), row: row, fromSetup: inProviderSetup)
         guard var open = ProviderRequestsFile.read(providerRequestsFile) else {
             showOpenRequests()
             return done(.refused(code: "could_not_save", message: nil), request.id)
@@ -138,8 +145,10 @@ extension AppModel {
                     guard let self else { return }
                     self.providerInFlight.remove(request.id)
                     outcome = ProviderOutcome.of(result: answer)
-                    if outcome != .noAnswer { self.settle(request, outcome, reload: true) } else { self.loadProviders() }
+                    if outcome != .noAnswer { self.settle(request, outcome, reload: true) }
                     done(outcome, request.id)
+                    // Give the sheet its pending id before a synchronous reload can recover it.
+                    if outcome == .noAnswer { self.loadProviders() }
                 }
                 return
             }
@@ -174,11 +183,34 @@ extension AppModel {
         providerChanges += 1
         settings.providers.stale = true
         showOpenRequests()
-        switch outcome {
-        case .notConfirmed: settings.providers.notice = "not_confirmed"; settings.providers.noticeMessage = nil
-        case .restartNeeded: settings.providers.notice = "restart_needed"; settings.providers.noticeMessage = nil
-        case .refused(let code, let message): settings.providers.notice = "refused:" + code; settings.providers.noticeMessage = message
-        default: break
+        // A retry gets a new id. Keep setup failures out of Settings even when a
+        // different sheet is recovering the request after a relaunch.
+        if setupOwnsRequest(request) {
+            let sheet = settings.providers.sheet
+            switch outcome {
+            case .waiting:
+                // sheetOutcome reloads after recording savedFor. A synchronous
+                // result from that reload must already know which save it ends.
+                if sheet?.status == "saving" || sheet?.pendingRequest == request.id { return }
+            case .refused, .cancelled, .restartNeeded, .notConfirmed:
+                if sheet?.savedFor == request.id {
+                    // Retire the waiting save's read-back before reopening the form.
+                    updateSheet { $0.saved = false; $0.savedFor = nil; $0.readBack = nil }
+                    sheetOutcome(outcome, id: request.id)
+                } else if setup == .provider(.key), sheet?.recoveringRequest == request.id,
+                          sheet?.key.isEmpty == true, sheet?.busy == false {
+                    settings.providers.sheet?.recoveringRequest = nil
+                    sheetOutcome(outcome, id: request.id)
+                }
+            case .applied, .noAnswer: break
+            }
+        } else {
+            switch outcome {
+            case .notConfirmed: settings.providers.notice = "not_confirmed"; settings.providers.noticeMessage = nil
+            case .restartNeeded: settings.providers.notice = "restart_needed"; settings.providers.noticeMessage = nil
+            case .refused(let code, let message): settings.providers.notice = "refused:" + code; settings.providers.noticeMessage = message
+            default: break
+            }
         }
         if reload { loadProviders(askUncertain: false) }
     }
@@ -263,6 +295,7 @@ extension AppModel {
     // MARK: Events
 
     public func provider(_ event: ProviderEvent) {
+        if case .provider(let step) = setup, handleSetupProvider(event, step: step) { return }
         var pane = settings.providers
         switch event {
         case .add:
@@ -414,6 +447,9 @@ extension AppModel {
             let outcome = ProviderOutcome.of(result: reply)
             if outcome != .noAnswer, let request = (ProviderRequestsFile.read(self.providerRequestsFile) ?? []).first(where: { $0.id == id }) {
                 self.settle(request, outcome, reload: true)
+            } else if self.inProviderSetup, outcome == .applied {
+                // A definitive answer for this save still counts if its journal entry is gone.
+                self.providerSettled.insert(id)
             }
             self.sheetOutcome(outcome, id: id)
         }
@@ -422,17 +458,34 @@ extension AppModel {
     /// After a confirmed save: what is saved, read back for the OpenRouter page (model and host), and only onto the sheet
     /// of that same submission.
     private func sheetSaved(_ id: String) {
+        if inProviderSetup, settings.providers.sheet?.page == .choose { return showSaved(id) }
         guard settings.providers.sheet?.page == .openrouter else { return loadProviders() }
         showSaved(id)
     }
 
     /// After a confirmed save: what is saved, read back. Model and host are said only from a fresh read, and only on the
     /// sheet still showing that submission.
-    private func showSaved(_ id: String) {
+    func showSaved(_ id: String) {
         loadProviders { [weak self] fresh in
             guard let self, self.settings.providers.sheet?.savedFor == id else { return }
             let status = self.settings.providers.status
-            let row = status?.rows.first { $0.id == "openrouter" }
+            let row = status?.openRouter
+            if self.inProviderSetup {
+                guard fresh, !self.providerChangeBlocked else {
+                    return self.updateSheet { $0.readBack = "failed" }
+                }
+                if self.settings.providers.sheet?.afterChatGPT == true {
+                    guard row != nil, status?.chatGPTInUse == true else {
+                        let settled = self.providerSettled.contains(id)
+                        return self.updateSheet { $0.readBack = settled ? "conflict" : "failed" }
+                    }
+                } else {
+                    guard let row else { return self.updateSheet { $0.readBack = "failed" } }
+                    if self.setup == .provider(.key) { return self.showProviderChoice() }
+                    if row.inUse { return self.afterProviderSetup() }
+                    return self.updateSheet { $0.readBack = "failed" }
+                }
+            }
             self.updateSheet { s in
                 s.savedModel = fresh ? row?.model : nil
                 s.savedHost = fresh ? row?.host : nil
@@ -440,7 +493,7 @@ extension AppModel {
                 // What voice and images use, and whether ChatGPT is in use, only from this read (B3b round 1, note).
                 s.readBack = fresh ? "done" : "failed"
                 s.mediaVia = fresh ? status?.mediaVia : nil
-                s.chatgptInUse = fresh ? status?.rows.contains { if case .chatgpt = $0.kind { return $0.inUse }; return false } : nil
+                s.chatgptInUse = fresh ? status?.chatGPTInUse : nil
             }
         }
     }
@@ -572,7 +625,7 @@ extension AppModel {
     }
 
     /// "Use": the saved provider becomes the one in use, with every setting as the CLI reports it.
-    func useProvider(_ id: String) {
+    func useProvider(_ id: String, done: @escaping (ProviderOutcome, String) -> Void = { _, _ in }) {
         guard !providerChangeBlocked, let s = settings.providers.status, let row = s.rows.first(where: { $0.id == id }), !row.inUse else { return }
         settings.providers.notice = nil
         let body: [String: Any]
@@ -586,7 +639,7 @@ extension AppModel {
             body = ["provider": section, "accept_pending": true]
         default: return
         }
-        sendProviderChange(body, what: "use", row: id) { _, _ in }
+        sendProviderChange(body, what: "use", row: id, done: done)
     }
 
     /// "Remove": never the provider in use and never the only one, counted on a fresh list (plan §21.5).

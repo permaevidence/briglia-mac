@@ -81,6 +81,19 @@ public enum Screenshots {
         Shot(name: "setup-" + name, size: Theme.setupSize, view: { lang in AnyView(SetupView(screen: screen, step: step, steps: 5, lang: lang, name: "Bree")) })
     }
 
+    static func providerSetup(_ name: String, _ step: SetupScreen.ProviderStep, page: ProviderSheet.Page,
+                              keySaved: Bool = false, error: String? = nil) -> Shot {
+        var pane = providersShot(ProviderSheet(page: page, first: true)).providers
+        pane.status?.rows.removeAll { !keySaved || $0.id != "openrouter" }
+        pane.status?.active = keySaved ? "openrouter" : nil
+        pane.status?.mediaVia = keySaved ? "openrouter" : nil
+        pane.sheet?.status = error
+        let index = step == .key || step == .skipWarning ? 3 : 4
+        return Shot(name: "setup-" + name, size: Theme.setupSize, view: { lang in
+            AnyView(SetupView(screen: .provider(step), step: index, steps: 7, lang: lang, name: "Bree", providers: pane))
+        })
+    }
+
     /// The Providers pane as a CLI would report it: OpenRouter in use, and one server.
     static func providersShot(_ sheet: ProviderSheet?, waiting: Bool = false) -> SettingsState {
         var state = SettingsState(pane: .providers, name: "Bree")
@@ -123,6 +136,9 @@ public enum Screenshots {
         var folders = ToolFolders()
         folders.recordRan(path: "/opt/homebrew/bin:/Users/matteo/.nvm/versions/node/v22/bin:/usr/bin", from: "live", at: 1,
                           probe: .init(exists: { _ in true }, openToAll: { _ in false }))
+        var refreshed = ToolFolders()
+        refreshed.recordShell(.path("/opt/homebrew/bin"), shellPath: "/bin/zsh", at: 2,
+                              probe: .init(exists: { _ in true }, openToAll: { _ in false }))
         return [
             // The main window, row by row (plan §21.4).
             main("01-on", snap(view: "running", owner: on, own: true)),
@@ -225,6 +241,15 @@ public enum Screenshots {
                                                                           laptop: false, documents: .refused)), step: 2),
             setup("03f-permissions-not-adopted-yet", .permissions(.init(access: nil, background: .enabled, keepAwake: false, keepAwakeState: "checking",
                                                                         laptop: false, adopted: false, problem: "starter")), step: 2),
+            providerSetup("03j-openrouter-key", .key, page: .openrouter),
+            providerSetup("03k-openrouter-refused", .key, page: .openrouter, error: "refused"),
+            providerSetup("03l-openrouter-skip", .skipWarning, page: .openrouter),
+            providerSetup("03m-provider-choice", .choose, page: .choose, keySaved: true),
+            providerSetup("03n-provider-choice-skipped", .choose, page: .choose),
+            providerSetup("03o-provider-openrouter", .details, page: .openrouter),
+            providerSetup("03p-provider-chatgpt", .details, page: .chatgpt, keySaved: true),
+            providerSetup("03q-provider-server", .details, page: .server, keySaved: true),
+            providerSetup("03r-provider-voice-images", .details, page: .voiceImages),
             setup("04-own-email-address", .email(.init()), step: 3),
             setup("04b-own-email-key", .email(.init(entering: true, key: "am_fixture_0000", status: nil)), step: 3),
             setup("04c-own-email-key-refused", .email(.init(entering: true, key: "am_fixture_0000", status: "rejected")), step: 3),
@@ -267,7 +292,13 @@ public enum Screenshots {
             settings("02e-api-keys-removal-waiting", SettingsState(pane: .keys, name: "Bree", agentMail: .init(last4: "x7Qd", inbox: "bree@agentmail.to", status: "removed_idle", assistantOn: true))),
             settings("02d-api-keys-refused", SettingsState(pane: .keys, name: "Bree", agentMail: .init(editing: true, key: "am_fixture_0000", status: "rejected"))),
             settings("03-permissions", SettingsState(pane: .permissions, name: "Bree", access: .partial, unavailable: ["Mail"], background: .enabled)),
-            settings("04-advanced", SettingsState(pane: .advanced, name: "Bree", toolFolders: folders, shellResult: nil, canRestart: true)),
+            settings("04-advanced", SettingsState(pane: .advanced, name: "Bree", toolFolders: folders, canRestart: true)),
+            settings("04b-advanced-standard", SettingsState(pane: .advanced, name: "Bree")),
+            settings("04c-advanced-refreshed", SettingsState(pane: .advanced, name: "Bree", toolFolders: refreshed, shellResult: "ok", canRestart: true)),
+            settings("04d-advanced-changed", SettingsState(pane: .advanced, name: "Bree", toolFolders: folders, toolFoldersChanged: true)),
+            settings("04e-advanced-not-saved", SettingsState(pane: .advanced, name: "Bree", toolFolders: folders, shellResult: "not_saved")),
+            settings("04f-advanced-unsupported", SettingsState(pane: .advanced, name: "Bree", shellResult: "unsupported_shell")),
+            settings("04g-advanced-failed", SettingsState(pane: .advanced, name: "Bree", toolFolders: folders, shellResult: "failed")),
             // Providers (Beta B design §5, plan §21.5). Made-up values; the masked key is not a real one.
             settings("05-providers", providersShot(nil)),
             settings("05b-providers-waiting-change", providersShot(nil, waiting: true)),

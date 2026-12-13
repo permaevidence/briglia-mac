@@ -64,6 +64,10 @@ public final class Driver: @unchecked Sendable {
     private var sweepNotExamined = 0
     private var sweepFailedAt: Date?
     private var discovered: (at: Date, value: Discovered?)?
+    /// Remember failures too. Ordinary passes must never spin on a failed directory flush.
+    private var promotionFlush: (executable: String, dataRoot: String, succeeded: Bool)?
+    /// Tests can fail the final flush after the real rename.
+    var flushAccessFolder: (URL) -> Bool = JSONFile.syncFolder
     /// Unique ids of what the living daemon has started (design §20, containment), per launch nonce.
     /// Tests only: called between the spawn of a suspended child and the last look before it is let run.
     var beforeResume: (() -> Void)?
@@ -405,6 +409,16 @@ public final class Driver: @unchecked Sendable {
         reschedule(busy: !result.effects.isEmpty)
     }
 
+    /// The file was flushed before rename. After a starter restart, confirm the
+    /// directory entry once before trusting a promotion inherited from disk.
+    private func unconfirmedPromotion(from a: Adoption) -> String? {
+        guard a.permissionsPassed == "full", let previous = a.permissionsBeforeFull else { return nil }
+        if promotionFlush?.executable != a.executable || promotionFlush?.dataRoot != a.dataRoot {
+            promotionFlush = (a.executable, a.dataRoot, flushAccessFolder(config.paths.support))
+        }
+        return promotionFlush?.succeeded == true ? nil : previous
+    }
+
     private func publish(view: WindowState, seen: Seen) {
         // What is shown is what is stored now, after the pass's effects.
         let records = readRecords()
@@ -418,6 +432,7 @@ public final class Driver: @unchecked Sendable {
             s.adoption = .init(executable: a.executable, dataRoot: a.dataRoot, hostedConsent: a.hostedConsent,
                                hostedEstablished: a.hostedEstablished, permissionsPassed: a.permissionsPassed,
                                cliVersion: seen.owner?.version ?? seen.stored?.version)
+            s.adoption?.unconfirmedPromotionFrom = unconfirmedPromotion(from: a)
             let intent = Driver.intentFacts(observed: seen.obs.intent, now: IntentFile.read(DataRoot(a.dataRoot)))
             s.desired = intent.desired
             s.intentCounter = intent.counter
@@ -1205,8 +1220,22 @@ public final class Driver: @unchecked Sendable {
         guard var adoption = readRecords().adoption.value else { return HostReply(code: "refused", refusal: "off", snapshot: snapshot()) }
         // Checked again on the record that is written (the same read).
         if let expect, AdoptionDigest.of(adoption.executable) != expect { return HostReply(code: "refused", refusal: "stale", snapshot: snapshot()) }
+        let previous = adoption.permissionsPassed
         change(&adoption)
-        guard JSONFile.write(adoption, to: config.paths.adoption) else { return HostReply(code: "error", refusal: "could_not_save", snapshot: snapshot()) }
+        let saved: Bool
+        if expect != nil, adoption.permissionsPassed == "full", previous == "partial" || previous == "less" {
+            adoption.permissionsBeforeFull = previous
+            saved = JSONFile.write(adoption, to: config.paths.adoption, flushFolder: flushAccessFolder)
+            promotionFlush = (adoption.executable, adoption.dataRoot, saved)
+        } else if expect != nil, previous == "full", adoption.permissionsPassed == "full", adoption.permissionsBeforeFull != nil {
+            // A bound retry of a visible promotion only owes the directory flush.
+            saved = flushAccessFolder(config.paths.support)
+            promotionFlush = (adoption.executable, adoption.dataRoot, saved)
+        } else {
+            if adoption.permissionsPassed != "full" { adoption.permissionsBeforeFull = nil }
+            saved = JSONFile.write(adoption, to: config.paths.adoption)
+        }
+        guard saved else { return HostReply(code: "error", refusal: "could_not_save", snapshot: snapshot()) }
         tick()
         return HostReply(code: "ok", snapshot: snapshot())
     }

@@ -265,6 +265,43 @@ final class DriverLabTests: LabCase {
 }
 
 extension DriverLabTests {
+    func testFailedPromotionRemainsUnconfirmedAcrossPassesAndStarterRestart() throws {
+        lab.adopt(permissions: "less")
+        let promote = HostRequest.setPermissionsFor("full", adoption: AdoptionDigest.of(lab.executable))
+        var flushes = 0
+        let failFlush: (URL) -> Bool = { _ in flushes += 1; return false }
+        lab.driver.queue.sync { lab.driver.flushAccessFolder = failFlush }
+        XCTAssertEqual(lab.ask(promote).refusal, "could_not_save")
+        XCTAssertEqual(lab.adoption?.permissionsPassed, "full", "the rename succeeded")
+        let path = lab.config.paths.adoption.path
+        let file = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: path)[.systemFileNumber] as? Int)
+        XCTAssertEqual(lab.tick().adoption?.unconfirmedPromotionFrom, "less")
+        let reply = try XCTUnwrap(HostXPCCodec.decodeReply(HostXPCCodec.encode(lab.ask(.snapshot))))
+        XCTAssertEqual(reply.snapshot?.adoption?.permissionsPassed, "full")
+        XCTAssertEqual(reply.snapshot?.adoption?.unconfirmedPromotionFrom, "less")
+        XCTAssertEqual(flushes, 1)
+
+        lab.newStarter()
+        lab.driver.queue.sync { lab.driver.flushAccessFolder = failFlush }
+        XCTAssertEqual(lab.tick().adoption?.unconfirmedPromotionFrom, "less")
+        XCTAssertEqual(lab.tick().adoption?.unconfirmedPromotionFrom, "less")
+        XCTAssertEqual(flushes, 2, "one confirmation attempt on restart")
+        XCTAssertEqual(lab.ask(.setPermissionsFor("full", adoption: AdoptionDigest.of("/other"))).refusal, "stale")
+        XCTAssertEqual(flushes, 2, "confirmation still requires the bound installation")
+        XCTAssertEqual(lab.ask(promote).refusal, "could_not_save")
+        XCTAssertEqual(flushes, 3)
+        XCTAssertEqual(lab.tick().adoption?.unconfirmedPromotionFrom, "less")
+
+        lab.driver.queue.sync { lab.driver.flushAccessFolder = JSONFile.syncFolder }
+        let saved = lab.ask(promote)
+        XCTAssertEqual(saved.code, "ok")
+        XCTAssertEqual(saved.snapshot?.adoption?.permissionsPassed, "full")
+        XCTAssertNil(saved.snapshot?.adoption?.unconfirmedPromotionFrom)
+        XCTAssertNil(lab.tick().adoption?.unconfirmedPromotionFrom)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: path)[.systemFileNumber] as? Int, file,
+                       "confirmation never replaces the readable file")
+    }
+
     /// B2a round 4, finding 2: the permissions decision names (by digest) the install it was made for; the starter
     /// refuses it for a record naming another one, and writes nothing.
     func testAPermissionsDecisionForAnotherInstallIsRefused() {

@@ -1,6 +1,28 @@
 import SwiftUI
 import HostKit
 
+extension L {
+    var openRouterKeyTitle: String { self("OpenRouter API key", "Chiave API di OpenRouter") }
+    var openRouterMedia: String {
+        self("Briglia needs an OpenRouter key to transcribe voice notes, generate images and use other media features, even if your main provider is ChatGPT or a custom server.",
+             "A Briglia serve una chiave OpenRouter per trascrivere le note vocali, generare immagini e usare le altre funzioni multimediali, anche se scegli ChatGPT o un server personalizzato come fornitore principale.")
+    }
+    var skipKey: String { self("Skip for now", "Salta per ora") }
+    var skipKeyWarning: String {
+        self("Voice transcription and image generation won’t work until you add an OpenRouter key in Settings → Providers.",
+             "La trascrizione delle note vocali e la generazione di immagini non funzioneranno finché non aggiungi una chiave OpenRouter in Impostazioni → Fornitori.")
+    }
+    var providerJournalWarning: String {
+        self("Briglia can’t read the record of pending changes. An earlier change may still take effect. You can continue setup without making another change. Check Settings → Providers later. Briglia needs a working provider to answer you.",
+             "Briglia non riesce a leggere il registro delle modifiche in sospeso. Una modifica precedente potrebbe ancora avere effetto. Puoi proseguire senza fare altre modifiche. Controlla più tardi in Impostazioni → Fornitori. A Briglia serve un fornitore funzionante per risponderti.")
+    }
+    var providerQuestion: String { self("Which provider?", "Quale fornitore?") }
+    var setupSaveUnconfirmed: String {
+        self("Briglia couldn’t confirm the save. Choose Done to check the provider settings again.",
+             "Briglia non è riuscito a confermare il salvataggio. Scegli Fine per ricontrollare le impostazioni del fornitore.")
+    }
+}
+
 /// What the setup window shows. Every screen is a plain value, so each one
 /// can be drawn for a screenshot exactly as it appears in use.
 public enum SetupScreen: Equatable, Sendable {
@@ -8,6 +30,8 @@ public enum SetupScreen: Equatable, Sendable {
     /// The second consent, on a Mac that already has Briglia.
     case fullAccess(found: Found, understood: Bool)
     case permissions(Permissions)
+    case provider(ProviderStep)
+    public enum ProviderStep: Equatable, Sendable { case key, skipWarning, choose, details }
     case email(Email)
     case move(busy: Bool, problem: String?)
     case done(Done)
@@ -134,6 +158,13 @@ public enum SetupScreen: Equatable, Sendable {
         case .welcome: return "welcome"
         case .fullAccess: return "full-access"
         case .permissions: return "permissions"
+        case .provider(let step):
+            switch step {
+            case .key: return "openrouter-key"
+            case .skipWarning: return "openrouter-skip"
+            case .choose: return "provider-choice"
+            case .details: return "provider-details"
+            }
         case .email: return "email"
         case .move: return "move"
         case .done: return "done"
@@ -149,6 +180,7 @@ public enum SetupEvent: Equatable, Sendable {
     /// The app asks macOS for the Documents folder now (its window is in front); the page for it in System Settings.
     case allowDocuments, openDocumentsSettings
     case keepAwake(Bool), lessAccess, lessAccessConfirmed, lessAccessCancelled
+    case provider(ProviderEvent), skipOpenRouter, deferProviderSetup, reselectProvider
     case emailYes, emailSkip, emailKey(String), emailSave, openAgentMail
     case moveNow, moveWhenIdle, notNow, finish
     /// The friendly reinstall screen (Beta B design §3.5); `toggleDetails` serves the Installing screen too.
@@ -177,6 +209,8 @@ extension SetupScreen {
             return Primary(event: found.isConsentToInstall ? .install : .next, enabled: understood && found.canContinue)
         case .permissions(let p):
             return Primary(event: .next, enabled: !p.lessAccessSheet && p.adopted && (p.access == .full || p.access == .partial))
+        case .provider(.skipWarning): return Primary(event: .next, enabled: true)
+        case .provider: return nil // The shared provider pages own their primary shortcuts.
         case .email(let e):
             if !e.entering || e.status?.hasPrefix("saved") == true { return Primary(event: .emailSkip, enabled: true) }
             return Primary(event: .emailSave, enabled: e.key.count >= 8 && e.status != "checking" && e.status != "saving")
@@ -201,9 +235,12 @@ public struct SetupView: View {
     var steps: Int
     var lang: Lang
     var name: String
+    var providers: ProvidersPane
     var send: (SetupEvent) -> Void
 
-    public init(screen: SetupScreen, step: Int, steps: Int, lang: Lang, name: String = "Briglia", send: @escaping (SetupEvent) -> Void = { _ in }) {
+    public init(screen: SetupScreen, step: Int, steps: Int, lang: Lang, name: String = "Briglia",
+                providers: ProvidersPane = .init(), send: @escaping (SetupEvent) -> Void = { _ in }) {
+        self.providers = providers
         self.screen = screen; self.step = step; self.steps = steps; self.lang = lang; self.name = name; self.send = send
     }
 
@@ -266,11 +303,87 @@ public struct SetupView: View {
         case .welcome(let accepted): welcome(accepted)
         case .fullAccess(let found, let understood): fullAccess(found, understood)
         case .permissions(let p): permissions(p)
+        case .provider(let step): providerPage(step)
         case .email(let e): email(e)
         case .move(let busy, let problem): move(busy, problem)
         case .done(let d): done(d)
         case .reinstall(let r): reinstall(r)
         case .installing(let i): installing(i)
+        }
+    }
+
+    @ViewBuilder private func providerPage(_ step: SetupScreen.ProviderStep) -> some View {
+        if step == .skipWarning {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(l("Continue without a key?", "Continuare senza chiave?")).font(Theme.title(22)).foregroundStyle(Theme.ink)
+                Text(l.skipKeyWarning).font(Theme.body(13)).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                footer(primary: l("Continue", "Continua"))
+            }
+        } else if let sheet = providers.sheet {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if sheet.needsSetupReadBack {
+                        providerRead(failed: sheet.canRetryReadBack)
+                    } else if !sheet.busy, sheet.pendingRequest == nil, !sheet.ended, !sheet.saved,
+                              sheet.signIn.phase == nil, sheet.page != .voiceImages,
+                              providers.needsProviderCheck {
+                        providerRead(failed: providers.readFailed || providers.open || !providers.stale)
+                    } else if step == .key, providers.status?.openRouter != nil, !sheet.busy, sheet.pendingRequest == nil, !sheet.ended {
+                        Text(l.openRouterKeyTitle).font(Theme.title(22)).foregroundStyle(Theme.ink)
+                        Text(l("Your OpenRouter key is saved.", "La tua chiave OpenRouter è salvata.")).font(Theme.body())
+                        HStack {
+                            Button(l("Back", "Indietro")) { send(.back) }.buttonStyle(LinkStyle())
+                            Spacer()
+                            Button(l("Continue", "Continua")) { send(.provider(.close)) }.buttonStyle(Pill()).keyboardShortcut(.defaultAction)
+                        }
+                    } else {
+                        ProviderSheetView(sheet: sheet, status: providers.status, canRestart: providers.canRestart,
+                                          setupStep: step, signInRetry: providers.setupSignInRetry, lang: lang, name: name) { send(.provider($0)) }
+                        if step == .key, sheet.pendingRequest == nil, !sheet.ended {
+                            Button(l.skipKey) { send(.skipOpenRouter) }.buttonStyle(LinkStyle()).disabled(sheet.busy)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 30)
+            }
+        }
+    }
+
+    @ViewBuilder private func providerRead(failed: Bool) -> some View {
+        if failed {
+            if providers.canReselectProvider {
+                Text(providers.status?.openRouter == nil
+                     ? l("The current settings don’t show a saved OpenRouter key. You can choose your main provider again.",
+                         "Nelle impostazioni attuali non risulta una chiave OpenRouter salvata. Puoi scegliere di nuovo il fornitore principale.")
+                     : l("OpenRouter is configured, but ChatGPT isn’t the main provider. You can choose your main provider again.",
+                         "OpenRouter è configurato, ma ChatGPT non è il fornitore principale. Puoi scegliere di nuovo il fornitore principale."))
+                    .font(Theme.body()).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
+                Button(l("Choose main provider", "Scegli il fornitore principale")) {
+                    send(.reselectProvider)
+                }.buttonStyle(Pill(filled: false))
+            } else if providers.canDeferProviderSetup {
+                Text(l.providerJournalWarning).font(Theme.body()).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
+                if providers.status?.openRouter == nil {
+                    Text(l.skipKeyWarning).font(Theme.body(13)).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
+                }
+                Button(l("Continue without changing providers", "Continua senza modificare i fornitori")) {
+                    send(.deferProviderSetup)
+                }.buttonStyle(Pill(filled: false))
+            } else {
+                Text(l("Briglia could not confirm the provider settings. Check again in a moment.",
+                       "Briglia non è riuscito a confermare le impostazioni del fornitore. Controlla di nuovo tra poco."))
+                    .font(Theme.body()).foregroundStyle(Theme.warn)
+            }
+            HStack {
+                if providers.sheet?.canGoBackInSetup == true {
+                    Button(l("Back", "Indietro")) { send(.back) }.buttonStyle(LinkStyle())
+                }
+                Spacer()
+                Button(l("Check again", "Controlla di nuovo")) { send(.provider(.refresh)) }.buttonStyle(Pill()).keyboardShortcut(.defaultAction)
+            }
+        } else {
+            ProgressView(l("Reading providers…", "Lettura dei fornitori…")).controlSize(.small)
         }
     }
 

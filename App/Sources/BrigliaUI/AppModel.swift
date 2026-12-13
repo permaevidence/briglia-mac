@@ -103,6 +103,8 @@ struct AppOutside {
     /// The install of the CLI on a clean Mac (Beta B design §3.3), its clean check (§3.1), the free space, and how long the
     /// Installing screen waits before it tries again by itself (tests stand in for each; nil: the real ones).
     var installCLI: ((_ progress: @escaping @Sendable (CLIInstallStep) -> Void) async -> CLIInstallOutcome)?
+    /// The file at the install destination on relaunch. Tests never inspect the user's binary.
+    var setupBinaryIdentity: ((String) -> ItemIdentity.Look)?
     var cleanCheck: (() -> CleanCheck.Result)?
     var freeBytes: (() -> Int64?)?
     var installRetry: Double?
@@ -180,6 +182,7 @@ struct AppOutside {
         if o.cliNow == nil { o.cliNow = { _, _ in nil } }
         // Nothing installs, nothing looks at the real home folder or measures the real disk.
         if o.installCLI == nil { o.installCLI = { _ in .failed("tests") } }
+        if o.setupBinaryIdentity == nil { o.setupBinaryIdentity = { _ in .absent } }
         if o.cleanCheck == nil { o.cleanCheck = { .notKnown("tests") } }
         if o.freeBytes == nil { o.freeBytes = { nil } }
         if o.startTools == nil { o.startTools = { _ in (.notKnown("tests"), nil) } }
@@ -350,6 +353,12 @@ actor UpdateDesk {
     func cleanUp() { updates.cleanUp() }
 }
 
+private extension Snapshot.AdoptionFacts {
+    func sameInstallation(as other: Snapshot.AdoptionFacts?) -> Bool {
+        executable == other?.executable && dataRoot == other?.dataRoot
+    }
+}
+
 @MainActor
 public final class AppModel: ObservableObject {
     @Published public var snapshot: Snapshot?
@@ -444,6 +453,14 @@ public final class AppModel: ObservableObject {
     private var viewSince = Date()
     private var lastView = ""
     private var probe: AccessProbe.Report?
+    private var mainWindowVisible = false
+    private var returningFromAccess = false
+    private var accessReturnQueued = false
+    private var accessCheckWanted = false
+    private var checkingAccess = false
+    /// The last confirmed decision for the installation whose promotion still needs acknowledgement.
+    private var pendingAccessSave: Snapshot.AdoptionFacts?
+    private var nextAccessCheck = Date.distantPast
     private var setupAssertion: IOPMAssertionID = 0
     private var lessAccessChosen = false
     /// The outcome (an operation the starter ended) that was already turned into a question.
@@ -513,6 +530,10 @@ public final class AppModel: ObservableObject {
     public convenience init() {
         self.init(outside: AppOutside(), live: true)
         documentsCheck = { DocumentsAccess.ask(home: $0) }
+        // Give access can also leave from Settings, with the main window closed.
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.becameActive() }
+        }
         // However the app ends (Quit, a logout): what pairing left open is closed first (Beta B design §6.2).
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.prepareToQuit() }
@@ -569,7 +590,7 @@ public final class AppModel: ObservableObject {
     public var showsLeave: Bool { leave != nil || leaveNotKnown }
 
     public var face: MainFace {
-        WindowModel.face(WindowInput(snapshot: snapshot, background: background, sameViewFor: Int(Date().timeIntervalSince(viewSince)),
+        WindowModel.face(WindowInput(snapshot: snapshotWithConfirmedAccess, background: background, sameViewFor: Int(Date().timeIntervalSince(viewSince)),
                                      documents: documentsShown, fullAccess: fullAccess,
                                      registrationExpected: onboarding.setupCompleted && leave == nil && !leaveNotKnown,
                                      leave: leaveFace, pairingWindowOpen: pairingFlow != nil,
@@ -1235,9 +1256,22 @@ public final class AppModel: ObservableObject {
         }
         shownAsk = max(shownAsk, n)
         if let new, new.view != lastView { lastView = new.view; viewSince = Date() }
+        if let pendingAccessSave, let new, new.recordsReadable, new.observed == true,
+           !pendingAccessSave.sameInstallation(as: new.adoption) {
+            self.pendingAccessSave = nil
+            // A Settings-only retry queued before this poll belongs to the old install.
+            if !mainWindowVisible { accessCheckWanted = false }
+        }
+        // A fresh window can inherit an unflushed rename from an earlier app process.
+        if var adoption = new?.adoption, adoption.permissionsPassed == "full",
+           let previous = adoption.unconfirmedPromotionFrom, previous == "partial" || previous == "less" {
+            adoption.permissionsPassed = previous
+            pendingAccessSave = adoption
+        }
         snapshot = new
         refreshSettings()
         reactToView()
+        checkAccessIfWanted()
     }
 
     func request(_ r: HostRequest, then: ((HostReply?) -> Void)? = nil) {
@@ -1248,6 +1282,83 @@ public final class AppModel: ObservableObject {
     }
 
     // MARK: the main window
+
+    private var canRecheckAccess: Bool { !placing && !needsSetup && !showsLeave }
+
+    /// Opening and gaining focus can happen together, before even the first starter snapshot.
+    /// Let the next poll serve both. A return during a slow probe still gets a fresh check.
+    public func mainWindow(visible: Bool) {
+        mainWindowVisible = visible
+        accessCheckWanted = visible && canRecheckAccess
+    }
+
+    public func becameActive() {
+        guard mainWindowVisible || returningFromAccess || (pendingAccessSave != nil && !checkingAccess) else { return }
+        // Once back from Settings, only starting the check consumes this return.
+        if returningFromAccess && canRecheckAccess { accessReturnQueued = true }
+        returningFromAccess = false
+        accessCheckWanted = canRecheckAccess
+    }
+
+    /// A poll can see the rename even when flushing the directory failed. Keep the
+    /// latest pass intact, but use the confirmed decision for both the banner and retry.
+    private var snapshotWithConfirmedAccess: Snapshot? {
+        guard let pendingAccessSave, var shown = snapshot, pendingAccessSave.sameInstallation(as: shown.adoption),
+              shown.adoption?.permissionsPassed == "full" else { return snapshot }
+        shown.adoption?.permissionsPassed = pendingAccessSave.permissionsPassed
+        return shown
+    }
+
+    /// The app can check its own child or a stopped installation it manages. A Terminal
+    /// owner, supervisor or unidentified lease holder has its own access.
+    private var accessTarget: Snapshot.AdoptionFacts? {
+        guard canRecheckAccess, background == .enabled, adoptionCounts,
+              let s = snapshotWithConfirmedAccess, s.recordsReadable, s.observed == true, !s.shuttingDown,
+              let a = s.adoption, a.hostedConsent, let saved = a.permissionsPassed,
+              saved == "partial" || saved == "less" || saved == "full",
+              s.view != "supervised", s.owner?.ownerKind != "supervised", s.owner?.supervisor != true, s.stored?.supervisor != true,
+              s.ownerIsOwnChild || (s.owner == nil && !s.ownerOutdated && !s.leaseHeld && !s.leaseNotKnown)
+        else { return nil }
+        return a
+    }
+
+    private func checkAccessIfWanted() {
+        guard accessCheckWanted || accessReturnQueued, !checkingAccess, now() >= nextAccessCheck, let target = accessTarget else { return }
+        accessCheckWanted = false
+        accessReturnQueued = false
+        checkingAccess = true
+        nextAccessCheck = now().addingTimeInterval(3)
+
+        // The starter runs a fresh __probe child. Only its positive answer can change a decision.
+        sendToStarter(.probeAccess) { [weak self] reply, _ in
+            guard let self else { return }
+            guard reply?.code == "ok", let report = reply?.probe, report.state != .couldNotCheck,
+                  let current = self.accessTarget, target.sameInstallation(as: current) else {
+                self.checkingAccess = false
+                return
+            }
+            guard report.state == .full, current.permissionsPassed != "full" else {
+                self.probe = report
+                self.refreshSettings()
+                self.checkingAccess = false
+                return
+            }
+            // Mark it pending before sending, since a poll can overtake the save reply.
+            self.pendingAccessSave = current
+            self.sendToStarter(.setPermissionsFor("full", adoption: AdoptionDigest.of(target.executable))) { [weak self] saved, asked in
+                guard let self else { return }
+                defer { self.checkingAccess = false }
+                guard saved?.code == "ok", let updated = saved?.snapshot, updated.adoption?.permissionsPassed == "full",
+                      updated.adoption?.unconfirmedPromotionFrom == nil,
+                      target.sameInstallation(as: updated.adoption), target.sameInstallation(as: self.accessTarget) else { return }
+                self.pendingAccessSave = nil
+                self.probe = report
+                self.take(updated, asked: asked)
+                // A newer pass may already be showing the saved record.
+                if self.settings.access != report.state { self.refreshSettings() }
+            }
+        }
+    }
 
     /// An operation the starter ended with a reason becomes the matching question, about that
     /// operation: its kind and its target, not whatever the window shows a moment later.
@@ -1384,7 +1495,10 @@ public final class AppModel: ObservableObject {
             withConsent(kind: "move") { [weak self] in self?.ask(.beginMove(instance: instance, whenIdle: true), kind: "move", instance: instance) }
         case .openLoginItems, .giveAccess, .openDocumentsSettings:
             // One table says which page each opens: the lab's script refuses by the same one.
-            if let page = Outside.systemSettingsPage(of: action) { open(.link(page)) }
+            if let page = Outside.systemSettingsPage(of: action) {
+                let opened = open(.link(page))
+                if action == .giveAccess, opened, canRecheckAccess { returningFromAccess = true }
+            }
         case .allowDocuments:
             askDocuments()
         case .keepAwake(let on):
@@ -1902,6 +2016,7 @@ public final class AppModel: ObservableObject {
         let before = onboarding
         onboarding.setupCompleted = false
         onboarding.registrationRequested = false
+        onboarding.providerSetupPending = nil
         guard save() else {
             onboarding = before
             leaveNotSaved = true
@@ -1914,6 +2029,7 @@ public final class AppModel: ObservableObject {
             return false
         }
         leave = nil
+        installedForSetup = false
         leaveNotSaved = false
         if onboarding.termsAccepted >= Onboarding.termsVersion { setup = .fullAccess(found: .looking, understood: false) }
         refreshSettings()
@@ -2237,6 +2353,7 @@ public final class AppModel: ObservableObject {
             }
         case .closed:
             leaveAgentMailEdit()
+            guard !inProviderSetup else { return }
             // A sign-in on the sheet is cancelled by its owner as the window goes (plan §21.5.2), also while it starts or
             // finishes (B3b round 2, note): only a provider save in flight keeps the sheet, to show its outcome.
             if let sheet = settings.providers.sheet {
@@ -2246,7 +2363,7 @@ public final class AppModel: ObservableObject {
                 if !saving { settings.providers.sheet = nil }
             }
         case .provider(let event):
-            provider(event)
+            if !inProviderSetup { provider(event) }
         case .opened:
             // The Settings window came back: what the providers pane shows is read again, and no change is offered on
             // the list it still shows until that read answers (round 2, finding 1).
@@ -2328,16 +2445,31 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    // MARK: setup (Beta A: adoption only)
+    // MARK: setup
 
-    public var setupSteps: Int { 5 }
+    // A completed journal alone can belong to an earlier, finished setup. Conversely,
+    // an install intent alone doesn't mean we placed the binary found on relaunch.
+    private var installedForSetup = false
+    private var setupBinary: String { CLIPaths.binFolder(home: home).appendingPathComponent(CLIPaths.binaryName).path }
+
+    nonisolated private static func matchesSetupInstall(_ path: String, paths: HostPaths, home: URL,
+                                                        identify: (String) -> ItemIdentity.Look) -> Bool {
+        guard let journal = InstallJournalFile.read(paths, home: home).value,
+              journal.schema == InstallJournal.currentSchema, journal.phase == .complete, journal.abandoned == nil,
+              let placed = journal.entries?.first(where: { $0.path == CLIPaths.binaryName })?.identity else { return false }
+        return identify(path) == .item(placed)
+    }
+
+    public var setupSteps: Int { installedForSetup ? 7 : 5 }
     public var setupStep: Int {
         switch setup {
         case .welcome: return 0
         case .fullAccess, .reinstall, .installing: return 1
         case .permissions: return 2
-        case .email, .move: return 3
-        case .done: return 4
+        case .provider(.key), .provider(.skipWarning): return 3
+        case .provider: return 4
+        case .email, .move: return setupSteps - 2
+        case .done: return setupSteps - 1
         }
     }
 
@@ -2547,6 +2679,7 @@ public final class AppModel: ObservableObject {
     /// runs): a failing or silent one goes to the friendly screen (§3.5), a passing one on to adoption. An install taken
     /// with the evidence of one release (which compares every file) needs none.
     private func checkFoundBundle(version: String) {
+        installedForSetup = false
         let proceed = { [weak self] in
             guard let self else { return }
             // The acceptance saved, or the consent again with what went wrong (B2b round 3, finding): nothing is adopted,
@@ -2563,11 +2696,16 @@ public final class AppModel: ObservableObject {
         setup = .fullAccess(found: .looking, understood: true)
         let env = cliEnvironment()
         let bundleCheck = outside.bundleCheck ?? { Finder.bundleCheck($0, environment: env) }
+        let pending = onboarding.providerSetupPending == true && !onboarding.setupCompleted && path == setupBinary
+        let paths = installPaths, home = self.home
+        let identify = outside.setupBinaryIdentity ?? ItemIdentity.of
         DispatchQueue.global().async { [weak self] in
             let broken = Self.brokenAfterConsent(path, bundleCheck: bundleCheck)
+            let resumeProviders = pending && Self.matchesSetupInstall(path, paths: paths, home: home, identify: identify)
             DispatchQueue.main.async {
                 guard let self, case .fullAccess(.looking, true) = self.setup else { return }
                 if let broken { return self.setup = .reinstall(.init(command: ReinstallCommand.line, reason: .broken, details: broken)) }
+                self.installedForSetup = resumeProviders
                 proceed()
             }
         }
@@ -2620,6 +2758,18 @@ public final class AppModel: ObservableObject {
         guard warningLasting(), !refusesInstall else {
             setup = .fullAccess(found: .looking, understood: false)
             return lookForBriglia()
+        }
+        // Cover a quit even between the journal reaching .complete and installEnded.
+        // Repair of an interrupted install goes through this same entry.
+        if onboarding.providerSetupPending != true {
+            onboarding.providerSetupPending = true
+            guard save() else {
+                onboarding.providerSetupPending = nil
+                i.problem = "failed"
+                i.details = ["journal"]
+                setup = .installing(i)
+                return
+            }
         }
         installRun += 1
         let run = installRun
@@ -2706,6 +2856,7 @@ public final class AppModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + (outside.installAdvance ?? 1.2)) { [weak self] in
             guard let self, run == self.installRun, case .installing(let shown) = self.setup, shown.installed else { return }
             if self.toolsStarting { return self.advanceAfterInstall(run) }
+            self.installedForSetup = true
             self.registerBackgroundItem()
             self.newAdoptAttempt()
             self.setup = self.permissionsScreen()
@@ -2884,7 +3035,7 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    private func permissionsScreen() -> SetupScreen {
+    func permissionsScreen() -> SetupScreen {
         let adopted = adoptionCounts
         return .permissions(.init(access: probe?.state, unavailable: probe?.unavailable ?? [], background: background,
                                   keepAwake: keepAwakeProposed ?? setupKeepAwake ?? false,
@@ -2896,6 +3047,7 @@ public final class AppModel: ObservableObject {
     public func setupWindow(visible: Bool) {
         guard !placing else { return }
         setupVisible = visible
+        if !visible, inProviderSetup { closeSetupProviderWindow() }
         // The window was closed on the email step: a check under way saves nothing when it returns, and the
         // key that was typed does not stay in the model. Only the save itself, once it runs, is waited for.
         if !visible, case .email(var e) = setup {
@@ -2999,6 +3151,14 @@ public final class AppModel: ObservableObject {
     }
 
     private func afterPermissions() {
+        if installedForSetup, snapshot?.adoption?.executable == setupBinary { return beginProviderSetup() }
+        installedForSetup = false
+        if onboarding.providerSetupPending != nil { onboarding.providerSetupPending = nil; save() }
+        afterProviderSetup()
+    }
+
+    func afterProviderSetup() {
+        if inProviderSetup { settings.providers.sheet = nil }
         // The step is offered when it is known that no key is saved. Unknown is not "none": the step is
         // then left for later (Settings has the same row), and it is not marked as seen.
         if !onboarding.emailStepSeen, let email = snapshot?.owner?.email ?? snapshot?.stored?.email, email.last4 == nil {
@@ -3086,6 +3246,26 @@ public final class AppModel: ObservableObject {
             recordPermissions("less")
         case (.next, .permissions(let p)):
             recordPermissions(p.access == .full ? "full" : "partial")
+        case (.provider(let event), .provider):
+            provider(event)
+        case (.back, .provider):
+            provider(.back)
+        case (.reselectProvider, .provider(.details)):
+            guard settings.providers.canReselectProvider, !providerChangeBlocked,
+                  let id = settings.providers.sheet?.savedFor, providerSettled.contains(id) else { return }
+            showProviderChoice()
+        case (.deferProviderSetup, .provider(let step)):
+            guard step != .skipWarning, settings.providers.canDeferProviderSetup, providerInFlight.isEmpty else { return }
+            // If the record became readable, return to normal reconciliation.
+            // Otherwise leave it intact and keep all changes blocked in Settings.
+            guard ProviderRequestsFile.read(providerRequestsFile) == nil else { return provider(.refresh) }
+            afterProviderSetup()
+        case (.skipOpenRouter, .provider(.key)):
+            guard let sheet = settings.providers.sheet, !sheet.busy, sheet.pendingRequest == nil,
+                  !sheet.saved, !sheet.ended else { return }
+            setup = .provider(.skipWarning)
+        case (.next, .provider(.skipWarning)):
+            showProviderChoice()
         case (.emailYes, .email(var e)):
             e.entering = true; setup = .email(e)
         case (.emailKey(let key), .email(var e)):
@@ -3157,6 +3337,7 @@ public final class AppModel: ObservableObject {
         case (.back, .email(let e)):
             guard e.status != "saving" else { return }
             mailEdit += 1
+            if installedForSetup { return beginProviderSetup(choosing: true) }
             setup = permissionsScreen()
         case (.moveNow, .move), (.moveWhenIdle, .move):
             guard let instance = snapshot?.owner?.instanceID else { return afterEmail() }
@@ -3208,6 +3389,8 @@ public final class AppModel: ObservableObject {
     @discardableResult
     private func completeSetup() -> Bool {
         guard adoptionCounts, let adoption = snapshot?.adoption, adoption.permissionsPassed != nil else { setup = permissionsScreen(); return false }
+        installedForSetup = false
+        onboarding.providerSetupPending = nil
         onboarding.setupCompleted = true; save()
         updateSetupAssertion()
         return true
@@ -3222,7 +3405,7 @@ public final class AppModel: ObservableObject {
         let generation = adoptGeneration
         guard let target = snapshot?.adoption?.executable else { return }
         request(.setPermissionsFor(value, adoption: AdoptionDigest.of(target))) { [weak self] reply in
-            guard let self, generation == self.adoptGeneration else { return }
+            guard let self, generation == self.adoptGeneration, case .permissions = self.setup else { return }
             // The window, too, still shows that install (a newer poll may show another; round 6 note).
             if reply?.code == "ok", self.adoptionCounts, reply?.snapshot?.adoption?.executable == target,
                self.snapshot?.adoption?.executable == target {

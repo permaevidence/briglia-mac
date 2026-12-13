@@ -47,6 +47,14 @@ public struct ProviderStatus: Equatable, Sendable {
     }
 
     public var rows: [Row]
+    var openRouter: Row? { rows.first { $0.id == "openrouter" } }
+    var chatGPTInUse: Bool { rows.contains { $0.id == "chatgpt" && $0.inUse } }
+    var activeServer: Row? {
+        rows.first { row in
+            if case .server = row.kind { return row.inUse }
+            return false
+        }
+    }
     public var active: String?
     public var capabilities: Set<String>
     /// The process that wrote this status may be different from the one the app launched.
@@ -163,6 +171,8 @@ public struct ProviderRequest: Codable, Equatable, Sendable {
     public var row: String?
     /// Set once Briglia answered "waiting": the ticket that cancels it.
     public var ticket: String?
+    /// Keep setup's outcome with its request across a relaunch. Older records lack this field.
+    public var fromSetup: Bool?
 
     public static func newID() -> String {
         "mac-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(16)

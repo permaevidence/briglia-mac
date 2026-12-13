@@ -69,14 +69,22 @@ public enum JSONFile {
 
     @discardableResult
     public static func write<T: Encodable>(_ value: T, to url: URL) -> Bool {
+        write(value, to: url, flushFolder: syncFolder)
+    }
+
+    static func write<T: Encodable>(_ value: T, to url: URL, flushFolder: (URL) -> Bool) -> Bool {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(value) else { return false }
-        return writeData(data, to: url)
+        return writeData(data, to: url, flushFolder: flushFolder)
     }
 
     @discardableResult
     public static func writeData(_ data: Data, to url: URL) -> Bool {
+        writeData(data, to: url, flushFolder: syncFolder)
+    }
+
+    private static func writeData(_ data: Data, to url: URL, flushFolder: (URL) -> Bool) -> Bool {
         let folder = url.deletingLastPathComponent()
         guard ensureFolder(folder) else { return false }
         let temp = folder.appendingPathComponent(".\(url.lastPathComponent).\(getpid()).\(UInt32.random(in: 0 ..< .max)).tmp")
@@ -96,7 +104,7 @@ public enum JSONFile {
         if ok, rename(temp.path, url.path) != 0 { ok = false }
         if !ok { unlink(temp.path); return false }
         // The new file is visible now; it is durable only once the folder is flushed too.
-        return syncFolder(folder)
+        return flushFolder(folder)
     }
 
     /// True when the file is gone afterwards (also when it was never there).

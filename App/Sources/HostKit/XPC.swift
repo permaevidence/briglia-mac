@@ -11,6 +11,8 @@ public struct Snapshot: Codable, Equatable, Sendable {
         public var hostedConsent: Bool
         public var hostedEstablished: Bool
         public var permissionsPassed: String?
+        /// Previous decision while the readable "full" still needs a directory flush.
+        public var unconfirmedPromotionFrom: String?
         public var cliVersion: String?
         public init(executable: String, dataRoot: String, hostedConsent: Bool, hostedEstablished: Bool, permissionsPassed: String?, cliVersion: String?) {
             self.executable = executable; self.dataRoot = dataRoot; self.hostedConsent = hostedConsent

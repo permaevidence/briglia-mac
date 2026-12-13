@@ -399,34 +399,39 @@ public struct SettingsView: View {
 
     // MARK: Advanced
 
+    var terminalProgramsSummary: String {
+        let folders = state.toolFolders
+        let count = (folders?.ran.entries.count ?? 0) + (folders?.shell.entries.count ?? 0)
+        if count == 0 {
+            return l("{name} looks for programs in the standard folders.", "{name} cerca i programmi nelle cartelle standard.")
+        }
+        let folderCount = count == 1 ? l("\(count) folder", "\(count) cartella") : l("\(count) folders", "\(count) cartelle")
+        return l("{name} uses the same programs you have in Terminal (\(folderCount)).",
+                 "{name} usa gli stessi programmi che hai nel Terminale (\(folderCount)).")
+    }
+
     @ViewBuilder private var advanced: some View {
         Card {
             VStack(alignment: .leading, spacing: 7) {
-                heading(l("Tool folders", "Cartelle degli strumenti"))
-                let folders = state.toolFolders
-                let count = (folders?.ran.entries.count ?? 0) + (folders?.shell.entries.count ?? 0)
-                if count == 0 {
-                    note(l("Briglia uses the standard tool folders.", "Briglia usa le cartelle standard degli strumenti."))
-                } else {
-                    note(folders?.ran.from == "live" || folders?.ran.from == "record"
-                         ? l("{name} keeps the tool folders it used in Terminal (\(count)).", "{name} mantiene le cartelle degli strumenti che usava nel Terminale (\(count)).")
-                         : l("From your shell (\(count)).", "Dalla tua shell (\(count))."))
-                }
-                if state.toolFoldersChanged { note(l("Some tool folders have changed.", "Alcune cartelle degli strumenti sono cambiate.")) }
+                heading(l("Programs from Terminal", "Programmi del Terminale"))
+                note(terminalProgramsSummary)
+                note(l("Installed something new? Refresh the list.", "Hai installato qualcosa di nuovo? Aggiorna l’elenco."))
+                if state.toolFoldersChanged { note(l("Briglia can’t find some folders on the list.", "Briglia non trova alcune cartelle dell’elenco.")) }
                 switch state.shellResult {
                 case nil: EmptyView()
-                case "ok"?: note(l("Read. The new list applies the next time {name} starts.", "Lette. Il nuovo elenco vale dal prossimo avvio di {name}."))
-                case "not_saved"?: note(l("The folders were read, but Briglia could not save them. Nothing changed. Try again.",
-                                          "Le cartelle sono state lette, ma Briglia non è riuscito a salvarle. Non è cambiato nulla. Riprova."), warn: true)
-                case "unsupported_shell"?: note(l("Briglia can read the folders of zsh and bash only.", "Briglia può leggere solo le cartelle di zsh e bash."), warn: true)
-                default: note(l("Briglia could not read your shell's folders.", "Briglia non è riuscito a leggere le cartelle della tua shell."), warn: true)
+                case "ok"?: note(l("List refreshed. {name} will use it next time it starts.", "Elenco aggiornato. {name} lo userà al prossimo avvio."))
+                case "not_saved"?: note(l("Briglia couldn’t save the new list. Nothing changed. Try again.",
+                                          "Briglia non è riuscito a salvare il nuovo elenco. Non è cambiato nulla. Riprova."), warn: true)
+                case "unsupported_shell"?: note(l("Refreshing the list only works with zsh or bash.", "Puoi aggiornare l’elenco solo con zsh o bash."), warn: true)
+                default: note(l("Briglia couldn’t refresh the list. Try again.", "Briglia non è riuscito ad aggiornare l’elenco. Riprova."), warn: true)
                 }
-                note(l("Reading runs your shell's start-up files once, as opening a new Terminal window does, and keeps only the list of tool folders.",
-                       "La lettura esegue una volta i file di avvio della tua shell, come quando apri una nuova finestra del Terminale, e conserva solo l'elenco delle cartelle degli strumenti."))
+                Text(l("Refreshing runs your shell’s start-up files once, just like opening a new Terminal window. Briglia keeps only the list of folders.",
+                       "Quando aggiorni l’elenco, Briglia esegue una volta i file di avvio della shell, come quando apri una nuova finestra del Terminale. Conserva solo l’elenco delle cartelle."))
+                    .font(Theme.body(10.5)).foregroundStyle(Theme.soft).fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Spacer()
                     if state.canRestart { Button(l("Restart {name}", "Riavvia {name}")) { send(.restart) }.buttonStyle(Pill(filled: false, small: true)) }
-                    Button(l("Read from my shell", "Leggi dalla mia shell")) { send(.readShell) }.buttonStyle(Pill(small: true))
+                    Button(l("Refresh list", "Aggiorna elenco")) { send(.readShell) }.buttonStyle(Pill(small: true))
                 }
             }
         }

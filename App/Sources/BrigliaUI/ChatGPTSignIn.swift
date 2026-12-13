@@ -32,6 +32,8 @@ public struct SignIn: Equatable, Sendable {
     public var restarting = false
     /// The app's own child of this attempt has not given its final answer yet; when it does, that answer is shown.
     public var awaitingChild = false
+    /// Its answer won't replace the recording failure, but another child must wait for it to exit.
+    var stoppingUnrecordedChild = false
     /// A running Briglia's attempt asked about with no answer, in a row (given up as "not known" after three).
     public var misses = 0
     /// The running Briglia's own id for the attempt this sheet follows (its `pending`, when it gave one): a status naming
@@ -51,7 +53,8 @@ public struct SignIn: Equatable, Sendable {
 
     /// The sentence for a final answer: both its `state` and its `outcome` (plan §21.5.2). nil: an unknown pair, shown
     /// with the CLI's own message and never as success.
-    public static func sentence(state: String?, outcome: String?, l: L) -> (text: String, success: Bool, again: Bool)? {
+    public static func sentence(state: String?, outcome: String?, l: L, inSetup: Bool = false,
+                                needsProviderCheck: Bool = false, childEnding: Bool = false) -> (text: String, success: Bool, again: Bool)? {
         switch (state, outcome) {
         case ("done"?, "signed_in"?):
             return (l("Signed in. {name} now uses ChatGPT.", "Accesso effettuato. {name} ora usa ChatGPT."), true, false)
@@ -63,12 +66,27 @@ public struct SignIn: Equatable, Sendable {
             return (l("Signed in, but {name} did not switch to ChatGPT. To use it, open the full settings.",
                       "Accesso effettuato, ma {name} non è passato a ChatGPT. Per usarlo, apri le impostazioni complete."), true, false)
         case ("done"?, "plan_usage_off"?):
+            if inSetup && needsProviderCheck {
+                return (l("Briglia needs permission to use your ChatGPT plan. Choose Check again before signing in to grant permission.",
+                          "Per usare ChatGPT devi consentire a Briglia di usare il tuo piano. Scegli Controlla di nuovo prima di accedere per dare il consenso."),
+                        false, true)
+            }
             return (l("You signed in without allowing Briglia to use your plan, so ChatGPT cannot be used yet. Sign in again and allow it.",
                       "Hai effettuato l'accesso senza consentire a Briglia di usare il tuo piano, quindi ChatGPT non si può ancora usare. Accedi di nuovo e consentilo."),
                     false, true)
         case ("failed"?, "refused"?):
             return (l("The sign-in was not saved.", "L'accesso non è stato salvato."), false, true)
         case ("failed"?, "error"?):
+            if inSetup && needsProviderCheck {
+                return (l("Briglia couldn’t confirm that your ChatGPT sign-in was saved. Choose Check again to read the provider settings or Done to return to provider selection.",
+                          "Briglia non è riuscito a confermare il salvataggio dell’accesso a ChatGPT. Scegli Controlla di nuovo per leggere le impostazioni del fornitore o Fine per tornare alla scelta del fornitore."),
+                        false, true)
+            }
+            if inSetup {
+                return (l("Briglia couldn’t confirm that your ChatGPT sign-in was saved. Sign in again or choose Done to return to provider selection.",
+                          "Briglia non è riuscito a confermare il salvataggio dell’accesso a ChatGPT. Accedi di nuovo o scegli Fine per tornare alla scelta del fornitore."),
+                        false, true)
+            }
             return (l("Briglia could not confirm that the sign-in was saved. If ChatGPT is not in the list, sign in again.",
                       "Briglia non è riuscito a confermare che l'accesso sia stato salvato. Se ChatGPT non è nell'elenco, accedi di nuovo."), false, true)
         case ("failed"?, "expired"?):
@@ -78,11 +96,25 @@ public struct SignIn: Equatable, Sendable {
                       "ChatGPT non ha completato l'accesso. Se usi uno spazio di lavoro Business, potrebbe non ammettere app esterne."), false, true)
         case ("unknown"?, "still_running"?):
             // The app's own child did not end when told to (round 1, finding 4): no new attempt beside it.
+            if inSetup {
+                return (l("Briglia couldn’t confirm that the ChatGPT sign-in stopped. You can finish it in your browser or let it expire at {t}.",
+                          "Briglia non è riuscito a confermare l’interruzione dell’accesso a ChatGPT. Puoi completarlo nel browser o lasciarlo scadere alle {t}."),
+                        false, false)
+            }
             return (l("Briglia could not confirm that the sign-in stopped. If you finish it in your browser, ChatGPT appears in the list; otherwise it ends by itself at {t}.",
                       "Briglia non è riuscito a confermare che l'accesso si sia fermato. Se lo completi nel browser, ChatGPT compare nell'elenco; altrimenti termina da solo alle {t}."),
                     false, false)
         case ("unknown"?, "not_recorded"?):
-            // The child could not be recorded, so no browser was opened and it was stopped (round 1, note).
+            if inSetup && childEnding {
+                return (l("Briglia couldn’t record the sign-in. Wait for this attempt to stop or choose Done to return to provider selection.",
+                          "Briglia non è riuscito a registrare l’accesso. Attendi che il tentativo termini o scegli Fine per tornare alla scelta del fornitore."),
+                        false, false)
+            }
+            if inSetup && needsProviderCheck {
+                return (l("Briglia couldn’t record the sign-in. Choose Check again to see if you can retry.",
+                          "Briglia non è riuscito a registrare l’accesso. Scegli Controlla di nuovo per verificare se puoi riprovare."),
+                        false, true)
+            }
             return (l("Briglia for Mac could not keep track of the sign-in, so it did not start it. Try again.",
                       "Briglia per Mac non è riuscito a tenere traccia dell'accesso, quindi non l'ha avviato. Riprova."), false, true)
         default:

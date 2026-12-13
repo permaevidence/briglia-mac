@@ -132,7 +132,7 @@ final class ToolFolderTests: XCTestCase {
         f.recordRan(path: "/node20/bin:/usr/bin", from: "live", at: 100, probe: probe)
         XCTAssertEqual(f.assemble(executable: "/Users/x/.local/bin/briglia", home: "/gone", probe: probe),
                        "/Users/x/.local/bin:/node20/bin:/usr/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/bin:/usr/sbin:/sbin")
-        // The user selects another Node, presses "Read from my shell": that reading is newer and decides.
+        // The user selects another Node and presses "Refresh list". The newer reading takes precedence.
         f.recordShell(.path("/node22/bin:/node20/bin:/usr/bin"), shellPath: "/bin/zsh", at: 200, probe: probe)
         XCTAssertTrue(f.assemble(executable: "/Users/x/.local/bin/briglia", home: "/gone", probe: probe).hasPrefix("/Users/x/.local/bin:/node22/bin:/node20/bin:"))
         // A later move from Terminal decides again.
@@ -325,14 +325,17 @@ final class ProbeTests: XCTestCase {
         let home = base.appendingPathComponent("home")
         let set = AccessProbe.paths(home: home.path)
         XCTAssertTrue(set.database.hasPrefix(home.path + "/") && set.folders.allSatisfy { $0.path.hasPrefix(home.path + "/") })
-        // Nothing there (a fresh account): nothing has been granted, so it reads as "not detected".
+        // No database or protected folders to check.
         var seen = AccessProbe.observe(home: home.path)
         XCTAssertEqual(seen, ["database": ENOENT, "Mail": ENOENT, "Safari": ENOENT, "Messages": ENOENT])
-        XCTAssertEqual(AccessProbe.classify(seen).state, .notDetected)
+        XCTAssertEqual(AccessProbe.classify(seen).state, .couldNotCheck)
+        try FileManager.default.createDirectory(atPath: set.folders[0].path, withIntermediateDirectories: true)
+        seen = AccessProbe.observe(home: home.path)
+        XCTAssertEqual(seen, ["database": ENOENT, "Mail": 0, "Safari": ENOENT, "Messages": ENOENT])
+        XCTAssertEqual(AccessProbe.classify(seen), AccessProbe.Report(state: .full, unavailable: []))
         // A readable database is full access, whatever else is there.
         try FileManager.default.createDirectory(atPath: (set.database as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: set.database, contents: Data())
-        try FileManager.default.createDirectory(atPath: set.folders[0].path, withIntermediateDirectories: true)
         seen = AccessProbe.observe(home: home.path)
         XCTAssertEqual(seen, ["database": 0, "Mail": 0, "Safari": ENOENT, "Messages": ENOENT])
         XCTAssertEqual(AccessProbe.classify(seen), AccessProbe.Report(state: .full, unavailable: []))
@@ -340,6 +343,44 @@ final class ProbeTests: XCTestCase {
         chmod(set.database, 0)
         seen = AccessProbe.observe(home: home.path)
         XCTAssertEqual(seen["database"], EACCES)
+        XCTAssertEqual(AccessProbe.classify(seen).state, .couldNotCheck)
+    }
+
+    func testALinkAboveTheHomeDoesNotBlockProtectedFolderReads() throws {
+        let parent = base.appendingPathComponent("users")
+        let alias = base.appendingPathComponent("linked-users")
+        try FileManager.default.createDirectory(at: parent.appendingPathComponent("home/Library/Mail"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: parent)
+        let seen = AccessProbe.observe(home: alias.appendingPathComponent("home").path)
+        XCTAssertEqual(seen, ["database": ENOENT, "Mail": 0, "Safari": ENOENT, "Messages": ENOENT])
+        XCTAssertEqual(AccessProbe.classify(seen).state, .full)
+    }
+
+    func testALinkToAReadableFolderCannotProveFullAccess() throws {
+        let home = base.appendingPathComponent("home")
+        let library = home.appendingPathComponent("Library")
+        let other = base.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: library.appendingPathComponent("Mail"), withDestinationURL: other)
+        try FileManager.default.createDirectory(at: library.appendingPathComponent("Safari"), withIntermediateDirectories: false)
+        let seen = AccessProbe.observe(home: home.path)
+        XCTAssertEqual(seen["database"], ENOENT)
+        XCTAssertNotEqual(try XCTUnwrap(seen["Mail"]), 0)
+        XCTAssertEqual(seen["Safari"], 0)
+        XCTAssertEqual(seen["Messages"], ENOENT)
+        XCTAssertEqual(AccessProbe.classify(seen).state, .couldNotCheck)
+    }
+
+    func testALinkAtLibraryCannotProveFullAccess() throws {
+        let home = base.appendingPathComponent("home")
+        let other = base.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: other.appendingPathComponent("Mail"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: home.appendingPathComponent("Library"), withDestinationURL: other)
+        let seen = AccessProbe.observe(home: home.path)
+        XCTAssertEqual(seen["database"], ENOENT)
+        XCTAssertNotEqual(try XCTUnwrap(seen["Mail"]), 0)
         XCTAssertEqual(AccessProbe.classify(seen).state, .couldNotCheck)
     }
 
@@ -435,16 +476,30 @@ final class SmallTableTests: XCTestCase {
         XCTAssertEqual(c(0, ["Mail": EPERM]).state, .full, "the database readable wins over everything else")
         XCTAssertEqual(c(EPERM, ["Mail": EPERM, "Safari": EPERM, "Messages": ENOENT]), AccessProbe.Report(state: .notDetected, unavailable: ["Mail", "Safari"]))
         XCTAssertEqual(c(EPERM, ["Mail": 0, "Safari": EPERM]), AccessProbe.Report(state: .partial, unavailable: ["Safari"]))
+        XCTAssertEqual(c(EPERM, ["Mail": 0, "Safari": 0, "Messages": 0]).state, .partial)
         XCTAssertEqual(c(EPERM, [:]).state, .notDetected)
-        // No privacy database at all (a fresh account): nothing granted, so it reads like a refusal (the virtual
-        // Mac's first install showed "Could not check" here).
-        XCTAssertEqual(c(ENOENT, ["Mail": EPERM]), AccessProbe.Report(state: .notDetected, unavailable: ["Mail"]))
-        XCTAssertEqual(c(ENOENT, [:]).state, .notDetected)
-        XCTAssertEqual(c(ENOENT, ["Mail": ENOENT, "Safari": ENOENT, "Messages": ENOENT]).state, .notDetected)
-        XCTAssertEqual(c(ENOENT, ["Mail": 0]).state, .partial, "a folder it can read is still some access")
         XCTAssertEqual(c(EACCES).state, .couldNotCheck)
+        XCTAssertEqual(c(EACCES, ["Mail": 0, "Safari": 0, "Messages": 0]).state, .couldNotCheck)
         XCTAssertEqual(c(EPERM, ["Mail": EIO]).state, .couldNotCheck)
         XCTAssertEqual(c(nil).state, .couldNotCheck)
+    }
+
+    func testAccessWithoutAUserDatabase() {
+        func check(_ mail: Int32, _ safari: Int32, _ messages: Int32) -> AccessProbe.Report {
+            AccessProbe.classify(["database": ENOENT, "Mail": mail, "Safari": safari, "Messages": messages])
+        }
+        XCTAssertEqual(check(0, 0, 0), AccessProbe.Report(state: .full, unavailable: []))
+        XCTAssertEqual(check(ENOENT, 0, ENOENT), AccessProbe.Report(state: .full, unavailable: []))
+        XCTAssertEqual(check(EPERM, EPERM, EPERM), AccessProbe.Report(state: .notDetected, unavailable: ["Mail", "Messages", "Safari"]))
+        XCTAssertEqual(check(EPERM, ENOENT, ENOENT), AccessProbe.Report(state: .notDetected, unavailable: ["Mail"]))
+        XCTAssertEqual(check(0, EPERM, ENOENT), AccessProbe.Report(state: .partial, unavailable: ["Safari"]))
+        XCTAssertEqual(check(ENOENT, ENOENT, ENOENT).state, .couldNotCheck)
+        XCTAssertEqual(check(0, EACCES, ENOENT).state, .couldNotCheck)
+        XCTAssertEqual(check(EPERM, 0, EIO), AccessProbe.Report(state: .couldNotCheck, unavailable: ["Mail"]))
+        XCTAssertEqual(AccessProbe.classify(["database": ENOENT]).state, .couldNotCheck)
+        XCTAssertEqual(AccessProbe.classify(["database": ENOENT, "Mail": 0]).state, .couldNotCheck)
+        XCTAssertEqual(AccessProbe.classify(["database": ENOENT, "Mail": ENOENT, "Safari": ENOENT,
+                                             "Messages": ENOENT, "documents": 0]).state, .couldNotCheck)
     }
 
     func testRequestsAreBounded() {
