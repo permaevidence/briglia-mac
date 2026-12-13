@@ -168,7 +168,7 @@ extension AppModel {
             DaemonSignInFile.write(record, daemonSignInFile)
             return pollDaemonSignIn(attempt)
         }
-        guard state == "waiting", let text = reply["url"] as? String, let url = URL(string: text), url.scheme == "https" else {
+        guard state == "waiting", let text = reply["url"] as? String, let url = URL(string: text), SignIn.acceptsAddress(url) else {
             return updateSignIn(attempt) { $0.phase = "ended"; $0.message = reply["message"] as? String }
         }
         let record = DaemonSignInRecord(pending: reply["pending"] as? String, expiresAt: expires)

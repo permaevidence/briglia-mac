@@ -1,0 +1,7 @@
+wait 60 row=6
+shot before-crash
+wait 120 row=9
+shot restarting
+wait 120 row=6
+shot recovered
+quit

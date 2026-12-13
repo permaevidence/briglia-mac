@@ -1,0 +1,108 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import BrigliaUI
+
+final class SetupWindowTests: XCTestCase {
+    func testCenterInTheVisibleAreaWithTheDockOnAnySide() {
+        let size = CGSize(width: 560, height: 668)
+        for visible in [
+            CGRect(x: 0, y: 80, width: 1440, height: 796),
+            CGRect(x: 90, y: 0, width: 1350, height: 876),
+            CGRect(x: 0, y: 0, width: 1350, height: 876),
+            CGRect(x: -1440, y: -120, width: 1440, height: 800)
+        ] {
+            let frame = SetupWindowFrame.frame(size: size, visible: visible)
+            XCTAssertTrue(visible.contains(frame))
+            XCTAssertEqual(frame.midX, visible.midX)
+            XCTAssertEqual(frame.midY, visible.midY)
+            XCTAssertEqual(frame.size, size)
+        }
+    }
+
+    func testResizingOnASmallDisplayKeepsTheTopUnderTheMenuBar() {
+        let visible = CGRect(x: 36, y: 60, width: 900, height: 580)
+        let short = SetupWindowFrame.frame(size: CGSize(width: 520, height: 360), visible: visible)
+        XCTAssertEqual(short.midY, visible.midY)
+        let tall = SetupWindowFrame.frame(size: CGSize(width: 560, height: 668), visible: visible)
+        XCTAssertEqual(tall.midX, visible.midX)
+        XCTAssertEqual(tall.maxY, visible.maxY)
+        XCTAssertEqual(tall.height, 668)
+        XCTAssertEqual(SetupWindowFrame.frame(size: visible.size, visible: visible), visible)
+    }
+
+    /// Ask AppKit to resolve Return against the hosted page's shortcuts. Sending keyDown
+    /// to the focused page instead could exercise only its onKeyPress fallback.
+    @MainActor
+    private func returnEvents(on page: SetupScreen) throws -> [SetupEvent] {
+        _ = NSApplication.shared
+        var events: [SetupEvent] = []
+        let view = SetupView(screen: page, step: 0, steps: 5, lang: .en) { events.append($0) }
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: Theme.setupSize),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        events.removeAll()
+        let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                                timestamp: ProcessInfo.processInfo.systemUptime,
+                                                windowNumber: window.windowNumber, context: nil,
+                                                characters: "\r", charactersIgnoringModifiers: "\r",
+                                                isARepeat: false, keyCode: 36))
+        _ = window.performKeyEquivalent(with: key)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        return events
+    }
+
+    @MainActor
+    func testEachPagesPrimaryButtonUsesReturn() throws {
+        let install = SetupScreen.Found.install(toolsBytes: 1, freeBytes: nil)
+        let permissions = SetupScreen.Permissions(access: .full, background: .enabled, keepAwake: false,
+                                                  keepAwakeState: "off", laptop: false)
+        let pages: [(SetupScreen, SetupEvent)] = [
+            (.welcome(accepted: true), .next),
+            (.fullAccess(found: .installed(version: "1.0"), understood: true), .next),
+            (.fullAccess(found: install, understood: true), .install),
+            (.fullAccess(found: .resume(), understood: true), .install),
+            (.permissions(permissions), .next),
+            (.email(.init()), .emailSkip),
+            (.email(.init(entering: true, key: "abcdefgh")), .emailSave),
+            (.email(.init(entering: true, status: "saved_unchecked")), .emailSkip),
+            (.move(busy: true, problem: nil), .moveWhenIdle),
+            (.move(busy: false, problem: nil), .moveNow),
+            (.done(.init(state: "off", keepAwake: nil, laptop: false)), .finish),
+            (.done(.init(state: "on", keepAwake: true, laptop: false, noChannel: true)), .pair),
+            (.reinstall(.init(command: "example")), .checkAgain),
+            (.installing(.init(problem: "failed")), .tryAgain),
+            (.installing(.init(problem: "interrupted")), .repair)
+        ]
+        for (page, event) in pages {
+            XCTAssertEqual(try returnEvents(on: page), [event], page.name)
+        }
+    }
+
+    @MainActor
+    func testReturnHonorsConsentAndDisabledStates() throws {
+        let disabled: [SetupScreen] = [
+            .welcome(accepted: false),
+            .fullAccess(found: .tooOld(version: "0.2.79"), understood: true),
+            .fullAccess(found: .installed(version: "1.0"), understood: false),
+            .fullAccess(found: .install(toolsBytes: 1, freeBytes: nil), understood: false),
+            .fullAccess(found: .install(toolsBytes: 1, freeBytes: 0), understood: true),
+            .fullAccess(found: .resume(), understood: false),
+            .permissions(.init(access: .full, background: .enabled, keepAwake: false, keepAwakeState: "off",
+                               laptop: false, lessAccessSheet: true)),
+            .email(.init(entering: true, key: "short")),
+            .reinstall(.init(command: "example", checking: true)),
+            .installing(.init(running: true)),
+            .installing(.init(problem: "writer_busy"))
+        ]
+        for page in disabled { XCTAssertEqual(try returnEvents(on: page), [], page.name) }
+    }
+}

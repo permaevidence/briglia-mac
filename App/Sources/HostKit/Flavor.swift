@@ -52,6 +52,12 @@ public enum Flavor {
     /// The lowest `host_api` this app can manage.
     public static let minimumHostAPI = 1
     public static let build = "0.1.0-beta-a.1"
+
+    public static func displayVersion(in info: [String: Any]? = Bundle.main.infoDictionary) -> String {
+        guard let version = info?["CFBundleShortVersionString"] as? String, !version.isEmpty else { return build }
+        return version
+    }
+
     /// This build's release sequence and version, as its signed manifest states them (design §8.2, §8.5). Stamped by
     /// the release workflow (B8); a development build is 0 and 0.0.0, so any release is newer than it.
     public static let releaseSequence = 0
@@ -107,7 +113,18 @@ public enum Flavor {
 
     /// The private storage roots a lab build gives every CLI process it starts; empty in a release build.
     public static func privateRoots(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [String: String] {
-        #if LAB && TESTER
+        #if DRIVER && B7_GUEST
+        var env = ["BRIGLIA_DEV_SIWC_ISSUER": "http://127.0.0.1:47393",
+                   "BRIGLIA_TELEGRAM_API_BASE": "http://127.0.0.1:47393/bot",
+                   "BRIGLIA_EXPERIMENTAL_PHONE": "1",
+                   "BRIGLIA_PHONE_LAB_RELAYS": "ws://127.0.0.1:47394,ws://127.0.0.1:47395",
+                   "BRIGLIA_TEST_LANDING_ROOT": VMRun.root.appendingPathComponent("landing").path]
+        // The global probe override also redirects OpenRouter. Use it only for Telegram fixtures.
+        if FileManager.default.fileExists(atPath: VMRun.root.appendingPathComponent("telegram-probe").path) {
+            env["BRIGLIA_DEV_PROBE_BASE"] = "http://127.0.0.1:47393"
+        }
+        return env
+        #elseif LAB && TESTER
         // Exactly what ~/.local/briglia-tester/bin/env.sh gives the test assistant (PATH comes from the tool folders).
         let root = labRoot(home: home)
         return ["XDG_CONFIG_HOME": root.appendingPathComponent("config").path, "XDG_DATA_HOME": root.appendingPathComponent("data").path,

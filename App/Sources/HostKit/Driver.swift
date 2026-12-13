@@ -38,7 +38,7 @@ public struct DriverConfig: Sendable {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let extra = Flavor.privateRoots(home: home)
         var config = DriverConfig(paths: .standard(home: home), home: home, places: Finder.fixedPlaces(home: home),
-                                  minimumVersion: "0.2.76", extraEnvironment: extra, starterExecutable: starterExecutable)
+                                  minimumVersion: CLIRelease.minimumVersion, extraEnvironment: extra, starterExecutable: starterExecutable)
         config.expectedDataRoot = Flavor.expectedDataRoot(home: home)
         config.standardFolders = Flavor.addsStandardFolders
         config.readsShell = Flavor.readsShell
@@ -1071,8 +1071,7 @@ public final class Driver: @unchecked Sendable {
         case .snapshot:
             return HostReply(code: "ok", snapshot: snapshot())
         case .findBriglia:
-            candidates = Finder.find(places: config.places, home: config.home, minimumVersion: config.minimumVersion,
-                                     environment: baseEnvironment().merging(["PATH": ToolFolders.systemFolders.joined(separator: ":")]) { a, _ in a })
+            candidates = findBriglia(in: config.places)
             return HostReply(code: "ok", snapshot: snapshot(), candidates: candidates)
         case .adopt(let index, let replace):
             return adopt(index: index, replace: replace)
@@ -1212,13 +1211,21 @@ public final class Driver: @unchecked Sendable {
         return HostReply(code: "ok", snapshot: snapshot())
     }
 
+    private func findBriglia(in places: [String]) -> [Finder.Candidate] {
+        Finder.find(places: places, home: config.home, minimumVersion: config.minimumVersion,
+                    environment: baseEnvironment().merging(["PATH": ToolFolders.systemFolders.joined(separator: ":")]) { a, _ in a })
+    }
+
     /// Design §8.1 step 3: the starter checks the candidate again and writes the adoption. Nothing is launched.
     private func adopt(index: Int, replace: Bool) -> HostReply {
         guard candidates.indices.contains(index) else { return HostReply(code: "refused", refusal: "stale", snapshot: snapshot()) }
         let candidate = candidates[index]
-        guard candidate.rejected == nil, !candidate.tooOld, Finder.pathProblem(candidate.path, home: config.home) == nil else {
-            return HostReply(code: "refused", refusal: "needs_repair", refusalDetail: candidate.rejected ?? "too_old", snapshot: snapshot())
+        func needsRepair(_ reason: String) -> HostReply {
+            HostReply(code: "refused", refusal: "needs_repair", refusalDetail: reason, snapshot: snapshot())
         }
+        guard candidate.rejected == nil, !candidate.tooOld else { return needsRepair(candidate.rejected ?? "too_old") }
+        guard let current = findBriglia(in: [candidate.path]).first else { return needsRepair("missing") }
+        guard current.rejected == nil, !current.tooOld else { return needsRepair(current.rejected ?? "too_old") }
         let records = readRecords()
         if records.adoption.isNotKnown || records.launch.isNotKnown || records.pending.isNotKnown {
             return HostReply(code: "refused", refusal: "needs_attention", refusalDetail: "records", snapshot: snapshot())

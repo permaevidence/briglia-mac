@@ -32,6 +32,8 @@ public enum PairingScreen: Equatable, Sendable {
     case choose
     /// The Telegram steps (plan §7.6, 6b).
     case telegram(TelegramScreen)
+    /// Pairing from Off would turn on background operation for the first time.
+    case iphoneConsent
     /// An iPhone: Briglia is being started for pairing, or the code is being made.
     case iphoneStarting
     /// An iPhone: the code to scan, or to copy as text, and the seconds it has left.
@@ -48,6 +50,7 @@ public enum PairingScreen: Equatable, Sendable {
 /// What the user does in the pairing window.
 public enum PairingEvent: Equatable, Sendable {
     case iphone
+    case confirmIPhone
     case telegram
     case newCode
     case copyCode
@@ -257,6 +260,8 @@ final class PairingFlow {
 
     private enum Mode: Equatable {
         case none
+        case confirming(Snapshot.AdoptionFacts)
+        case savingConsent
         /// Asked the starter for a pairing start; its reply has not come.
         case asking
         /// Briglia is starting by itself: its code will come from it, in place, once it answers.
@@ -316,6 +321,8 @@ final class PairingFlow {
         case .iphone:
             guard mode == .none || mode == .finished, telegram == nil else { return }
             begin()
+        case .confirmIPhone:
+            confirmIPhone()
         case .telegram:
             guard mode == .none || mode == .finished, telegram == nil else { return }
             beginTelegram()
@@ -430,6 +437,10 @@ final class PairingFlow {
     private func begin() {
         endAttempt()
         guard let s = port.snapshot(), let adoption = s.adoption else { return fail("no_starter") }
+        if s.owner == nil, s.desired != "running", !adoption.hostedConsent {
+            mode = .confirming(adoption)
+            return show(.iphoneConsent)
+        }
         let socket = DataRoot(adoption.dataRoot).socket
         show(.iphoneStarting)
         if let owner = s.owner {
@@ -453,6 +464,25 @@ final class PairingFlow {
                 }
                 self.started(id, reply)
             }
+        }
+    }
+
+    private func confirmIPhone() {
+        guard case .confirming(let install) = mode else { return }
+        guard let s = port.snapshot(), s.recordsReadable, s.adoption == install,
+              s.owner == nil, s.desired != "running" else { return fail("stale") }
+        mode = .savingConsent
+        show(.iphoneStarting)
+        let mine = attempt
+        port.starter(.setConsent) { [weak self] reply in
+            // Back, close or a newer attempt must never start pairing on a late save.
+            guard let self, self.attempt == mine, !self.closed, self.mode == .savingConsent else { return }
+            guard reply?.code == "ok" else { return self.fail("could_not_save") }
+            guard let current = self.port.snapshot(), current.recordsReadable,
+                  let saved = current.adoption, saved.hostedConsent,
+                  saved.executable == install.executable, saved.dataRoot == install.dataRoot
+            else { return self.fail("stale") }
+            self.begin()
         }
     }
 
@@ -480,7 +510,7 @@ final class PairingFlow {
         telegram?.tick()
         let now = port.now()
         switch mode {
-        case .none, .asking, .finished:
+        case .none, .confirming, .savingConsent, .asking, .finished:
             break
         case .waitingForOwner(let since):
             if now - since >= Self.ownerWait { return fail("no_answer") }
@@ -710,6 +740,8 @@ enum PairingWords {
                      "L'app per il telefono è disattivata nelle impostazioni di {name}. Attivala nelle impostazioni complete, poi riprova.")
         case "no_answer":
             return l("{name} did not answer. Try again.", "{name} non ha risposto. Riprova.")
+        case "could_not_save":
+            return l("Briglia could not save your choice. Try again.", "Briglia non è riuscita a salvare la tua scelta. Riprova.")
         case "not_known", "files":
             return l("{name} could not read its pairing data. Nothing was changed. Try again in a moment.",
                      "{name} non è riuscito a leggere i dati di abbinamento. Non è cambiato nulla. Riprova tra un momento.")

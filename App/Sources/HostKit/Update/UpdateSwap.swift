@@ -60,6 +60,8 @@ public struct UpdateTransaction: Codable, Equatable, Sendable {
     public var starterRuns: Int?
     /// Set before a bounded swap-back so a window can finish the registration after an interruption.
     public var restoreStarter: Bool?
+    /// The restored window saw an enabled item and may already have unregistered it.
+    public var registrationStarted: Bool?
     /// The staging folder holding the other copy: its name in this installation's `update-staging`, its device and inode,
     /// and the app's name inside its `unpacked` (round 1, finding 4). The other copy is only ever there.
     public var stagingName = ""
@@ -81,7 +83,13 @@ public enum UpdateTransactionFile {
         if case .value(let t) = record, (t.previous == nil) == (t.replacement == nil) { return .notKnown }
         return record
     }
-    @discardableResult public static func write(_ t: UpdateTransaction, _ paths: HostPaths) -> Bool { JSONFile.write(t, to: url(paths)) }
+    @discardableResult public static func write(_ t: UpdateTransaction, _ paths: HostPaths) -> Bool {
+        let saved = JSONFile.write(t, to: url(paths))
+        #if DRIVER
+        if saved { VMRun.interrupt(t.phase.rawValue) }
+        #endif
+        return saved
+    }
 }
 
 /// What is at a path: a bundle's two CDHashes, nothing, or something that cannot be told.
@@ -280,6 +288,9 @@ public final class UpdateSwapper: @unchecked Sendable {
         case .done:
             break
         }
+        #if DRIVER
+        VMRun.interrupt("swapped")
+        #endif
         if stops("swapped") { return .failed("stopped") }
         t.phase = .exchanged
         guard UpdateTransactionFile.write(t, paths) else { return .failed("record") }
@@ -299,8 +310,14 @@ public final class UpdateSwapper: @unchecked Sendable {
         }
         guard isNew(t) else { return swapBack(&t, reason: "identity") }
         guard proofs.starter(app) else { return swapBack(&t, reason: "proof_a") }
+        #if DRIVER
+        VMRun.proved("A")
+        #endif
         if t.replacement != nil, !isNew(t) { return swapBack(&t, reason: "identity") }
         guard proofs.window(app, t.txn, t.new.appCDHash, policy.appRequirement) else { return swapBack(&t, reason: "proof_b") }
+        #if DRIVER
+        VMRun.proved("B")
+        #endif
         if t.replacement != nil, !isNew(t) { return swapBack(&t, reason: "identity") }
         t.phase = .verified
         guard UpdateTransactionFile.write(t, paths) else { return .failed("record") }

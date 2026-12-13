@@ -41,7 +41,7 @@ extension CLIInstallTests {
     func testTheEvidenceRemovesOnlyWhatItMade() async throws {
         let r = try release()
         let s = try served(r)
-        do { let got = await installer(s).run(); XCTAssertEqual(got, .installed(version: "0.2.79", sequence: 140)) }
+        do { let got = await installer(s).run(); XCTAssertEqual(got, .installed(version: "0.2.80", sequence: 140)) }
         var placed: URL?
         s.duringDownload = {
             // While the evidence downloads, something else appears in its scratch folder.
@@ -49,7 +49,7 @@ extension CLIInstallTests {
             placed = self.paths.support.appendingPathComponent(scratch + "/theirs.txt")
             try? Data("theirs".utf8).write(to: placed!)
         }
-        guard case .oneRelease = await installer(s).evidence(binary: bin.appendingPathComponent("briglia").path, version: "0.2.79") else {
+        guard case .oneRelease = await installer(s).evidence(binary: bin.appendingPathComponent("briglia").path, version: "0.2.80") else {
             return XCTFail("no evidence")
         }
         let theirs = try XCTUnwrap(placed)

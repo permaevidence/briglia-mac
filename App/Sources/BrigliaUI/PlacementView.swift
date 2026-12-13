@@ -34,11 +34,12 @@ public struct PlacementView: View {
     static func message(_ result: PlacementResult, _ l: L) -> (text: String, button: String?) {
         let retry = l("Try again", "Riprova")
         switch result {
-        case .move(let target):
-            let folder = target.deletingLastPathComponent().path
-            let path = folder == "/Applications" ? folder : "~/Applications"
-            return (l("Move Briglia for Mac to \(path) to continue.", "Sposta Briglia per Mac in \(path) per continuare."),
+        case .move:
+            return (l("Move Briglia to your Applications folder to continue.", "Sposta Briglia nella cartella Applicazioni per continuare."),
                     l("Move to Applications and reopen", "Sposta in Applicazioni e riapri"))
+        case .waitingForLaunch:
+            return (l("Finishing the move. macOS may ask you to confirm.",
+                      "Spostamento in corso. macOS potrebbe chiederti di confermare."), nil)
         case .replace:
             return (l("The installed Briglia for Mac is damaged. You can replace it with this copy.",
                       "Briglia per Mac è danneggiato. Puoi sostituirlo con questa copia."),

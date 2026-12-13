@@ -14,6 +14,8 @@ final class PairingTests: XCTestCase {
         /// The starter's reply to each request (nil: no reply at all); `hold` keeps `beginPairing`'s for later.
         var reply: (HostRequest) -> HostReply? = { _ in HostReply(code: "ok") }
         var holdBegin = false
+        var holdConsent = false
+        var heldConsents: [(HostReply?) -> Void] = []
         /// Every `beginPairing` reply held, in the order they were asked.
         var heldBegins: [(HostReply?) -> Void] = []
         var heldBegin: ((HostReply?) -> Void)? { heldBegins.last }
@@ -89,6 +91,7 @@ final class PairingTests: XCTestCase {
         return PairingFlow(port: .init(
             starter: { r, then in
                 w.sent.append(r)
+                if r == .setConsent, w.holdConsent { w.heldConsents.append(then); return }
                 if case .beginPairing = r, w.holdBegin { w.heldBegins.append(then); return }
                 then(w.reply(r))
             },
@@ -206,6 +209,94 @@ final class PairingTests: XCTestCase {
     }
 
     // MARK: nothing runs: a pairing start (items 1 to 4)
+
+    private func freshInstall() -> Snapshot {
+        Screenshots.snap(view: "off", desired: nil, established: false, permissions: "less") {
+            $0.adoption?.hostedConsent = false
+            $0.stored = Screenshots.stored(telegram: false, phones: [])
+        }
+    }
+
+    func testFreshIPhonePairingWaitsForConfirmationAndSavedConsentBeforeStarting() throws {
+        let w = World()
+        w.snapshot = freshInstall()
+        w.phones = []
+        w.holdConsent = true
+        let start = recorded("first")
+        w.reply = { $0 == .beginPairing(instance: nil) ? start : HostReply(code: "ok") }
+        let f = flow(w)
+        f.handle(.iphone)
+        XCTAssertEqual(f.screen, .iphoneConsent)
+        f.handle(.back)
+        f.handle(.confirmIPhone)
+        XCTAssertEqual(f.screen, .choose)
+        XCTAssertTrue(w.sent.isEmpty)
+        f.handle(.iphone)
+        f.handle(.confirmIPhone)
+        f.handle(.confirmIPhone)
+        f.tick()
+        XCTAssertEqual(w.sent, [.setConsent])
+        let saved = try XCTUnwrap(w.heldConsents.first)
+        w.snapshot?.adoption?.hostedConsent = true
+        saved(HostReply(code: "ok", snapshot: w.snapshot))
+        XCTAssertEqual(w.sent, [.setConsent, .beginPairing(instance: nil), .pairingAlive(id: "first")])
+        XCTAssertTrue(w.asked.isEmpty)
+        w.snapshot = inCode("first")
+        f.tick()
+        XCTAssertEqual(w.asked, ["status", "pair"])
+        guard case .iphoneCode = f.screen else { return XCTFail("missing pairing code") }
+    }
+
+    func testIPhoneConsentFailureOrChangedInstallNeverStartsPairing() {
+        let replies: [HostReply?] = [nil, HostReply(code: "error"), HostReply(code: "ok")]
+        for reply in replies {
+            let w = World()
+            w.snapshot = freshInstall()
+            w.reply = { _ in reply }
+            let f = flow(w)
+            f.handle(.iphone)
+            f.handle(.confirmIPhone)
+            XCTAssertEqual(f.screen, .failed(reply?.code == "ok" ? "stale" : "could_not_save"))
+            XCTAssertEqual(w.sent, [.setConsent])
+            f.handle(.tryAgain)
+            XCTAssertEqual(f.screen, .iphoneConsent)
+            w.snapshot?.adoption?.executable = "/another"
+            f.handle(.confirmIPhone)
+            XCTAssertEqual(f.screen, .failed("stale"))
+            XCTAssertEqual(w.sent, [.setConsent])
+        }
+    }
+
+    func testLateIPhoneConsentCannotStartAfterBackCloseOrAnotherAttempt() throws {
+        let w = World()
+        w.snapshot = freshInstall()
+        w.holdConsent = true
+        let f = flow(w)
+        f.handle(.iphone)
+        f.handle(.confirmIPhone)
+        let first = try XCTUnwrap(w.heldConsents.first)
+        f.handle(.back)
+        f.handle(.iphone)
+        f.handle(.confirmIPhone)
+        XCTAssertEqual(w.heldConsents.count, 2)
+        w.snapshot?.adoption?.hostedConsent = true
+        first(HostReply(code: "ok", snapshot: w.snapshot))
+        XCTAssertEqual(f.screen, .iphoneStarting)
+        f.close()
+        w.heldConsents.last?(HostReply(code: "ok", snapshot: w.snapshot))
+        XCTAssertEqual(w.sent, [.setConsent, .setConsent])
+        XCTAssertTrue(w.asked.isEmpty)
+    }
+
+    func testIPhoneInPlaceNeedsNoBackgroundConsent() {
+        let w = World()
+        w.snapshot = running()
+        w.snapshot?.adoption?.hostedConsent = false
+        let f = flow(w)
+        f.handle(.iphone)
+        XCTAssertTrue(w.sent.isEmpty)
+        XCTAssertEqual(w.asked, ["status", "pair"])
+    }
 
     /// The reply carries the operation's id; the first heartbeat goes at once (the acknowledgement), then every 2 s; the
     /// code is asked for only once the child has taken its baseline; a new phone pairs; closing then withdraws nothing.

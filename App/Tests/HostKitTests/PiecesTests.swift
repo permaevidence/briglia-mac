@@ -243,7 +243,7 @@ final class FinderTests: XCTestCase {
     }
     override func tearDown() { try? FileManager.default.removeItem(at: home.deletingLastPathComponent()) }
 
-    func script(_ rel: String, _ body: String = "echo 'briglia 0.2.76'") -> String {
+    func script(_ rel: String, _ body: String = "echo 'briglia 0.2.80'") -> String {
         let path = home.appendingPathComponent(rel).path
         try! "#!/bin/sh\n\(body)\n".write(toFile: path, atomically: true, encoding: .utf8)
         chmod(path, 0o755)
@@ -285,12 +285,12 @@ final class FinderTests: XCTestCase {
 
     func testFindReportsWhatItAcceptsAndWhy() {
         let good = script(".local/bin/briglia")
-        let old = script(".local/bin/briglia-old", "echo 'briglia 0.2.74'")
+        let old = script(".local/bin/briglia-old", "echo 'briglia 0.2.79'")
         let mute = script(".local/bin/briglia-mute", "exit 3")
         let found = Finder.find(places: [good, old, mute, home.appendingPathComponent("absent").path, "/bin/sh"], home: home,
-                                minimumVersion: "0.2.76", environment: ["PATH": "/usr/bin:/bin"])
+                                minimumVersion: CLIRelease.minimumVersion, environment: ["PATH": "/usr/bin:/bin"])
         XCTAssertEqual(found.map(\.path), [good, old, mute, "/bin/sh"], "a place with nothing in it is not a candidate")
-        XCTAssertEqual(found[0], Finder.Candidate(path: good, version: "0.2.76", rejected: nil, tooOld: false))
+        XCTAssertEqual(found[0], Finder.Candidate(path: good, version: "0.2.80", rejected: nil, tooOld: false))
         XCTAssertEqual(found[1].tooOld, true)
         XCTAssertEqual(found[2].rejected, "no_version")
         XCTAssertEqual(found[3].rejected, "outside_home", "an executable outside the rules is never run, not even for its version")

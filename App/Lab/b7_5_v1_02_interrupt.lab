@@ -1,0 +1,9 @@
+wait 60 setup=welcome
+setup acceptTerms
+setup next
+wait 60 found=install
+setup understood
+shot install-consent
+vm install
+wait 400 setup=permissions
+quit

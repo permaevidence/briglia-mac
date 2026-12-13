@@ -110,8 +110,8 @@ struct AppOutside {
     var uncopy: (() -> Void)?
     /// Copies plain text (the reinstall command, Beta B design §3.5).
     var copyText: ((String) -> Void)?
-    /// Beta A's discovery of an installed Briglia (D1), for [Check again]: tests never look at the real places.
-    var findBriglia: (() -> [Finder.Candidate])?
+    /// Discovery at first run and on [Check again]. Tests never look at the real places.
+    var findBriglia: ((_ minimumVersion: String) -> [Finder.Candidate])?
     /// The install of the CLI on a clean Mac (Beta B design §3.3), its clean check (§3.1), the free space, and how long the
     /// Installing screen waits before it tries again by itself (tests stand in for each; nil: the real ones).
     var installCLI: ((_ progress: @escaping @Sendable (CLIInstallStep) -> Void) async -> CLIInstallOutcome)?
@@ -183,7 +183,7 @@ struct AppOutside {
         if o.phone == nil { o.phone = { _, _, then in then(nil) } }
         if o.phoneNow == nil { o.phoneNow = { _, _ in nil } }
         if o.copyText == nil { o.copyText = { _ in } }
-        if o.findBriglia == nil { o.findBriglia = { [] } }
+        if o.findBriglia == nil { o.findBriglia = { _ in [] } }
         if o.verifyInstall == nil { o.verifyInstall = { _ in .notKnown("not looked at") } }
         if o.fingerprintCLI == nil { o.fingerprintCLI = { _ in nil } }
         if o.copy == nil { o.copy = { _, _ in } }
@@ -286,7 +286,13 @@ struct AppUpdates: Sendable {
         var made: (checker: UpdateChecker, installer: UpdateInstaller) {
             lock.lock(); defer { lock.unlock() }
             if let _made { return _made }
+            #if DRIVER && B7_GUEST
+            // B7 test copies are Developer ID signed locally. Stapling is exercised in V4b.
+            var p = policy()
+            p.requireNotarization = false
+            #else
             let p = policy()
+            #endif
             let transport = URLSessionUpdateTransport(allowLoopbackHTTP: Flavor.allowsLoopbackUpdates)
             let bundle = Bundle.main
             let running = Int(bundle.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? Int.max
@@ -384,7 +390,8 @@ public final class AppModel: ObservableObject {
     private var retryPlacementAt: Date?
     private var copyToOpen: InstalledCopy?
     private var reopening: Bool { copyToOpen != nil }
-    private var openingTimeout: (deadline: Double, fail: () -> Void)?
+    private var openingAttempt: UUID?
+    private var openingDeadline: Double?
     private var installing: Bool { updateInstalling || switchingUpdate }
     /// The Documents folder as the app last found it. A question that was open when the app quit is not an answer.
     @Published public private(set) var documents: DocumentsAccess = .unknown
@@ -408,6 +415,34 @@ public final class AppModel: ObservableObject {
     /// The ticket of the window's first check: only a check that began since may offer a release, so whatever was
     /// left unsaved before the app last quit cannot bring an offer back.
     private var updateLaunchSerial: Int?
+    #if DRIVER
+    // Only the window's own successfully published plain check can satisfy a story.
+    public private(set) var vmCheckAttempt = 0
+    private var vmPublishedSerial: Int?
+    var vmCheckedNotice: UpdateNotice? {
+        guard updateNoted, !updateChecking, !installing, !updateCheckFailed, updateUnsaved == nil,
+              let current = updateView?.current, current.serial == vmPublishedSerial,
+              current == updateNotice, current == settings.update else { return nil }
+        return current
+    }
+
+    /// Before Check now, the starter can own the displayed result. Check the actual
+    /// Settings notice (including its Last checked time) independently of ownership.
+    var vmRecoveryNoticeIsClean: Bool {
+        guard vmCheckAttempt == 1, updateNoted, let view = updateView, view.floor >= Flavor.releaseSequence,
+              !updateChecking, !settings.updateChecking, !settings.updateInstalling, !settings.updateReopening,
+              !settings.updateCouldNotCheck else { return false }
+        guard let shown = settings.update else {
+            // An installed offer can remain in the records without appearing in Settings.
+            guard let stored = view.notice else { return true }
+            guard stored.kind == .offer, let sequence = stored.sequence else { return false }
+            return sequence <= view.floor
+        }
+        guard let first = updateLaunchSerial, let launch = lastNoteAttempt else { return false }
+        return shown == view.notice && shown == updateNotice && shown.kind != .offer &&
+            shown.serial >= first && shown.checkedAt >= launch && shown.checkedAt <= now()
+    }
+    #endif
     /// A result, or a [Later], that could not be saved yet: nothing is offered until it is (the poll saves it again).
     private var updateUnsaved: UnsavedUpdate?
     /// The stamp of the newest look at the records applied.
@@ -663,7 +698,12 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    public func quitPlacement() { if placing { quitApp() } }
+    public func quitPlacement() {
+        guard placing else { return }
+        openingAttempt = nil
+        openingDeadline = nil
+        quitApp()
+    }
 
     // MARK: updates (Beta B design §8.3–§8.5)
 
@@ -693,6 +733,16 @@ public final class AppModel: ObservableObject {
         guard updateNoted, !updateNoTicket, !updateChecking, !updateInstalling, updateUnsaved == nil,
               let v = updateView, let n = v.current, let first = updateLaunchSerial, n.serial >= first else { return nil }
         return n.offered(now: now(), floor: max(v.floor, Flavor.releaseSequence), buildVersion: Flavor.releaseVersion)
+    }
+
+    /// The final check before a swap records an offer for the build now running. Hide that
+    /// result and its time together, while keeping the history of newer offers put off with Later.
+    private var settingsUpdate: UpdateNotice? {
+        guard let view = updateView else { return settings.update } // Keep the last display on a failed read.
+        guard let notice = view.notice, notice.kind == .offer else { return view.notice }
+        guard let sequence = notice.sequence, sequence > max(view.floor, Flavor.releaseSequence),
+              let version = notice.version, UpdateProducts.isNewer(version, than: Flavor.releaseVersion) else { return nil }
+        return notice
     }
 
     /// At launch: this build noted as run, the records looked at, and one check of the window's. All of it off the main
@@ -769,7 +819,7 @@ public final class AppModel: ObservableObject {
             question = nil
         }
         let offered = updateOffered()
-        if settings.update != updateNotice || settings.updateChecking != updateChecking || settings.updateInstalling != installing
+        if settings.update != settingsUpdate || settings.updateChecking != updateChecking || settings.updateInstalling != installing
             || settings.updateCouldNotCheck != updateCheckFailed || settings.updateOffered != offered?.version
             || settings.updateDigest != offered?.digest || settings.updateReopening != reopening {
             refreshSettings()
@@ -800,6 +850,11 @@ public final class AppModel: ObservableObject {
     public func checkForUpdates() {
         guard !placing else { return }
         guard !updateChecking, !updateInstalling, !reopening else { return }
+        #if DRIVER
+        let previous = max(updateView?.checkSerial ?? 0, updateNotice?.serial ?? 0)
+        vmCheckAttempt += 1
+        vmPublishedSerial = nil
+        #endif
         updateChecking = true
         nextUpdateCheck = now().addingTimeInterval(UpdateSchedule.interval)
         updateShown()
@@ -808,6 +863,12 @@ public final class AppModel: ObservableObject {
             let c = await self.desk.check(bound: nil)
             self.updateChecking = false
             self.checked(c)
+            #if DRIVER
+            if let c, case .published(let view) = c.published, c.notice.serial > previous,
+               view.current == c.notice {
+                self.vmPublishedSerial = c.notice.serial
+            }
+            #endif
         }
     }
 
@@ -877,29 +938,45 @@ public final class AppModel: ObservableObject {
         question = Questions.updateDamaged(l)
     }
 
-    /// Launch Services knows this instance by the same path. Give each request its own answer so a late
-    /// callback after a timeout cannot quit the window or interrupt a retry.
+    /// A placement can wait for macOS confirmation beyond the deadline. Only the current
+    /// request may act on a reply, even when two requests name the same app.
     private func openInstalledApp(_ copy: InstalledCopy) {
         copyToOpen = copy
+        let attempt = UUID()
+        openingAttempt = attempt
         let target: URL
         if case .placed(let app) = copy {
             target = app
             placement = nil
         } else { target = desk.updates.installed }
-        var answered = false
         let finish: (Bool) -> Void = { [weak self] opened in
-            guard let self, !answered else { return }
-            answered = true
-            self.openingTimeout = nil
+            guard let self, self.openingAttempt == attempt else { return }
+            self.openingAttempt = nil
+            self.openingDeadline = nil
             if opened { self.quitApp() }
             else if case .placed(let app) = copy {
                 self.placement = .open(app)
                 self.question = Questions.placementOpening(self.l)
             } else { self.question = Questions.openAgain(self.l, restored: copy == .restored) }
         }
-        if open(.application(target), launched: finish), !answered {
-            openingTimeout = (desk.updates.monotonic() + 10, { finish(false) })
-        } else if placing && !answered { finish(false) }
+        if open(.application(target), launched: finish) {
+            if openingAttempt == attempt { openingDeadline = desk.updates.monotonic() + 10 }
+        } else if placing { finish(false) }
+    }
+
+    private func checkOpeningDeadline() {
+        guard let deadline = openingDeadline, desk.updates.monotonic() >= deadline, let copy = copyToOpen else { return }
+        openingDeadline = nil
+        if case .placed = copy {
+            placement = .waitingForLaunch
+        } else {
+            openingAttempt = nil
+            question = Questions.openAgain(l, restored: copy == .restored)
+        }
+    }
+
+    var updateRequest: @Sendable (String, HostRequest) async -> HostReply? {
+        outside.updateRequest ?? { requirement, request in await HostClient.pinned(requirement, request) }
     }
 
     /// Recovery first, then one look for the authenticated starter. A pending hand-over, a disabled item or a
@@ -907,7 +984,7 @@ public final class AppModel: ObservableObject {
     private func switchPass() async {
         let starter = UpdateStarter(
             enabled: { [weak self] in await self?.starterEnabled() ?? false },
-            request: outside.updateRequest ?? { requirement, request in await HostClient.pinned(requirement, request) },
+            request: updateRequest,
             launches: outside.starterLaunches ?? { UpdateStarter.Launches.read(using: .system) },
             restore: { [weak self] in await self?.restoreStarter() ?? false })
         let result = await desk.windowPass(starter)
@@ -941,8 +1018,20 @@ public final class AppModel: ObservableObject {
     /// Only a rollback of an enabled item may replace the registration. The starter it starts reads the intent
     /// afresh, including an Off while the old one waited for idle or while macOS was unregistering it.
     private func restoreStarter() async -> Bool {
-        guard starterEnabled() else { return true }
-        let removed: Bool = await withCheckedContinuation { reply in
+        refreshBackground()
+        guard !showsLeave, background != .requiresApproval else { return true }
+        if background == .enabled {
+            guard await unregisterForRestore() else { return false }
+            refreshBackground()
+            guard !showsLeave else { return false }
+        }
+        // After a failed registration the next pass can start here with no item to remove.
+        if background == .notRegistered { registerAgain() }
+        return background == .enabled || background == .requiresApproval
+    }
+
+    private func unregisterForRestore() async -> Bool {
+        await withCheckedContinuation { reply in
             var answered = false
             let finish: (Bool) -> Void = { ok in
                 guard !answered else { return }
@@ -952,17 +1041,12 @@ public final class AppModel: ObservableObject {
             unregister(finish)
             DispatchQueue.main.asyncAfter(deadline: .now() + LeaveRules.verifyBound) { finish(false) }
         }
-        refreshBackground()
-        guard removed, !showsLeave else { return false }
-        if background == .requiresApproval { return true }
-        registerAgain()
-        return background == .enabled || background == .requiresApproval
     }
 
     /// From the poll: the records looked at again (others' checks, the floor), anything unsaved saved again, the build
     /// noted again until it is, and the window's own daily check. None of it on the main thread.
     private func pollUpdates() {
-        if let timeout = openingTimeout, desk.updates.monotonic() >= timeout.deadline { timeout.fail() }
+        checkOpeningDeadline()
         let t = now()
         if switchingUpdate, !switchInFlight, t >= nextSwitchPass || switchBackground != background {
             switchInFlight = true
@@ -1047,7 +1131,7 @@ public final class AppModel: ObservableObject {
 
     func poll() {
         if placing {
-            if let timeout = openingTimeout, desk.updates.monotonic() >= timeout.deadline { timeout.fail() }
+            checkOpeningDeadline()
             if let retryPlacementAt, now() >= retryPlacementAt { place(.inspect) }
             return
         }
@@ -1247,7 +1331,7 @@ public final class AppModel: ObservableObject {
         case .installUpdate(let digest, _):
             installUpdate(digest)
         case .openAgain:
-            if let copyToOpen, openingTimeout == nil { openInstalledApp(copyToOpen) }
+            if let copyToOpen, openingDeadline == nil { openInstalledApp(copyToOpen) }
         case .start:
             pressOn()
         case .stop(let instance, let confirmed):
@@ -1881,6 +1965,13 @@ public final class AppModel: ObservableObject {
     /// Everything the app opens outside itself: System Settings, the browser, Terminal, Finder.
     @discardableResult
     func open(_ opening: Opening, launched: ((Bool) -> Void)? = nil) -> Bool {
+        #if DRIVER
+        if CommandLine.arguments.contains("--lab-script") {
+            if case .application = opening { VMRun.handoff() }
+            refusedOpening?(opening)
+            return false
+        }
+        #endif
         if refuses(opening) { return false }
         if let made = outside.workspace {
             let opened = made(opening)
@@ -2069,8 +2160,7 @@ public final class AppModel: ObservableObject {
 
     private func refreshSettings() {
         settings.name = name
-        settings.appVersion = Flavor.releaseSequence == 0 ? Flavor.build : Flavor.releaseVersion
-        settings.update = updateNotice
+        settings.update = settingsUpdate
         settings.updateChecking = updateChecking
         settings.updateInstalling = installing
         settings.updateReopening = reopening
@@ -2295,16 +2385,24 @@ public final class AppModel: ObservableObject {
     /// Where the app's own install of the CLI keeps its journal: the app's real support folder only for the app itself.
     var installPaths: HostPaths { live ? HostPaths.standard(home: home) : HostPaths(support: supportFolder.appendingPathComponent("host")) }
 
+    private func cliDiscovery() -> () -> [Finder.Candidate] {
+        let home = self.home
+        let places = Finder.fixedPlaces(home: home)
+        let env = cliEnvironment()
+        let find = outside.findBriglia ?? { minimum in
+            Finder.find(places: places, home: home, minimumVersion: minimum, environment: env)
+        }
+        return { find(CLIRelease.minimumVersion) }
+    }
+
     /// [Check again] on the reinstall screen (§3.5): Beta A's discovery again; a healthy install goes on to its adoption.
     /// After interference in the app's own install (this screen's reason, or its journal abandoned), only with the
     /// evidence of one release: the binary and every bundle file are, file by file, the authenticated archive of the
     /// version it reports (§18 N2). Otherwise the screen stays, with what differs in its details.
     private func checkReinstalled() {
         guard case .reinstall(let shown) = setup else { return }
-        let places = Finder.fixedPlaces(home: home)
-        let env = cliEnvironment()
+        let find = cliDiscovery()
         let home = self.home
-        let find = outside.findBriglia
         let paths = installPaths
         let byReason = shown.reason == .interference
         let verify = outside.verifyInstall ?? { candidate in
@@ -2316,7 +2414,7 @@ public final class AppModel: ObservableObject {
             // The journal is read here, off the window's thread, and never waits on anything but a plain file (B2a round 2,
             // finding 7).
             let needsEvidence = byReason || CLIInstaller.needsEvidence(paths, home: home)
-            let found = find?() ?? Finder.find(places: places, home: home, minimumVersion: CLIRelease.minimumVersion, environment: env)
+            let found = find()
             let good = found.first(where: { $0.rejected == nil && !$0.tooOld })
             var evidence: InstalledEvidence?
             if let good, needsEvidence { evidence = await verify(good) }
@@ -2367,14 +2465,10 @@ public final class AppModel: ObservableObject {
     }
 
     private func lookForBriglia() {
-        let places = Finder.fixedPlaces(home: home)
-        let env = cliEnvironment()
+        let find = cliDiscovery()
         let home = self.home
         let paths = installPaths
         let bound = verifiedCLI != nil
-        // A model made outside the app looks only through its stand-ins: no test ever runs a program it finds, or looks at
-        // the real home folder.
-        let find = outside.findBriglia
         // A build for tests never offers the install (B2b round 1, note 7): it does not look at the real home folder.
         let clean: () -> CleanCheck.Result = refusesInstall ? { .notKnown("a test build of this app does not install Briglia") }
             : outside.cleanCheck ?? { CleanCheck.look(home: home) }
@@ -2385,7 +2479,7 @@ public final class AppModel: ObservableObject {
             // After interference in the app's own install, only an install with the evidence of one release is adopted:
             // without it, the friendly screen asks for it (§18 N2).
             let needsEvidence = record != .unfinished && !bound && CLIInstaller.needsEvidence(paths, home: home)
-            let found = needsEvidence || record == .unfinished ? [] : (find?() ?? Finder.find(places: places, home: home, minimumVersion: "0.2.76", environment: env))
+            let found = needsEvidence || record == .unfinished ? [] : find()
             // Nothing found: only a Mac with no trace of Briglia is installed on (§3.1, §18 N1).
             let check: CleanCheck.Result? = record == .nothing && !needsEvidence && found.isEmpty ? clean() : nil
             let space = check == .clean ? free() : nil
@@ -3148,7 +3242,11 @@ public final class AppModel: ObservableObject {
                 return
             }
             // After interference, only the install whose evidence was taken (B2a round 2, finding 2).
-            guard let index = candidates.firstIndex(where: { $0.rejected == nil && !$0.tooOld && (bound == nil || $0.path == bound?.binary) }) else {
+            guard let index = candidates.firstIndex(where: { candidate in
+                guard candidate.rejected == nil, !candidate.tooOld, let version = candidate.version,
+                      Finder.isAtLeast(version, CLIRelease.minimumVersion) else { return false }
+                return bound == nil || candidate.path == bound?.binary
+            }) else {
                 self.adopting = false
                 self.adoptProblem = "not_found"
                 return

@@ -61,7 +61,22 @@ final class LabScript {
         out = URL(fileURLWithPath: files.out)
         lines = text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("#") }
         try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
-        model.refusedOpening = { [weak self] opening in self?.log("REFUSED open \(opening): a lab build opens nothing outside the app") }
+        #if DRIVER
+        guard !lines.isEmpty, lines.allSatisfy({ VMStory.accepts($0) }) else {
+            log("BAD invalid VM story")
+            exit(64)
+        }
+        log("VM story launched")
+        #endif
+        model.refusedOpening = { [weak self] opening in
+            #if DRIVER
+            if case .link(let url) = opening {
+                self?.log(VMStory.refusedIssuer(url) ? "browser refused (local sign-in address redacted)" : "REFUSED link (redacted)")
+                return
+            }
+            #endif
+            self?.log("REFUSED open \(opening): a lab build opens nothing outside the app")
+        }
     }
 
     /// A story presses only what it named, and never anything that opens System Settings.
@@ -94,6 +109,17 @@ final class LabScript {
         let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
         let next: () -> Void = { [weak self] in DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self?.run() } }
         switch parts[0] {
+        #if DRIVER
+        case "assert":
+            // Observe once. Waiting here could let a later publication hide a stale display.
+            guard holds(parts[1]) else { log("BAD \(line)"); exit(65) }
+            log("ok \(line)")
+            run()
+        case "vm":
+            guard VMStory.perform(line, on: model) else { log("BAD VM action"); exit(65) }
+            log("ok vm \(parts[1])")
+            next()
+        #endif
         case "setup":
             guard parts.count > 1, let event = setupEvent(parts[1], parts.count > 2 ? parts[2] : nil) else { log("BAD \(line)"); return next() }
             model.setup(event)
@@ -179,6 +205,9 @@ final class LabScript {
     }
 
     private func holds(_ condition: String) -> Bool {
+        #if DRIVER
+        guard !model.placing else { return false }
+        #endif
         let pair = condition.split(separator: "=", maxSplits: 1).map(String.init)
         guard pair.count == 2 else { return false }
         switch pair[0] {
@@ -191,19 +220,52 @@ final class LabScript {
             || (pair[1] == "saved" && model.settings.agentMail.last4 != nil)
         case "awake": return model.settings.keepAwakeState == pair[1]
         case "banner": return (model.face.banner != nil) == (pair[1] == "yes")
+        #if !DRIVER
         case "found": if case .fullAccess(let f, _) = model.setup { return "\(f)".hasPrefix(pair[1]) } else { return false }
+        #endif
         case "adopted": return (model.snapshot?.adoption != nil) == (pair[1] == "yes")
         case "background": return model.background.rawValue == pair[1]
         case "documents": return model.documents.rawValue == pair[1]
-        default: return false
+        default:
+            #if DRIVER
+            return VMStory.holds(pair[0], pair[1], on: model)
+            #else
+            return false
+            #endif
         }
     }
 
     private func wait(until deadline: Date, condition: String, line: String) {
-        if holds(condition) { log("ok \(line)"); return run() }
+        #if DRIVER
+        if condition == "restoredStarter=off" {
+            Task {
+                let ready = await VMStory.restoredStarterIsOff(on: model)
+                checked(ready && Date() <= deadline, until: deadline, condition: condition, line: line)
+            }
+            return
+        }
+        #endif
+        checked(holds(condition), until: deadline, condition: condition, line: line)
+    }
+
+    private func checked(_ ready: Bool, until deadline: Date, condition: String, line: String) {
+        if ready {
+            #if DRIVER
+            if condition.hasPrefix("notice="), let serial = model.updateNotice?.serial {
+                log("published notice \(serial) attempt \(model.vmCheckAttempt)")
+            }
+            #endif
+            log("ok \(line)")
+            return run()
+        }
         if Date() > deadline {
+            #if DRIVER
+            log("TIMEOUT \(line) (setup \(model.setup.name) row \(model.face.row) update \(model.updateNotice?.failure ?? "-"))")
+            exit(66)
+            #else
             log("TIMEOUT \(line) (view \(model.snapshot?.view ?? "-") row \(model.needsSetup ? "setup:" + model.setup.name : model.face.row) error \(model.snapshot?.lastError ?? "-"))")
             return run()
+            #endif
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.wait(until: deadline, condition: condition, line: line) }
     }
@@ -214,6 +276,9 @@ final class LabScript {
     /// A name that starts with "settings" photographs the Settings window; any other, the main window. Each is chosen by
     /// its exact title, and nothing else is ever taken: the pairing window shows a live code, and is never photographed.
     private func shot(_ name: String) {
+        #if DRIVER
+        guard VMStory.canPhotograph(model) else { log("BAD sensitive window"); exit(67) }
+        #endif
         // A picture's name is a file name, never a path.
         guard LabPaths.plainName(name) else { return log("BAD shot name \(name)") }
         let wanted = name.hasPrefix("settings") ? Flavor.appName + " Settings" : Flavor.appName

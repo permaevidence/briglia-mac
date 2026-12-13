@@ -1,0 +1,20 @@
+wait 60 setup=welcome
+setup acceptTerms
+setup next
+wait 40 found=installed
+setup understood
+setup next
+wait 60 reinstall=broken
+shot broken
+vm copyCommand
+wait 10 reinstall=copied
+shot command-copied
+wait 240 guest=reinstalled
+vm checkAgain
+wait 60 found=installed
+shot repaired
+setup understood
+setup next
+wait 90 adopted=yes
+shot adopted
+quit

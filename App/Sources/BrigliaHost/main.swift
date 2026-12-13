@@ -19,6 +19,9 @@ if arguments.count > 1, arguments[1] == ProofGuard.mode {
 if arguments.count > 1, arguments[1] == "--selftest" {
     // Its own deadline first: it ends at the proof's limit, and at once when its updater is gone (round 2, finding 5).
     ProofDeadline.arm(arguments)
+    #if DRIVER
+    if VMRun.take("proof_a") { exit(1) }
+    #endif
     #if DEBUG
     ProofDeadline.stallForTests()
     #endif
@@ -62,7 +65,7 @@ if recovery == .rolledBack { exit(0) }
 if recovery == .damaged, let t = UpdateTransactionFile.read(config.paths).value, t.replacement != nil,
    URL(fileURLWithPath: t.installed).appendingPathComponent(UpdateStagedCheck.starterPath).path == starterURL.path { exit(0) }
 let logger = HostLog(file: config.paths.starterLog)
-logger.write("starter \(Flavor.build) starting (lab: \(Flavor.isLab))")
+logger.write("starter \(Flavor.displayVersion()) starting (lab: \(Flavor.isLab))")
 let driver = Driver(config: config) { logger.write($0) }
 
 let service = HostService(driver: driver, peerRequirement: Flavor.peerRequirement(identifier: Flavor.bundleID))

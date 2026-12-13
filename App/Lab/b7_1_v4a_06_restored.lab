@@ -1,0 +1,9 @@
+wait 90 transaction=rolled_back
+wait 10 version=1.0.1
+# The journal can precede both starter restoration and launch cleanup.
+wait 60 updateCheck=ready
+wait 60 background=enabled
+wait 60 restoredStarter=off
+wait 60 row=15
+shot previous
+quit

@@ -70,7 +70,7 @@ public struct SettingsState: Equatable, Sendable {
                 laptop: Bool = false, version: String? = nil, agentMail: AgentMail = AgentMail(), access: AccessProbe.State? = .full,
                 unavailable: [String] = [], background: BackgroundItem = .enabled, toolFolders: ToolFolders? = nil,
                 toolFoldersChanged: Bool = false, shellResult: String? = nil, canRestart: Bool = false, documents: DocumentsAccess = .unknown,
-                leaving: String? = nil, canLeave: Bool = false, appVersion: String = Flavor.releaseVersion, update: UpdateNotice? = nil,
+                leaving: String? = nil, canLeave: Bool = false, appVersion: String = Flavor.displayVersion(), update: UpdateNotice? = nil,
                 updateChecking: Bool = false, updateOffered: String? = nil, updateDigest: String? = nil, updateCouldNotCheck: Bool = false) {
         self.pane = pane; self.name = name; self.keepAwake = keepAwake; self.keepAwakeState = keepAwakeState
         self.keepAwakeEditable = keepAwakeEditable; self.laptop = laptop; self.version = version; self.agentMail = agentMail
@@ -223,7 +223,7 @@ public struct SettingsView: View {
             }
         }
         if let version = state.version {
-            note(l("Briglia \(version) · this app \(Flavor.build)", "Briglia \(version) · questa app \(Flavor.build)"))
+            note(l("Briglia \(version) · this app \(state.appVersion)", "Briglia \(version) · questa app \(state.appVersion)"))
         }
         Card {
             VStack(alignment: .leading, spacing: 7) {

@@ -1,7 +1,7 @@
 #!/bin/zsh
 # What each flavour carries, read from the built bundle. Nothing is run: the binaries are only read.
 #
-#   scripts/release_config_check.sh <path to the .app> release|lab|tester|vm
+#   scripts/release_config_check.sh <path to the .app> release|lab|tester|vm [--unsigned] [--dmg]
 #
 # Marks (text: string literals of 16 bytes or more, shorter ones can be immediates; code: symbol names,
 # the debugger's map excluded, since it only names files):
@@ -21,9 +21,23 @@
 # tester:  tester text, lab code, the driver and the verifier MUST be found; no lab text (no lab root,
 #          and no environment variable that could point it elsewhere); no test policy.
 # vm:      the driver, verifier and every VM mark MUST be found; no lab text, lab code, tester text
-#          or CLI test policy.
+#          or CLI test policy. The separate vm-b7 scratch assembly requires the CLI test policy too.
 set -u
 APP=${1:?the .app}; FLAVOR=${2:?release, lab, tester or vm}
+# Check the mounted root before reading any app files. Never follow the drag destination.
+if [[ ${3:-} == --dmg || ${4:-} == --dmg ]]; then
+  /usr/bin/python3 -I -B - "$APP" <<'PY' || exit 1
+import os, stat, sys
+
+root, name = os.path.split(sys.argv[1])
+root = root or "."
+link = os.path.join(root, "Applications")
+if (name != "Briglia.app" or set(os.listdir(root)) != {"Briglia.app", "Applications"}
+        or not stat.S_ISDIR(os.lstat(sys.argv[1]).st_mode)
+        or not stat.S_ISLNK(os.lstat(link).st_mode) or os.readlink(link) != "/Applications"):
+    sys.exit("FAILED: unexpected disk image layout")
+PY
+fi
 BINARIES=("$APP/Contents/MacOS/Briglia" "$APP/Contents/MacOS/BrigliaHost")
 for b in $BINARIES; do [ -f "$b" ] || { echo "missing: $b" >&2; exit 64 }; done
 TEXT=$(mktemp) || exit 1
@@ -38,29 +52,101 @@ LAB_TEXT=("com.permaevidence.briglia.mac.lab" "BRIGLIA_MAC_LAB_ROOT" ".cache/bri
 LAB_CODE=("labProbe" "labRoot")
 DRIVER_TEXT=("--lab-unregister")
 DRIVER_CODE=("LabScript")
+VM_CODE=("VMStory" "VMRun" "vmCheckAttempt" "vmCheckedNotice" "vmPublishedSerial" "vmRecoveryNoticeIsClean")
+# These strings are unique to the driver. Shared UI terms like "install" are
+# forbidden only in command form. Short literals can disappear into immediates.
+STORY_TEXT=("LabScript" "--lab-script" "--lab-out" "--lab-status" "--lab-unregister"
+            "showUpdateNotice" "routerFile" "serverFile" "telegramFile"
+            "providerAdd" "providerClose" "serverSave" "routerSave" "voiceKey"
+            "interruptChild" "pasteCallback" "iphoneContinue" "simulateScan" "pairedDone"
+            "telegramBegin" "telegramStart" "telegramAccept" "telegramReject"
+            "telegramWait" "telegramPaired" "terminalCommand" "vm-model"
+            "setupAwake" "keepAwakeOff" "keepAwakeOn" "awakeBeforeOffChecked" "awakeOffChecked")
 TESTER_TEXT=("com.permaevidence.briglia.mac.test" ".local/briglia-tester" "bin/briglia-tester")
 VERIFIER_TEXT=("briglia-cli-release-v1-94d967bae0867c2e" "/releases/download/v{version}/")
 TESTPOLICY_TEXT=('^[0-9]+\.[0-9]+\.[0-9]+-dev$')
 VM_TEXT=("167d04161da4648bc1a554702ce086f5b27dabdf2bd2ccbad66a59b9e8679785"
          "briglia-disposable-vm-test-release-v1-167d04161da4648b"
-         "127.0.0.1:47391" "briglia-mac-vm" "com.permaevidence.briglia.mac.vm")
+         "127.0.0.1:47391" "briglia-mac-vm" "com.permaevidence.briglia.mac.vm"
+         "driver-fault-point-" "installFromSettings" "/Users/bri/vmapp/private"
+         "http://127.0.0.1:47393/api/accounts/authorize?")
 
 # Scan every file, including nested resources, binary plists and UTF-16 strings.
 # Do this even for --unsigned (B8 assembly and both unpacked candidate copies).
-/usr/bin/python3 -I -B - "$APP" "${VM_TEXT[@]}" > "$VM" <<'PY' || exit 1
-import os, stat, sys
+/usr/bin/python3 -I -B - "$APP" "${VM_TEXT[@]}" "${VM_CODE[@]}" "${STORY_TEXT[@]}" > "$VM" <<'PY' || exit 1
+import os, plistlib, re, stat, sys
 
 def fail(error):
     raise error
 
 marks = {m: [m.encode(e) for e in ("ascii", "utf-16le", "utf-16be")] for m in sys.argv[2:]}
+# Match individual LabScript and VMStory commands even without a .lab name or
+# policy mark. Bare "quit" and "cancelEarlierSignIn" occur in production.
+seconds = rb"\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+command = re.compile(rb"|".join((
+    rb"vm [a-z][A-Za-z]+",
+    rb"cancelEarlier\b",
+    rb"wait " + seconds + rb" [A-Za-z]+=",
+    rb"sleep " + seconds,
+    rb"(?<![A-Za-z])shot [A-Za-z0-9_-]",
+    rb"(?<![A-Za-z])(?:press|banner|answer yes) [a-z][A-Za-z]*|answer no\b",
+    rb"settings (?:open|general|providers|keys|permissions|advanced|keepAwakeOff|keepAwakeOn"
+    rb"|agentMail(?:Edit|Key|Save|Remove)|readShell)",
+    rb"setup (?:acceptTerms|understood|next|back|lessAccess(?:Confirmed)?|keepAwake (?:on|off)"
+    rb"|email(?:Yes|Skip|Key|Save)|moveNow|moveWhenIdle|notNow|finish|allowDocuments|language)",
+    # Distinctive VMStory conditions can be packaged without a wait command.
+    # Keep shared words like "answered" and "reinstalled" legal on their own.
+    rb"\b(?:guest=(?:reinstalled|answered)"
+    rb"|signin=(?:earlier|gone|paste|child|daemon|cancelled|expired)"
+    rb"|notice=(?:(?:manifest|network):[\w-]+|up_to_date|waiting|could_not_check)"
+    rb"|updateCheck=ready|updateDisplay=clean|restoredStarter=off"
+    rb"|offer=[0-9]+\.[0-9]+\.[0-9]+"
+    rb"|found=(?:install|installed|resume)|reinstall=(?:broken|copied|interference)"
+    rb"|install=(?:interrupted|installed)|packs=ready|leave=done|media=openrouter"
+    rb"|provider=(?:ready|saved|router|models|voice)"
+    rb"|pairing=(?:choose|consent|starting|code|ended|paired|intro|preparing|token|waiting"
+    rb"|candidate|saving|notFinished|failed|closed)"
+    rb"|action=(?:installUpdate|leaveQuit|stopUsingApp)|failure=proof_[abc]"
+    rb"|transaction=(?:prepared|exchanged|verified|switched|complete|rolled_back|damaged))\b",
+)))
+
+def plist_command(value):
+    # Binary length markers can look like letters immediately before a command.
+    if isinstance(value, str):
+        return command.search(value.encode("utf-8")) is not None
+    if isinstance(value, dict):
+        return any(plist_command(k) or plist_command(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(plist_command(item) for item in value)
+    return False
+
+def story_command(data):
+    if command.search(data):
+        return True
+    if data.startswith(b"bplist00") and plist_command(plistlib.loads(data)):
+        return True
+    if b"\0" not in data:
+        return False
+    # Find printable ASCII runs in UTF-16 at either byte alignment. A NUL
+    # code unit ends the run, so adjacent strings never become one word.
+    # The shortest command pattern is five characters ("vm ab").
+    for pattern, offset in ((rb"(?:[ -~]\x00){5,}", 0), (rb"(?:\x00[ -~]){5,}", 1)):
+        for run in re.finditer(pattern, data):
+            if command.search(run[0][offset::2]):
+                return True
+    return False
+
 for root, dirs, files in os.walk(sys.argv[1], onerror=fail):
     for name in files:
+        if name.lower().endswith(".lab"):
+            print("packaged lab story")
         path = os.path.join(root, name)
         if not stat.S_ISREG(os.lstat(path).st_mode):
             continue
         with open(path, "rb") as f:
             data = f.read()
+        if story_command(data):
+            print("story command")
         for mark, encodings in marks.items():
             if any(value in data for value in encodings):
                 print(mark)
@@ -71,6 +157,7 @@ case $FLAVOR in
   lab)     want=(labtext labcode driver verifier testpolicy);  refuse=(tester vm) ;;
   tester)  want=(tester labcode driver verifier);              refuse=(labtext testpolicy vm) ;;
   vm)      want=(driver verifier vm);                          refuse=(labtext labcode tester testpolicy) ;;
+  vm-b7)   want=(driver verifier vm testpolicy);               refuse=(labtext labcode tester) ;;
   *) echo "release, lab, tester or vm" >&2; exit 64 ;;
 esac
 
@@ -84,7 +171,13 @@ group() {   # group <name> → "file mark" lines
     tester)  for m in $TESTER_TEXT; do echo "$TEXT $m"; done ;;
     verifier) for m in $VERIFIER_TEXT; do echo "$TEXT $m"; done ;;
     testpolicy) for m in $TESTPOLICY_TEXT; do echo "$TEXT $m"; done ;;
-    vm) for m in $VM_TEXT; do echo "$VM $m"; done ;;
+    vm) for m in $VM_TEXT; do echo "$VM $m"; done
+        if [[ $FLAVOR == release ]]; then
+          echo "$VM packaged lab story"
+          echo "$VM story command"
+          for m in $STORY_TEXT; do echo "$VM $m"; done
+          for m in $VM_CODE; do echo "$SYMS $m"; echo "$VM $m"; done
+        fi ;;
   esac
 }
 for g in $want; do

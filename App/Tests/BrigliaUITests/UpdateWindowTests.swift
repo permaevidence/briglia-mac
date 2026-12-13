@@ -444,6 +444,35 @@ final class UpdateWindowTests: XCTestCase {
         XCTAssertEqual(w.stored?.serial, starters.serial)
     }
 
+    func testRelaunchAfterUpdateHidesInstalledOfferAndTimeBeforeAnyNewCheck() async throws {
+        let gate = Gate()
+        let w = world { updates in
+            let view = updates.view
+            updates.view = { gate.pass(); return view() }
+        }
+        // The swap's final bound check published 1.0.2. The relaunched build has raised the floor to 2.
+        let previous = publishElsewhere(w, Self.offer("1.0.2", sequence: 2, at: Self.t0.addingTimeInterval(-60)))
+        _ = w.records.update { $0.releaseFloor = 2 }
+        let m = w.model
+        gate.arm()
+        defer { gate.open() }
+        m.startUpdates()
+        try await settle { m.updateNotice == previous }
+        XCTAssertEqual(m.updateNotice, previous)
+        XCTAssertTrue(w.checks.bound.isEmpty)
+        XCTAssertFalse(m.updateChecking)
+        XCTAssertNil(m.settings.update, "neither the old result nor its Last checked time")
+        XCTAssertNil(m.settings.updateOffered)
+        XCTAssertNil(m.settings.updateDigest)
+        XCTAssertNil(m.face.footer)
+        XCTAssertNil(m.face.footerAction)
+
+        gate.open()
+        try await settle { m.settings.update?.kind == .upToDate }
+        XCTAssertEqual(m.settings.update?.kind, .upToDate)
+        XCTAssertEqual(m.settings.update?.checkedAt, Self.t0)
+    }
+
     /// Round 2, finding 4: a notice stored before this window's first check (what the last session left, perhaps with a
     /// [Later] or a refusal that never got saved) offers nothing until a check of this session has published, even
     /// before that check has begun.

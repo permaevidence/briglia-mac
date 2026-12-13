@@ -50,29 +50,29 @@ extension CLIInstallTests {
     func testTheEvidenceComparesTheBinaryAndEveryBundleFileWithTheRelease() async throws {
         let r = try release()
         let s = try served(r)
-        do { let got = await installer(s).run(); XCTAssertEqual(got, .installed(version: "0.2.79", sequence: 140)) }
+        do { let got = await installer(s).run(); XCTAssertEqual(got, .installed(version: "0.2.80", sequence: 140)) }
         let binary = bin.appendingPathComponent("briglia").path
-        guard case .oneRelease(let version, let fingerprint) = await installer(s).evidence(binary: binary, version: "0.2.79") else { return XCTFail("no evidence") }
-        XCTAssertEqual(version, "0.2.79")
+        guard case .oneRelease(let version, let fingerprint) = await installer(s).evidence(binary: binary, version: "0.2.80") else { return XCTFail("no evidence") }
+        XCTAssertEqual(version, "0.2.80")
         XCTAssertEqual(fingerprint, CLIInstaller.fingerprint(binary: binary), "taken again, it is the same install")
         // The evidence's scratch folder is gone again; nothing but the app's own files in its folder.
         XCTAssertFalse(names(paths.support).contains { $0.hasPrefix("cli-evidence-") })
         // One bundle file changed: the version alone is not evidence.
         let skill = bin.appendingPathComponent(CLIPaths.bundleName + "/BundledSkills/skill.md")
         try Data("other".utf8).write(to: skill)
-        do { let got = await installer(s).evidence(binary: binary, version: "0.2.79"); XCTAssertEqual(got, .differs([skill.path])) }
+        do { let got = await installer(s).evidence(binary: binary, version: "0.2.80"); XCTAssertEqual(got, .differs([skill.path])) }
         try Data("skill".utf8).write(to: skill)
         // A file the release does not have.
         let extra = bin.appendingPathComponent(CLIPaths.bundleName + "/extra.txt")
         try Data("x".utf8).write(to: extra)
-        do { let got = await installer(s).evidence(binary: binary, version: "0.2.79"); XCTAssertEqual(got, .differs([extra.path])) }
+        do { let got = await installer(s).evidence(binary: binary, version: "0.2.80"); XCTAssertEqual(got, .differs([extra.path])) }
         try FileManager.default.removeItem(at: extra)
         // A release that names another version, or no signed release at all.
-        let other = try release(version: "0.2.80")
-        s.versionEnvelopes["0.2.79"] = try envelope(other)
-        guard case .differs = await installer(s).evidence(binary: binary, version: "0.2.79") else { return XCTFail("another version") }
-        s.versionEnvelopes["0.2.79"] = nil
-        guard case .notKnown = await installer(s).evidence(binary: binary, version: "0.2.79") else { return XCTFail("no manifest") }
+        let other = try release(version: "0.2.81")
+        s.versionEnvelopes["0.2.80"] = try envelope(other)
+        guard case .differs = await installer(s).evidence(binary: binary, version: "0.2.80") else { return XCTFail("another version") }
+        s.versionEnvelopes["0.2.80"] = nil
+        guard case .notKnown = await installer(s).evidence(binary: binary, version: "0.2.80") else { return XCTFail("no manifest") }
     }
 
     // MARK: Finding 3: cleanup keeps the available evidence
@@ -220,7 +220,7 @@ extension CLIInstallTests {
 
     func testAFloorRaisedDuringAcceptanceSupersedesTheCandidate() async throws {
         let first = try release(sequence: 140)
-        let newer = try release(version: "0.2.80", sequence: 1000)
+        let newer = try release(version: "0.2.81", sequence: 1000)
         let s = try served(first)
         s.archives[newer.url] = newer.archive
         var raised = false
@@ -234,20 +234,20 @@ extension CLIInstallTests {
             }
             return false
         }
-        do { let got = await CLIInstaller(world: world).run(); XCTAssertEqual(got, .installed(version: "0.2.80", sequence: 1000)) }
+        do { let got = await CLIInstaller(world: world).run(); XCTAssertEqual(got, .installed(version: "0.2.81", sequence: 1000)) }
         XCTAssertEqual(s.downloads, 1, "the superseded candidate was never downloaded")
         try assertInstalled(newer)
     }
 
     func testAFloorRaisedBeforePlacingGivesUpTheStagingAndFetchesAgain() async throws {
         let first = try release(sequence: 140)
-        let newer = try release(version: "0.2.80", sequence: 1000)
+        let newer = try release(version: "0.2.81", sequence: 1000)
         let s = try served(first)
         await stopped(at: "checked", s)
         XCTAssertEqual(try installer(s).trustStore(expected: journal()?.dataRoot).store(999, domain: policy.trustDomain), 999)
         s.envelope = try envelope(newer)
         s.archives[newer.url] = newer.archive
-        do { let got = await installer(s).run(); XCTAssertEqual(got, .installed(version: "0.2.80", sequence: 1000)) }
+        do { let got = await installer(s).run(); XCTAssertEqual(got, .installed(version: "0.2.81", sequence: 1000)) }
         try assertInstalled(newer)
     }
 
@@ -316,7 +316,7 @@ extension CLIInstallTests {
         XCTAssertNil(journal(), "nothing read or written meanwhile")
         XCTAssertEqual(s.downloads, 0)
         theirs.release()
-        do { let got = await installer(s).run(); XCTAssertEqual(got, .installed(version: "0.2.79", sequence: 140)) }
+        do { let got = await installer(s).run(); XCTAssertEqual(got, .installed(version: "0.2.80", sequence: 140)) }
     }
 
     // MARK: Notes

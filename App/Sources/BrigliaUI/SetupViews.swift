@@ -161,7 +161,41 @@ public enum SetupEvent: Equatable, Sendable {
     case pair
 }
 
+extension SetupScreen {
+    struct Primary {
+        let event: SetupEvent
+        let enabled: Bool
+        let shortcut = KeyboardShortcut.defaultAction
+    }
+
+    /// Clicks and Return share the same action and every consent and availability check.
+    var primary: Primary? {
+        switch self {
+        case .welcome(let accepted):
+            return Primary(event: .next, enabled: accepted)
+        case .fullAccess(let found, let understood):
+            return Primary(event: found.isConsentToInstall ? .install : .next, enabled: understood && found.canContinue)
+        case .permissions(let p):
+            return Primary(event: .next, enabled: !p.lessAccessSheet && p.adopted && (p.access == .full || p.access == .partial))
+        case .email(let e):
+            if !e.entering || e.status?.hasPrefix("saved") == true { return Primary(event: .emailSkip, enabled: true) }
+            return Primary(event: .emailSave, enabled: e.key.count >= 8 && e.status != "checking" && e.status != "saving")
+        case .move(let busy, _):
+            return Primary(event: busy ? .moveWhenIdle : .moveNow, enabled: true)
+        case .done(let d):
+            return Primary(event: d.noChannel ? .pair : .finish, enabled: true)
+        case .reinstall(let r):
+            return Primary(event: .checkAgain, enabled: !r.checking)
+        case .installing(let i):
+            guard !i.running, !i.installed, let problem = i.problem, problem != "writer_busy" else { return nil }
+            return Primary(event: problem == "interrupted" ? .repair : .tryAgain, enabled: true)
+        }
+    }
+}
+
 public struct SetupView: View {
+    @Environment(\.isEnabled) private var isEnabled
+    @FocusState private var pageFocused: Bool
     var screen: SetupScreen
     var step: Int
     var steps: Int
@@ -215,6 +249,16 @@ public struct SetupView: View {
             }
         }
         .frame(width: Theme.setupSize.width, height: Theme.setupSize.height)
+        .background(SetupWindowPosition())
+        .focusable()
+        .focusEffectDisabled()
+        .focused($pageFocused)
+        .onAppear { pageFocused = true }
+        .onKeyPress(keys: [.return], phases: .down) { key in
+            guard key.modifiers.isEmpty, isEnabled, let primary = screen.primary, primary.enabled else { return .ignored }
+            send(primary.event)
+            return .handled
+        }
     }
 
     @ViewBuilder private var content: some View {
@@ -230,12 +274,21 @@ public struct SetupView: View {
         }
     }
 
-    private func footer(back: Bool = true, primary: String, enabled: Bool = true, secondary: (String, SetupEvent)? = nil, event: SetupEvent = .next) -> some View {
+    @ViewBuilder private func primaryButton(_ title: String) -> some View {
+        if let primary = screen.primary {
+            Button(title) { send(primary.event) }
+                .keyboardShortcut(primary.shortcut)
+                .buttonStyle(Pill())
+                .disabled(!primary.enabled)
+        }
+    }
+
+    private func footer(back: Bool = true, primary: String, secondary: (String, SetupEvent)? = nil) -> some View {
         HStack {
             if back { Button(l("Back", "Indietro")) { send(.back) }.buttonStyle(LinkStyle()) }
             Spacer()
             if let secondary { Button(secondary.0) { send(secondary.1) }.buttonStyle(Pill(filled: false)) }
-            Button(primary) { send(event) }.buttonStyle(Pill()).disabled(!enabled).keyboardShortcut(.defaultAction)
+            primaryButton(primary)
         }
         .padding(.bottom, 34)
     }
@@ -289,7 +342,7 @@ public struct SetupView: View {
             .padding(.top, 20)
             check(accepted, l("I have read and accept the terms", "Ho letto e accetto i termini"), .acceptTerms(!accepted)).padding(.top, 16)
             Spacer(minLength: 12)
-            footer(back: false, primary: l("Continue", "Continua"), enabled: accepted)
+            footer(back: false, primary: l("Continue", "Continua"))
         }
     }
 
@@ -342,11 +395,9 @@ public struct SetupView: View {
                     .padding(.bottom, 16)
             }
             if case .install = found {
-                footer(primary: l("Install Briglia", "Installa Briglia"), enabled: understood && found.canContinue, event: .install)
-            } else if case .resume = found {
-                footer(primary: l("Continue", "Continua"), enabled: understood, event: .install)
+                footer(primary: l("Install Briglia", "Installa Briglia"))
             } else {
-                footer(primary: l("Continue", "Continua"), enabled: understood && found.canContinue)
+                footer(primary: l("Continue", "Continua"))
             }
         }
     }
@@ -459,9 +510,8 @@ public struct SetupView: View {
                 }
             }
             Spacer(minLength: 10)
-            if !i.running, !i.installed, let problem = i.problem, problem != "writer_busy" {
-                footer(back: false, primary: problem == "interrupted" ? l("Repair", "Ripara") : l("Try again", "Riprova"),
-                       event: problem == "interrupted" ? .repair : .tryAgain)
+            if let primary = screen.primary {
+                footer(back: false, primary: primary.event == .repair ? l("Repair", "Ripara") : l("Try again", "Riprova"))
             } else {
                 Color.clear.frame(height: 30).padding(.bottom, 34)
             }
@@ -607,7 +657,7 @@ public struct SetupView: View {
             Button(l("Continue with less access ›", "Continua con meno accesso ›")) { send(.lessAccess) }.buttonStyle(LinkStyle()).padding(.top, 12)
                 .opacity(p.access == .full || !p.adopted ? 0 : 1).disabled(!p.adopted)
             Spacer(minLength: 8)
-            footer(primary: l("Continue", "Continua"), enabled: p.adopted && (p.access == .full || p.access == .partial))
+            footer(primary: l("Continue", "Continua"))
         }
     }
 
@@ -726,16 +776,15 @@ public struct SetupView: View {
             }
             Spacer(minLength: 10)
             if e.entering, e.status?.hasPrefix("saved") == true {
-                footer(primary: l("Continue", "Continua"), enabled: true, secondary: nil, event: .emailSkip)
+                footer(primary: l("Continue", "Continua"))
             } else if e.entering {
-                footer(primary: l("Save", "Salva"), enabled: e.key.count >= 8 && e.status != "checking" && e.status != "saving",
-                       secondary: e.status == "saving" ? nil : (l("Skip", "Salta"), SetupEvent.emailSkip), event: .emailSave)
+                footer(primary: l("Save", "Salva"), secondary: e.status == "saving" ? nil : (l("Skip", "Salta"), SetupEvent.emailSkip))
             } else {
                 HStack {
                     Button(l("Back", "Indietro")) { send(.back) }.buttonStyle(LinkStyle())
                     Spacer()
                     Button(l("Yes, set it up", "Sì, configuralo")) { send(.emailYes) }.buttonStyle(Pill(filled: false))
-                    Button(l("Skip", "Salta")) { send(.emailSkip) }.buttonStyle(Pill()).keyboardShortcut(.defaultAction)
+                    primaryButton(l("Skip", "Salta"))
                 }
                 .padding(.bottom, 34)
             }
@@ -789,8 +838,7 @@ public struct SetupView: View {
             HStack {
                 Spacer()
                 Button(busy ? l("Cancel", "Annulla") : l("Not now", "Non ora")) { send(.notNow) }.buttonStyle(Pill(filled: false))
-                Button(busy ? l("Move when idle", "Sposta quando è libero") : l("Run in the background", "Esegui in background")) { send(busy ? .moveWhenIdle : .moveNow) }
-                    .buttonStyle(Pill()).keyboardShortcut(.defaultAction)
+                primaryButton(busy ? l("Move when idle", "Sposta quando è libero") : l("Run in the background", "Esegui in background"))
                 Spacer()
             }
             .padding(.bottom, 34)
@@ -836,8 +884,7 @@ public struct SetupView: View {
             Spacer(minLength: 10)
             HStack {
                 Spacer()
-                Button(r.checking ? l("Checking…", "Controllo…") : l("Check again", "Controlla di nuovo")) { send(.checkAgain) }
-                    .buttonStyle(Pill()).disabled(r.checking).keyboardShortcut(.defaultAction)
+                primaryButton(r.checking ? l("Checking…", "Controllo…") : l("Check again", "Controlla di nuovo"))
             }
             .padding(.bottom, 34)
         }
@@ -854,7 +901,7 @@ public struct SetupView: View {
 
     private func done(_ d: SetupScreen.Done) -> some View {
         VStack(spacing: 0) {
-            PowerButton(look: d.state == "on" ? .on : (d.state == "moving" ? .pulsingOn : (d.state == "terminal" ? .outlined : .off)), label: "", size: 84) {}
+            PowerButton(look: d.state == "on" ? .on : (d.state == "moving" ? .pulsingOn : (d.state == "terminal" ? .outlined : .off)), label: "", size: 84, defaultAction: false) {}
                 .allowsHitTesting(false).padding(.top, 14)
             Text(d.noChannel ? l("One step left", "Manca un passo")
                  : d.state == "off" ? l("{name} is ready", "{name} è pronto")
@@ -891,9 +938,9 @@ public struct SetupView: View {
                 Spacer()
                 if d.noChannel {
                     Button(l("Later", "Più tardi")) { send(.finish) }.buttonStyle(Pill(filled: false))
-                    Button(l("Pair…", "Abbina…")) { send(.pair) }.buttonStyle(Pill()).keyboardShortcut(.defaultAction)
+                    primaryButton(l("Pair…", "Abbina…"))
                 } else {
-                    Button(l("Done", "Fine")) { send(.finish) }.buttonStyle(Pill()).keyboardShortcut(.defaultAction)
+                    primaryButton(l("Done", "Fine"))
                 }
             }
             .padding(.bottom, 34)

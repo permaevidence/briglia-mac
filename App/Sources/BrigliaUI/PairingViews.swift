@@ -56,6 +56,16 @@ public struct PairingView: View {
             Spacer(minLength: 0)
         case .telegram(let t):
             telegramPage(t, l)
+        case .iphoneConsent:
+            report(badge("iphone", fill: Theme.cream, tint: Theme.chestnut),
+                   title: l("Pair your iPhone", "Abbina il tuo iPhone"),
+                   text: l("{name} will start to create a pairing code. Once you pair your iPhone, {name} stays on in the background and starts when you log in. If you cancel before pairing, it turns off.",
+                           "{name} si avvia per creare un codice di abbinamento. Dopo aver abbinato il tuo iPhone, {name} resta in funzione in background e si avvia quando accedi. Se annulli prima dell’abbinamento, si spegne."))
+            bar {
+                back(l)
+                Spacer()
+                Button(l("Continue", "Continua")) { send(.confirmIPhone) }.buttonStyle(Pill()).keyboardShortcut(.defaultAction)
+            }
         case .iphoneStarting:
             Spacer(minLength: 0)
             ProgressView().controlSize(.regular).frame(width: 64, height: 64)

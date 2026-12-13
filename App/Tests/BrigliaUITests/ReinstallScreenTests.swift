@@ -32,7 +32,7 @@ final class ReinstallScreenTests: XCTestCase {
             if case .adopt = request { return reply(seen.adoptReply) }
             if case .setPermissionsFor = request, let answer = seen.permissionsReply { return reply(answer) }
             reply(request == .findBriglia ? HostReply(code: "ok", candidates: seen.starterCandidates) : HostReply(code: "ok"))
-        }, copyText: { seen.copied.append($0) }, findBriglia: { seen.looks += 1; return seen.found },
+        }, copyText: { seen.copied.append($0) }, findBriglia: { _ in seen.looks += 1; return seen.found },
            verifyInstall: { candidate in seen.verified.append(candidate.path); return seen.evidence },
            fingerprintCLI: { _ in seen.fingerprintNow }))
         m.setup = .reinstall(.init(command: ReinstallCommand.line, reason: reason, details: ["~/.local/share/briglia"]))
@@ -84,12 +84,27 @@ final class ReinstallScreenTests: XCTestCase {
 
     func testCheckAgainGoesOnToAdoptAHealthyInstall() async throws {
         let seen = Seen()
-        seen.found = [try candidate("0.2.79")]
+        seen.found = [try candidate("0.2.80")]
         let m = model(seen)
         m.setup(.checkAgain)
         await waitUntil { if case .reinstall = m.setup { return false }; return true }
-        XCTAssertEqual(m.setup, .fullAccess(found: .installed(version: "0.2.79"), understood: false))
+        XCTAssertEqual(m.setup, .fullAccess(found: .installed(version: "0.2.80"), understood: false))
         XCTAssertEqual(seen.verified, [], "no evidence asked for a broken state other than interference")
+    }
+
+    func testAnOlderStarterCannotOfferAnOutdatedCandidateForAdoption() async throws {
+        let seen = Seen()
+        seen.found = [try candidate("0.2.80")]
+        // Both marked acceptable by a starter that was still using an earlier minimum.
+        seen.starterCandidates = [try candidate("0.2.79", at: "/a/briglia"), try candidate("0.2.80")]
+        let m = model(seen)
+        m.setup(.checkAgain)
+        await waitUntil { if case .reinstall = m.setup { return false }; return true }
+        m.setup(.understood(true))
+        m.setup(.next)
+        await waitUntil { seen.requests.contains { if case .adopt = $0 { return true }; return false } }
+        XCTAssertFalse(seen.requests.contains(.adopt(index: 0, replace: false)))
+        XCTAssertTrue(seen.requests.contains(.adopt(index: 1, replace: false)))
     }
 
     /// §18 N2 (round 1, finding 2): after interference, a version answer is not evidence. A matching version with one
@@ -97,7 +112,7 @@ final class ReinstallScreenTests: XCTestCase {
     /// goes on to the adoption.
     func testAfterInterferenceOnlyTheEvidenceOfOneReleaseLeavesTheScreen() async throws {
         let seen = Seen()
-        seen.found = [try candidate("0.2.79")]
+        seen.found = [try candidate("0.2.80")]
         seen.evidence = .differs(["~/.local/bin/briglia-cli_briglia.bundle/BundledSkills/skill.md"])
         let m = model(seen, reason: .interference)
         m.setup(.checkAgain)
@@ -108,15 +123,15 @@ final class ReinstallScreenTests: XCTestCase {
         XCTAssertEqual(r.details, ["~/.local/bin/briglia-cli_briglia.bundle/BundledSkills/skill.md"])
         XCTAssertEqual(seen.verified, ["/x/briglia"])
         // Not known (no network): it stays too.
-        seen.evidence = .notKnown("the release 0.2.79 could not be fetched")
+        seen.evidence = .notKnown("the release 0.2.80 could not be fetched")
         m.setup(.checkAgain)
         await waitUntil { if case .reinstall(let r) = m.setup { return !r.checking }; return true }
         guard case .reinstall = m.setup else { return XCTFail("left the screen without evidence") }
         // The evidence of one release: on to the adoption.
-        seen.evidence = .oneRelease(version: "0.2.79", fingerprint: fingerprint("/x/briglia"))
+        seen.evidence = .oneRelease(version: "0.2.80", fingerprint: fingerprint("/x/briglia"))
         m.setup(.checkAgain)
         await waitUntil { if case .reinstall = m.setup { return false }; return true }
-        XCTAssertEqual(m.setup, .fullAccess(found: .installed(version: "0.2.79"), understood: false))
+        XCTAssertEqual(m.setup, .fullAccess(found: .installed(version: "0.2.80"), understood: false))
     }
 
     /// B2a round 2, finding 2: the adoption is bound to the install whose evidence was taken. With another Briglia first
@@ -124,15 +139,15 @@ final class ReinstallScreenTests: XCTestCase {
     /// asked again.
     func testAfterInterferenceTheAdoptionIsBoundToTheVerifiedInstall() async throws {
         let seen = Seen()
-        seen.found = [try candidate("0.2.79", at: "/x/briglia")]
+        seen.found = [try candidate("0.2.80", at: "/x/briglia")]
         let bound = fingerprint("/x/briglia")
-        seen.evidence = .oneRelease(version: "0.2.79", fingerprint: bound)
-        seen.starterCandidates = [try candidate("0.2.79", at: "/a/briglia"), try candidate("0.2.79", at: "/x/briglia")]
+        seen.evidence = .oneRelease(version: "0.2.80", fingerprint: bound)
+        seen.starterCandidates = [try candidate("0.2.80", at: "/a/briglia"), try candidate("0.2.80", at: "/x/briglia")]
         seen.fingerprintNow = bound
         let m = model(seen, reason: .interference)
         m.setup(.checkAgain)
         await waitUntil { if case .reinstall = m.setup { return false }; return true }
-        XCTAssertEqual(m.setup, .fullAccess(found: .installed(version: "0.2.79"), understood: false))
+        XCTAssertEqual(m.setup, .fullAccess(found: .installed(version: "0.2.80"), understood: false))
         m.setup(.understood(true))
         m.setup(.next)
         await waitUntil { seen.requests.contains { if case .adopt = $0 { return true }; return false } }
@@ -160,7 +175,7 @@ final class ReinstallScreenTests: XCTestCase {
     /// another reason (a relaunch after the interference).
     func testAnAbandonedInstallJournalAsksForTheEvidenceToo() async throws {
         let seen = Seen()
-        seen.found = [try candidate("0.2.79")]
+        seen.found = [try candidate("0.2.80")]
         seen.evidence = .differs(["~/.local/bin/briglia"])
         let m = model(seen)
         var journal = InstallJournal(txn: "abc", started: Date())

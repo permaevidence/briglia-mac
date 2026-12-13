@@ -1,0 +1,389 @@
+#if DRIVER
+import XCTest
+@testable import BrigliaUI
+@testable import HostKit
+
+@MainActor
+final class VMStoryTests: XCTestCase {
+    func testEveryGuestStoryParsesAndHasPictures() throws {
+        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Lab")
+        let stories = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("b7_") && $0.pathExtension == "lab" }
+        XCTAssertFalse(stories.isEmpty)
+        for file in stories {
+            let lines = try String(contentsOf: file, encoding: .utf8).split(separator: "\n")
+                .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("#") }
+            XCTAssertTrue(lines.contains { $0.hasPrefix("shot ") }, file.lastPathComponent)
+            if file.lastPathComponent == "b7_5_v1_01_scratch.lab" {
+                let ready = try XCTUnwrap(lines.firstIndex(of: "wait 900 packs=ready"))
+                XCTAssertEqual(Array(lines[ready...].prefix(8)), [
+                    "wait 900 packs=ready", "shot done", "settings open", "settings general", "wait 60 updateCheck=ready",
+                    "vm checkForUpdates", "wait 75 notice=up_to_date", "settings providers",
+                ])
+                let pair = try XCTUnwrap(lines.firstIndex(of: "vm pair"))
+                XCTAssertEqual(Array(lines[pair...]), [
+                    "vm pair", "wait 45 pairing=choose", "vm iphone", "wait 45 pairing=consent", "vm iphoneContinue",
+                    "wait 120 pairing=code", "vm simulateScan", "wait 180 pairing=paired", "vm pairedDone",
+                    "wait 120 row=6", "shot on", "wait 240 guest=answered", "wait 120 row=6", "shot answered", "quit",
+                ])
+            }
+            if file.lastPathComponent == "b7_1_v4a_05_recover.lab" {
+                let press = try XCTUnwrap(lines.firstIndex(of: "vm checkForUpdates"))
+                XCTAssertEqual(Array(lines[..<press].suffix(3)), [
+                    "wait 60 updateCheck=ready", "assert updateDisplay=clean", "shot settings-after-update",
+                ])
+            }
+            if file.lastPathComponent == "b7_1_v4a_06_restored.lab" {
+                XCTAssertEqual(lines, [
+                    "wait 90 transaction=rolled_back", "wait 10 version=1.0.1", "wait 60 updateCheck=ready",
+                    "wait 60 background=enabled", "wait 60 restoredStarter=off", "wait 60 row=15", "shot previous", "quit",
+                ])
+            }
+            for (i, line) in lines.enumerated() {
+                XCTAssertTrue(VMStory.accepts(line), "\(file.lastPathComponent), command \(i + 1)")
+            }
+        }
+    }
+
+    func testNoInlineKeysOrUnboundedWaits() {
+        for line in ["vm routerFile", "vm routerFile literal", "vm routerFile /tmp/key",
+                     "vm serverFile /Users/bri/vmapp/private/router", "vm telegramFile ../token",
+                     "vm routerFile /Users/bri/vmapp/private/router extra", "vm pasteCallback text",
+                     "settings agentMailKey text", "setup emailKey text", "wait inf row=6",
+                     "wait -1 row=15", "shot ../escape", "vm install unexpected",
+                     "assert", "assert updateDisplay=unknown", "assert updateDisplay=clean extra"] {
+            XCTAssertFalse(VMStory.accepts(line))
+        }
+        XCTAssertTrue(VMStory.accepts("vm routerFile /Users/bri/vmapp/private/router"))
+        XCTAssertFalse(SignIn.acceptsAddress(URL(string: "http://127.0.0.1:47394/api/accounts/authorize?x")!))
+        XCTAssertTrue(SignIn.acceptsAddress(URL(string: "http://127.0.0.1:47393/api/accounts/authorize?x")!))
+    }
+
+    func testInputRequiresAnOwnerOnlyRegularFile() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let link = file.appendingPathExtension("link")
+        defer { try? FileManager.default.removeItem(at: link); try? FileManager.default.removeItem(at: file) }
+        let value = UUID().uuidString
+        try Data(value.utf8).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        XCTAssertEqual(VMStory.input(file.path), value)
+        XCTAssertNil(VMStory.input(file.path, limit: 3))
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        XCTAssertNil(VMStory.input(link.path))
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        XCTAssertNil(VMStory.input(file.path))
+    }
+
+    func testTerminalCommandRequiresBothExactCommandsOnTheResultSheet() {
+        let path = "/Users/bri/.local/bin/briglia"
+        XCTAssertTrue(VMStory.accepts("vm terminalCommand"))
+        XCTAssertFalse(VMStory.accepts("vm terminalCommand " + path))
+        for language in [Lang.en, .it] {
+            let sheet = Questions.leaveDone(L(language), path: path)
+            XCTAssertEqual(VMStory.terminalCommand(sheet), path)
+            XCTAssertNil(VMStory.terminalCommand(Questions.leaveDone(L(language), path: "/usr/local/bin/briglia")))
+            var changed = sheet
+            changed.text = sheet.text.replacingOccurrences(of: "`\(path)`", with: "`\(path) chat`")
+            XCTAssertNil(VMStory.terminalCommand(changed))
+            changed.text = sheet.text.replacingOccurrences(of: " daemon", with: "")
+            XCTAssertNil(VMStory.terminalCommand(changed))
+            changed.text = ""
+            XCTAssertNil(VMStory.terminalCommand(changed))
+            changed = sheet
+            changed.action = .none
+            XCTAssertNil(VMStory.terminalCommand(changed))
+        }
+    }
+
+    func testInstallAndProviderActionsRequireTheirScreens() {
+        let model = AppModel(outside: AppOutside())
+        XCTAssertFalse(VMStory.perform("vm install", on: model))
+        XCTAssertFalse(VMStory.perform("vm repair", on: model))
+        XCTAssertFalse(VMStory.perform("vm showUpdateNotice", on: model))
+        XCTAssertFalse(VMStory.perform("vm simulateScan", on: model))
+        XCTAssertFalse(VMStory.perform("vm iphoneContinue", on: model))
+        XCTAssertEqual(VMStory.pairingState(.iphoneConsent), "consent")
+        XCTAssertFalse(VMStory.perform("vm telegramStart", on: model))
+        XCTAssertFalse(VMStory.perform("vm telegramAccept", on: model))
+        XCTAssertFalse(VMStory.perform("vm newCode", on: model))
+        XCTAssertFalse(VMStory.perform("vm pasteCallback", on: model))
+        XCTAssertFalse(VMStory.perform("vm stopUsingApp", on: model))
+        XCTAssertFalse(VMStory.perform("vm details", on: model))
+        model.setup = .fullAccess(found: .installed(version: "0.2.80-dev"), understood: true)
+        XCTAssertFalse(VMStory.holds("found", "install", on: model))
+        XCTAssertTrue(VMStory.holds("found", "installed", on: model))
+        XCTAssertFalse(VMStory.perform("vm install", on: model))
+        model.setup = .installing(.init(problem: "interrupted"))
+        XCTAssertTrue(VMStory.holds("install", "interrupted", on: model))
+        XCTAssertTrue(VMStory.perform("vm details", on: model))
+        guard case .installing(let screen) = model.setup else { return XCTFail("lost Installing") }
+        XCTAssertTrue(screen.showDetails)
+        XCTAssertFalse(VMStory.perform("vm tryAgain", on: model))
+        model.settings.providers.status = ProviderStatus.parse(ProvidersTests.status())
+        XCTAssertTrue(VMStory.perform("vm providerAdd", on: model))
+        XCTAssertTrue(VMStory.perform("vm server", on: model))
+        XCTAssertEqual(model.settings.providers.sheet?.serverAddress, "http://127.0.0.1:47393/v1")
+        XCTAssertFalse(VMStory.perform("vm chatgpt", on: model))
+        model.provider(.key(UUID().uuidString))
+        XCTAssertFalse(VMStory.canPhotograph(model))
+        XCTAssertTrue(VMStory.perform("vm providerClose", on: model))
+        XCTAssertTrue(VMStory.canPhotograph(model))
+        XCTAssertEqual(VMStory.pairingState(.iphonePaired(name: "Sim")), "paired")
+        XCTAssertEqual(VMStory.pairingState(.telegram(.candidate(bot: nil, name: "Guest"))), "candidate")
+    }
+}
+
+extension UpdateWindowTests {
+    func testVMStoryCachedOffCannotProveTheRestoredStarterAnswers() async throws {
+        @MainActor final class Peer {
+            var reply: HostReply?
+            var calls = 0
+            func answer() -> HostReply? { calls += 1; return reply }
+        }
+        let peer = Peer()
+        let hash = String(repeating: "a", count: 40)
+        let expected = Flavor.peerRequirement(identifier: Flavor.hostLabel) + " and cdhash H\"\(hash)\""
+        var o = AppOutside()
+        o.background = { .enabled }
+        o.updateRequest = { requirement, request in
+            XCTAssertEqual(requirement, expected)
+            XCTAssertEqual(request, .snapshot)
+            return await peer.answer()
+        }
+        let m = world(outside: o).model
+        let journal = UpdateTransactionFile.url(m.installPaths)
+        defer { try? FileManager.default.removeItem(at: m.supportFolder) }
+        let previous = UpdateTransaction.Build(appCDHash: String(repeating: "d", count: 40), starterCDHash: hash,
+                                               version: Flavor.releaseVersion, sequence: Flavor.releaseSequence)
+        let new = UpdateTransaction.Build(appCDHash: String(repeating: "b", count: 40),
+                                          starterCDHash: String(repeating: "c", count: 40), version: "1.0.2", sequence: 2)
+        var t = UpdateTransaction(txn: "rollback", previous: previous, new: new, installed: "/app", other: "/other",
+                                  phase: .rolledBack, started: Self.t0, swapBacks: 1, restoreStarter: true)
+        XCTAssertTrue(JSONFile.write(t, to: journal))
+        m.onboarding.termsAccepted = Onboarding.termsVersion
+        m.onboarding.warningAccepted = Onboarding.warningVersion
+        m.onboarding.setupCompleted = true
+        var off = Snapshot.empty(at: 1)
+        off.view = "off"
+        off.observed = true
+        off.starter = "displaced"
+        m.take(off)
+        m.refreshBackground()
+        m.startUpdates()
+        try await settle { VMStory.holds("updateCheck", "ready", on: m) }
+        XCTAssertFalse(m.needsSetup)
+        XCTAssertEqual(m.face.row, "15")
+
+        off.starter = "restored"
+        peer.reply = HostReply(code: "ok", snapshot: off)
+        let early = await VMStory.restoredStarterIsOff(on: m)
+        XCTAssertFalse(early)
+        XCTAssertEqual(peer.calls, 0)
+        t.restoreStarter = nil
+        XCTAssertTrue(JSONFile.write(t, to: journal))
+
+        var starting = off
+        starting.view = "starting"
+        var busy = off
+        busy.leaseHeld = true
+        let unusable: [HostReply?] = [nil, HostReply(code: "ok"), HostReply(code: "error", snapshot: off),
+                                     HostReply(code: "ok", snapshot: starting), HostReply(code: "ok", snapshot: busy)]
+        for reply in unusable {
+            peer.reply = reply
+            let accepted = await VMStory.restoredStarterIsOff(on: m)
+            XCTAssertFalse(accepted)
+            XCTAssertEqual(m.face.row, "15")
+        }
+        peer.reply = HostReply(code: "ok", snapshot: off)
+        let accepted = await VMStory.restoredStarterIsOff(on: m)
+        XCTAssertTrue(accepted)
+        peer.reply = nil
+        let reused = await VMStory.restoredStarterIsOff(on: m)
+        XCTAssertFalse(reused)
+        XCTAssertEqual(peer.calls, unusable.count + 2)
+    }
+
+    func testVMStoryRecoveryRechecksAfterTheStarterSupersedesLaunch() async throws {
+        let switched = Switch()
+        let w = world { updates in
+            updates.windowPass = { _ in switched.on ? .done : .waiting }
+        }
+        let m = w.model
+        XCTAssertFalse(VMStory.holds("updateCheck", "ready", on: m))
+        m.startUpdates()
+        try await settle { m.updateNotice != nil && !m.updateChecking }
+        XCTAssertTrue(m.settings.updateInstalling)
+        XCTAssertFalse(VMStory.holds("updateCheck", "ready", on: m))
+        XCTAssertFalse(VMStory.holds("updateDisplay", "clean", on: m))
+
+        let starter = publishElsewhere(w, Self.upToDate())
+        switched.on = true
+        w.clock.now = Self.t0.addingTimeInterval(6)
+        try await settle { m.poll(); return m.settings.update == starter && !m.settings.updateInstalling }
+        XCTAssertEqual(m.settings.update, starter)
+        XCTAssertFalse(VMStory.holds("notice", "up_to_date", on: m))
+        XCTAssertTrue(VMStory.holds("updateCheck", "ready", on: m))
+        XCTAssertTrue(VMStory.holds("updateDisplay", "clean", on: m))
+        XCTAssertEqual(w.checks.bound, [nil])
+
+        w.checks.hold = true
+        XCTAssertTrue(VMStory.perform("vm checkForUpdates", on: m))
+        try await settle { w.checks.waiting == 1 }
+        XCTAssertFalse(VMStory.holds("updateCheck", "ready", on: m))
+        XCTAssertFalse(VMStory.holds("notice", "up_to_date", on: m))
+        w.checks.release()
+        try await settle { !m.updateChecking }
+        XCTAssertEqual(m.vmCheckAttempt, 2)
+        XCTAssertGreaterThan(try XCTUnwrap(m.settings.update?.serial), starter.serial)
+        XCTAssertTrue(VMStory.holds("notice", "up_to_date", on: m))
+        XCTAssertFalse(VMStory.holds("updateDisplay", "clean", on: m), "too late after Check now")
+    }
+
+    func testVMStoryRecoveryRejectsStaleSettingsEvenWithoutAFooterOffer() async throws {
+        let w = world()
+        let m = w.model
+        _ = w.records.update { $0.releaseFloor = 2 }
+        m.startUpdates()
+        try await settle { VMStory.holds("updateCheck", "ready", on: m) }
+        XCTAssertTrue(VMStory.holds("updateDisplay", "clean", on: m))
+        let fresh = try XCTUnwrap(m.settings.update)
+        m.settings.update?.checkedAt = Self.t0.addingTimeInterval(-60)
+        XCTAssertFalse(VMStory.holds("updateDisplay", "clean", on: m))
+        m.settings.update = fresh
+        m.settings.updateOffered = "1.0.2"
+        XCTAssertFalse(VMStory.holds("updateDisplay", "clean", on: m))
+        m.settings.updateOffered = nil
+        m.settings.updateDigest = Self.digest
+        XCTAssertFalse(VMStory.holds("updateDisplay", "clean", on: m))
+        m.settings.updateDigest = nil
+
+        let before = Self.t0.addingTimeInterval(-60)
+        let old = publishElsewhere(w, Self.upToDate(at: before))
+        m.poll()
+        try await settle { m.settings.update == old }
+        XCTAssertEqual(m.settings.update, old)
+        XCTAssertFalse(VMStory.holds("updateDisplay", "clean", on: m), "new ticket with a pre-launch time")
+        for sequence in [1, 2] {
+            let installed = publishElsewhere(w, Self.offer("1.0.\(sequence)", sequence: sequence, at: before))
+            m.poll()
+            try await settle { m.updateNotice == installed }
+            XCTAssertEqual(m.updateNotice, installed)
+            XCTAssertNil(m.face.footerAction)
+            XCTAssertNil(m.settings.update)
+            XCTAssertTrue(VMStory.holds("updateDisplay", "clean", on: m))
+            m.settings.update = installed
+            XCTAssertFalse(VMStory.holds("updateDisplay", "clean", on: m))
+        }
+        m.settings.update = fresh
+        XCTAssertFalse(VMStory.holds("updateDisplay", "clean", on: m), "unrelated result")
+        XCTAssertEqual(w.checks.bound, [nil])
+    }
+
+    func testVMStoryNeedsTheWindowsOwnNewlyPublishedCheck() async throws {
+        let gate = Gate()
+        let w = world(change: { updates in
+            let view = updates.view
+            updates.view = { gate.pass(); return view() }
+        })
+        let m = w.model
+        let previous = publishElsewhere(w, Self.upToDate())
+        gate.arm()
+        w.checks.hold = true
+        m.startUpdates()
+        try await settle { m.updateNotice != nil }
+        XCTAssertFalse(m.updateChecking)
+        XCTAssertEqual(m.updateNotice?.serial, previous.serial)
+        XCTAssertFalse(VMStory.holds("notice", "up_to_date", on: m))
+        gate.open()
+        try await settle { w.checks.waiting == 1 }
+        XCTAssertEqual(m.updateNotice?.serial, previous.serial)
+        XCTAssertFalse(VMStory.holds("notice", "up_to_date", on: m))
+        w.checks.release()
+        try await settle { !m.updateChecking }
+        XCTAssertTrue(VMStory.holds("notice", "up_to_date", on: m))
+        let first = try XCTUnwrap(m.updateNotice?.serial)
+        XCTAssertEqual(m.vmCheckAttempt, 1)
+        XCTAssertGreaterThan(first, previous.serial)
+        XCTAssertTrue(VMStory.perform("vm checkForUpdates", on: m))
+        XCTAssertFalse(VMStory.holds("notice", "up_to_date", on: m))
+        try await settle { !m.updateChecking }
+        XCTAssertTrue(VMStory.holds("notice", "up_to_date", on: m))
+        XCTAssertGreaterThan(try XCTUnwrap(m.updateNotice?.serial), first)
+        XCTAssertEqual(m.vmCheckAttempt, 2)
+
+        w.checks.hold = true
+        XCTAssertTrue(VMStory.perform("vm checkForUpdates", on: m))
+        try await settle { w.checks.waiting == 1 }
+        let other = publishElsewhere(w, Self.upToDate())
+        w.checks.release()
+        try await settle { !m.updateChecking }
+        XCTAssertEqual(m.updateNotice?.serial, other.serial)
+        XCTAssertFalse(VMStory.holds("notice", "up_to_date", on: m))
+    }
+
+    func testVMStoryRejectsAReusedTicketEvenIfPublicationReportsSuccess() async throws {
+        let w = world(change: { $0.ticket = { 1 } })
+        let m = w.model
+        let previous = publishElsewhere(w, Self.upToDate())
+        XCTAssertEqual(previous.serial, 1)
+        m.startUpdates()
+        try await settle { !w.checks.bound.isEmpty && !m.updateChecking }
+        XCTAssertEqual(w.checks.bound.count, 1)
+        XCTAssertFalse(m.settings.updateCouldNotCheck)
+        XCTAssertFalse(VMStory.holds("notice", "up_to_date", on: m))
+    }
+
+    func testVMStoryRejectsMissingTicketAndFailedPublicationEvenWithAnIdenticalNotice() async throws {
+        for missingTicket in [true, false] {
+            let fail = Switch()
+            let w = world(change: { updates in
+                let ticket = updates.ticket, publish = updates.publish
+                updates.ticket = { fail.on && missingTicket ? nil : ticket() }
+                updates.publish = { fail.on ? .failed : publish($0) }
+            })
+            let m = w.model
+            let baseline = publishElsewhere(w, Self.upToDate())
+            fail.on = true
+            m.startUpdates()
+            try await settle { m.settings.updateCouldNotCheck }
+            XCTAssertTrue(m.settings.updateCouldNotCheck)
+            XCTAssertEqual(m.updateNotice?.serial, baseline.serial)
+            XCTAssertFalse(VMStory.holds("notice", "up_to_date", on: m))
+            fail.on = false
+            XCTAssertTrue(VMStory.perform("vm checkForUpdates", on: m))
+            try await settle { !m.updateChecking }
+            XCTAssertTrue(VMStory.holds("notice", "up_to_date", on: m))
+            fail.on = true
+            XCTAssertTrue(VMStory.perform("vm checkForUpdates", on: m))
+            try await settle { !m.updateChecking }
+            XCTAssertTrue(m.settings.updateCouldNotCheck)
+            XCTAssertFalse(VMStory.holds("notice", "up_to_date", on: m))
+        }
+    }
+
+    func testVMStorySettingsButtonRechecksTheOfferedDigest() async throws {
+        let w = world()
+        let m = try await offering(w)
+        XCTAssertTrue(VMStory.perform("vm installFromSettings", on: m))
+        try await settle { w.checks.bound.last == Self.digest && !m.updateInstalling }
+        XCTAssertEqual(w.checks.bound.last, Self.digest)
+        w.checks.answer = { _ in Self.upToDate() }
+        XCTAssertTrue(VMStory.perform("vm checkForUpdates", on: m))
+        try await settle { VMStory.holds("notice", "up_to_date", on: m) }
+        XCTAssertFalse(VMStory.perform("vm showUpdateNotice", on: m))
+        XCTAssertFalse(VMStory.perform("vm installFromSettings", on: m))
+    }
+
+    func testVMStoryNoticeUsesCurrentOfferAndLaterHidesIt() async throws {
+        let w = world()
+        let m = try await offering(w)
+        XCTAssertTrue(VMStory.holds("offer", "1.0.2", on: m))
+        XCTAssertFalse(VMStory.holds("updateDisplay", "clean", on: m))
+        XCTAssertTrue(VMStory.perform("vm showUpdateNotice", on: m))
+        XCTAssertEqual(m.question?.action, .installUpdate(digest: Self.digest, serial: try XCTUnwrap(m.updateNotice?.serial)))
+        m.answer(nil)
+        XCTAssertFalse(VMStory.perform("vm installFromSettings", on: m))
+    }
+}
+#endif

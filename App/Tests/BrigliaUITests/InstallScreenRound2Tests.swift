@@ -46,9 +46,9 @@ extension InstallScreenTests {
         stored.termsAccepted = Onboarding.termsVersion
         XCTAssertTrue(JSONFile.write(stored, to: file))
         let f = Fake()
-        f.candidates = [foundCLI("/Users/me/.local/bin/briglia", version: "0.2.79")]
+        f.candidates = [foundCLI("/Users/me/.local/bin/briglia", version: "0.2.80")]
         let m = AppModel(outside: AppOutside(send: { _, reply in reply(HostReply(code: "ok")) }, onboardingFile: file,
-                                             findBriglia: { f.candidates }, installAdvance: 0.05,
+                                             findBriglia: { _ in f.candidates }, installAdvance: 0.05,
                                              startTools: { release in f.toolsReleases.append(release); return (.notKnown("tests"), nil) },
                                              toolsRetry: 0.05, bundleCheck: { _ in true }))
         completeJournal(m)
@@ -79,7 +79,7 @@ extension InstallScreenTests {
         acceptWarning(m)
         m.poll()
         await waitUntil { m.toolsSetup == "ready" }
-        XCTAssertEqual(f.toolsReleases, [PlacedRelease(version: "0.2.79", sequence: 135)], "exactly one, of that release")
+        XCTAssertEqual(f.toolsReleases, [PlacedRelease(version: "0.2.80", sequence: 136)], "exactly one, of that release")
         m.poll()
         try? await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(f.toolsReleases.count, 1)

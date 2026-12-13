@@ -1,7 +1,7 @@
 {
   "product": "briglia-mac-staging",
-  "version": "0.1.2",
-  "sequence": 1,
+  "version": "0.1.3",
+  "sequence": 2,
   "authority": "https://briglia-update-authority.permaevidence.workers.dev",
   "answer": {"key_id": "briglia-update-authority-v1-41cbae9aee45997e", "public_key": "41cbae9aee45997e4e05127cf3a46e70f564f162ad4bf8b648c03283ff5be6cc"}
 }

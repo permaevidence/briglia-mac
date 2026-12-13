@@ -1,0 +1,10 @@
+wait 45 row=15
+wait 60 offer=1.0.2
+shot offered
+vm showUpdateNotice
+wait 5 action=installUpdate
+shot update-notice
+answer yes installUpdate
+wait 120 notice=up_to_date
+shot withdrawn-during-download
+quit

@@ -1,0 +1,28 @@
+wait 60 row=15
+settings open
+settings providers
+wait 45 provider=ready
+vm providerAdd
+vm chatgpt
+vm signIn
+wait 60 signin=child
+shot settings-waiting
+wait 680 signin=expired
+shot settings-expired
+vm providerClose
+wait 30 provider=ready
+vm providerAdd
+vm chatgpt
+vm signIn
+wait 60 signin=child
+vm cancelSignIn
+wait 45 signin=cancelled
+shot settings-cancelled
+vm providerClose
+wait 30 provider=ready
+vm providerAdd
+vm chatgpt
+vm signIn
+wait 60 signin=child
+shot settings-before-kill
+vm interruptChild

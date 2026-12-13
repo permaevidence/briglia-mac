@@ -4,9 +4,9 @@ set -eu
 HERE=${0:A:h}
 cd "$HERE/../App"
 swift test -j 2 -Xswiftc -DLAB -Xswiftc -DTESTER --scratch-path .build-tester-tests --filter FlavorTests
-swift test -j 2 -Xswiftc -DDRIVER --scratch-path .build-vm-tests --filter UpdateFlavorTests
+swift test -j 2 -Xswiftc -DDRIVER --scratch-path .build-vm-tests --filter 'UpdateFlavorTests|VMStory'
 
-# The optimized, stripped VM bundle must still carry all five marks. Never sign or launch it here.
+# The optimized, stripped VM bundle must still carry every mark. Never sign or launch it here.
 testTheReleaseScanFindsEachMarkerInAVMBuild() {
   "$HERE/assemble_app.sh" vm "$OUT"
   local app="$OUT/Briglia VM.app" id=com.permaevidence.briglia.mac.vm

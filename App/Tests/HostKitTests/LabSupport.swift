@@ -56,7 +56,7 @@ final class Lab {
         executable = bin.appendingPathComponent("briglia-standin").path
         try FileManager.default.copyItem(at: Lab.standIn, to: URL(fileURLWithPath: executable))
         config = DriverConfig(paths: HostPaths(support: root.appendingPathComponent("s")), home: home, places: [executable],
-                              minimumVersion: "0.2.76",
+                              minimumVersion: CLIRelease.minimumVersion,
                               extraEnvironment: ["XDG_DATA_HOME": dataHome.path, "XDG_CONFIG_HOME": configHome.path],
                               starterExecutable: "/usr/bin/false", exitStarter: {})
         config.forcedKillAfter = 1

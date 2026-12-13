@@ -1,0 +1,5 @@
+wait 120 row=6
+press stop
+wait 120 row=15
+shot off
+quit

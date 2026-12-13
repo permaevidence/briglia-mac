@@ -11,6 +11,8 @@ public enum PlacementRequest: Equatable, Sendable {
 
 public enum PlacementResult: Equatable, Sendable {
     case installed, open(URL), move(URL), replace(URL)
+    /// The window is still waiting for Launch Services to answer.
+    case waitingForLaunch
     case busy, moveFailed, replacementFailed, damaged, ineligible(URL)
     case offline, withdrawn, notPromoted, unverified
 }
@@ -42,6 +44,12 @@ public struct AppPlacement: Sendable {
     var selftest: @Sendable (URL) -> Int32? = {
         UpdateProofs.starterExit($0, checkBackground: true, guardProgram: ProofGuard.ownProgram())
     }
+    /// The moved copy's quarantine: whether it carries one, and its removal from every item of the copy
+    /// (`move(to:)` says when). Stand-ins in tests.
+    var quarantined: @Sendable (URL) -> Bool = { AppPlacement.hasQuarantine($0) }
+    var clearQuarantine: @Sendable (URL) -> Bool = { AppPlacement.removeQuarantine(under: $0) }
+    /// The copies this process placed (in memory only): the evidence that lets Try again recognise its own copy.
+    var placedCopies: PlacedCopies = .shared
 
     public init(source: URL, bundleVersion: Int, system: URL, personal: URL, checker: UpdateChecker,
                 swapper: UpdateSwapper, tools: UpdateTools) {
@@ -178,10 +186,32 @@ public struct AppPlacement: Sendable {
            UpdateStagedCheck.signatures(app, manifest: nil, policy: policy, tools: tools, assess: false) == nil {
             // Exit 2 means the self-test passed but this bundle's background item was not found.
             // A timeout gives no exit status. Only a clean exit admits the installed copy.
-            if selftest(app) == 0, PlacementObject.at(app) == object { return .open(app) }
+            if selftest(app) == 0, PlacementObject.at(app) == object {
+                // Try again after this process's own move failed its final self check: the same exception, the
+                // same evidence, so macOS still asks only once.
+                let pair = placedCopies.contains(object) ? ownPair() : nil
+                guard clearPlacedQuarantine(app, object: object, pair: pair) else { return .moveFailed }
+                return .open(app)
+            }
         }
         guard case .replace(let chosen) = request, chosen.path == app.path else { return .replace(app) }
         return await replace(app, damaged: object, holding: hold)
+    }
+
+    /// One Gatekeeper prompt per download (the owner's narrow exception, 2026-12-12; the usual move-to-Applications
+    /// pattern for a notarized app). This build is running: `ownPair()` bound it to the release requirement, and a
+    /// quarantined Developer ID app runs only after Gatekeeper's check and the user's approval. The copy this
+    /// process placed inherits that launch's quarantine, so macOS would ask again for the same bytes. Only a copy this
+    /// process placed loses it, only after its self check passed and, checked again right here, the same folder, the
+    /// running build's CDHashes and its Developer ID team. Never anything outside the copy, never an assessment
+    /// override. True: nothing to remove, or the removal was attempted (a failed removal still opens; macOS asks
+    /// once more). False: this is no longer the copy that was checked; do not open it.
+    private func clearPlacedQuarantine(_ copy: URL, object: PlacementObject, pair: UpdateIdentity.Pair?) -> Bool {
+        guard placedCopies.contains(object), quarantined(copy) else { return true }
+        guard let pair, PlacementObject.at(copy) == object, swapper.identity(copy) == .pair(pair),
+              belongs(copy, policy) else { return false }
+        _ = clearQuarantine(copy)
+        return true
     }
 
     /// The source and its copy go through the same checks. No archive or download is involved.
@@ -226,13 +256,25 @@ public struct AppPlacement: Sendable {
         guard case .directory(let device, let inode)? = PlacementObject.at(source),
               checked(source, manifest: nil), let pair = ownPair(),
               let parent = UpdateStaging.openFolder(target.deletingLastPathComponent().path, create: true) else { return .moveFailed }
-        close(parent)
+        defer { close(parent) }
         guard PlacementObject.at(target) == .absent, let (folder, app) = stage(target, manifest: nil) else { return .moveFailed }
-        defer { _ = folder.remove() }
+        var moved = false
+        defer {
+            if folder.remove(), moved { folder.removeEmptyPlacementRoot(for: target, parent: parent) }
+        }
         guard swapper.identity(app) == .pair(pair), let object = PlacementObject.at(app), object != .absent,
-              folder.stillHere(),
-              folder.exchangeUnpacked(app.lastPathComponent, with: target, intoEmptyPath: true) == .done,
+              folder.stillHere() else { return .moveFailed }
+        // Noted before the exchange: a rename that lands but whose folder flush fails (`.unsure`) still leaves a copy
+        // that Try again must recognise. The note alone grants nothing; every check below runs again at that time.
+        placedCopies.note(object)
+        guard folder.exchangeUnpacked(app.lastPathComponent, with: target, intoEmptyPath: true) == .done,
               PlacementObject.at(target) == object, swapper.identity(target) == .pair(pair) else { return .moveFailed }
+        moved = true
+        // Test the starter at its final location. The path must still name the same directory
+        // and both signatures must still validate against the running build when it returns.
+        guard selftest(target) == 0, PlacementObject.at(target) == object,
+              swapper.identity(target) == .pair(pair) else { return .moveFailed }
+        guard clearPlacedQuarantine(target, object: object, pair: pair) else { return .moveFailed }
         // Never delete the only copy. A disk image (including a translocated bundle) stays intact.
         if !readOnly(source), swapper.identity(source) == .pair(pair),
            let from = UpdateStaging.openFolder(source.deletingLastPathComponent().path) {
@@ -240,5 +282,43 @@ public struct AppPlacement: Sendable {
             close(from)
         }
         return .open(target)
+    }
+}
+
+extension AppPlacement {
+    /// The folders this process placed, by device and inode. In memory only: a relaunch forgets them, and its
+    /// Try again then accepts the second prompt.
+    public final class PlacedCopies: @unchecked Sendable {
+        public static let shared = PlacedCopies()
+        private let lock = NSLock()
+        private var objects: [PlacementObject] = []
+        public init() {}
+        func note(_ object: PlacementObject) { lock.lock(); objects.append(object); lock.unlock() }
+        func contains(_ object: PlacementObject) -> Bool { lock.lock(); defer { lock.unlock() }; return objects.contains(object) }
+    }
+
+    private static let quarantineAttribute = "com.apple.quarantine"
+
+    /// Whether the folder itself carries a quarantine (never following a link).
+    static func hasQuarantine(_ url: URL) -> Bool {
+        getxattr(url.path, quarantineAttribute, nil, 0, 0, XATTR_NOFOLLOW) >= 0
+    }
+
+    /// Removes the quarantine from the folder and every item under it. FileManager's enumerator never descends into
+    /// a link and XATTR_NOFOLLOW acts on a link itself, so nothing outside the copy is touched. True when every item
+    /// is now without it (an item that had none counts as done).
+    static func removeQuarantine(under root: URL) -> Bool {
+        final class Outcome: @unchecked Sendable { var ok = true }
+        let outcome = Outcome()
+        outcome.ok = removeQuarantine(at: root.path)
+        guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil, options: [],
+                                                          errorHandler: { _, _ in outcome.ok = false; return true })
+        else { return false }
+        for case let item as URL in walker where !removeQuarantine(at: item.path) { outcome.ok = false }
+        return outcome.ok
+    }
+
+    private static func removeQuarantine(at path: String) -> Bool {
+        removexattr(path, quarantineAttribute, XATTR_NOFOLLOW) == 0 || errno == ENOATTR
     }
 }

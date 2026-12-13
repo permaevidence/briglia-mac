@@ -140,11 +140,55 @@ final class EffectLabTests: LabCase {
         XCTAssertEqual(lab.launch?.swept, false)
     }
 
+    func testStarterChecksTheMinimumAtDiscoveryAdoptionAndLaunch() {
+        lab.config.minimumVersion = DriverConfig.standard(starterExecutable: "/usr/bin/false").minimumVersion
+        XCTAssertEqual(lab.config.minimumVersion, CLIRelease.minimumVersion)
+        func report(_ version: String) {
+            lab.config.extraEnvironment["BRIGLIA_FAKE_VERSION"] = version
+            lab.newStarter()
+        }
+        report("0.2.79")
+        XCTAssertEqual(lab.ask(.findBriglia).candidates?.first?.tooOld, true)
+        XCTAssertEqual(lab.ask(.adopt(index: 0, replace: false)).refusalDetail, "too_old")
+        XCTAssertNil(lab.adoption)
+
+        report("0.2.80")
+        XCTAssertEqual(lab.ask(.findBriglia).candidates?.first?.tooOld, false)
+        lab.temper(["telegram_bot": "@b"])
+        lab.adopt()
+        _ = IntentFile.write(lab.data, desired: .running, operation: "y", expectedCounter: nil, now: 2)
+        let launch = Effect.launch(purpose: .ordinary, op: nil, nonce: "n", intentCounter: 1, crashes: [])
+        report("0.2.79")
+        XCTAssertFalse(execute(launch))
+        XCTAssertNil(lab.launch)
+        report("0.2.80")
+        XCTAssertTrue(execute(launch))
+        XCTAssertEqual(lab.launch?.phase, .running)
+    }
+
+    func testAdoptionRechecksTheVersionAfterDiscovery() throws {
+        XCTAssertEqual(lab.ask(.findBriglia).candidates?.first?.tooOld, false)
+        try "#!/bin/sh\necho 'briglia 0.2.79'\n".write(toFile: lab.executable, atomically: true, encoding: .utf8)
+        XCTAssertEqual(chmod(lab.executable, 0o755), 0)
+        XCTAssertEqual(lab.ask(.adopt(index: 0, replace: false)).refusalDetail, "too_old")
+        XCTAssertNil(lab.adoption)
+    }
+
+    func testAdoptionReportsWhyTheCandidateNoLongerAnswers() throws {
+        XCTAssertEqual(lab.ask(.findBriglia).candidates?.first?.tooOld, false)
+        try "#!/bin/sh\nexit 1\n".write(toFile: lab.executable, atomically: true, encoding: .utf8)
+        XCTAssertEqual(chmod(lab.executable, 0o755), 0)
+        XCTAssertEqual(lab.ask(.adopt(index: 0, replace: false)).refusalDetail, "no_version")
+        try FileManager.default.removeItem(atPath: lab.executable)
+        XCTAssertEqual(lab.ask(.adopt(index: 0, replace: false)).refusalDetail, "missing")
+        XCTAssertNil(lab.adoption)
+    }
+
     func testAdoptionRefusesWhatTheStarterWouldNotRun() throws {
         // A copy that is too old, and one outside the rules, beside the good one.
         let bin = (lab.executable as NSString).deletingLastPathComponent
         let old = bin + "/briglia-old"
-        try "#!/bin/sh\necho 'briglia 0.2.74'\n".write(toFile: old, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\necho 'briglia 0.2.79'\n".write(toFile: old, atomically: true, encoding: .utf8)
         chmod(old, 0o755)
         lab.config.places = [old, "/bin/sh", lab.executable]
         lab.newStarter()

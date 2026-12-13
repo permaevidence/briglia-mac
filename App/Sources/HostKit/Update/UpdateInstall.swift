@@ -144,13 +144,16 @@ public final class UpdateStaging: @unchecked Sendable {
     let inode: UInt64
     private let guardLock = NSLock()
     private var rootFD: Int32
+    private let createdRoot: PlacementObject?
     private var folderFD: Int32
     private var lockFD: Int32
     /// Once the swap's exchange begins, the folder is the transaction's (its record keeps it until the transaction ends):
     /// discarding the staged copy no longer removes it (B6 part 2b-ii-a round 1, finding 3).
     private var transferred = false
 
-    init(folder: URL, name: String, device: Int64, inode: UInt64, rootFD: Int32, folderFD: Int32, lockFD: Int32) {
+    init(folder: URL, name: String, device: Int64, inode: UInt64, rootFD: Int32, folderFD: Int32, lockFD: Int32,
+         createdRoot: PlacementObject? = nil) {
+        self.createdRoot = createdRoot
         self.folder = folder; self.name = name; self.device = device; self.inode = inode
         self.rootFD = rootFD; self.folderFD = folderFD; self.lockFD = lockFD
     }
@@ -269,7 +272,8 @@ public final class UpdateStaging: @unchecked Sendable {
     /// above it, are where the system keeps them); a path outside the home folder may have no link at all. With
     /// `create`, the last part alone is made (0700) when it is missing. nil otherwise.
     static func openFolder(_ path: String, create: Bool = false,
-                           home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> Int32? {
+                           home: String = FileManager.default.homeDirectoryForCurrentUser.path,
+                           didCreate: (Int32, String) -> Void = { _, _ in }) -> Int32? {
         let all = path.split(separator: "/", omittingEmptySubsequences: false).dropFirst().map(String.init)
         guard path.hasPrefix("/"), !all.isEmpty, !all.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { return nil }
         var fd: Int32
@@ -285,6 +289,7 @@ public final class UpdateStaging: @unchecked Sendable {
         for (i, part) in parts.enumerated() {
             var next = openat(fd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             if next < 0, errno == ENOENT, create, i == parts.count - 1, mkdirat(fd, part, 0o700) == 0 {
+                didCreate(fd, part)
                 // Ours: owner-only and usable whatever the umask.
                 _ = fchmodat(fd, part, 0o700, AT_SYMLINK_NOFOLLOW)
                 next = openat(fd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -301,8 +306,8 @@ public final class UpdateStaging: @unchecked Sendable {
         openRoot(root(paths), create: create)
     }
 
-    static func openRoot(_ folder: URL, create: Bool) -> Int32? {
-        guard let fd = openFolder(folder.path, create: create) else { return nil }
+    static func openRoot(_ folder: URL, create: Bool, didCreate: (Int32, String) -> Void = { _, _ in }) -> Int32? {
+        guard let fd = openFolder(folder.path, create: create, didCreate: didCreate) else { return nil }
         var st = stat()
         guard fstat(fd, &st) == 0, st.st_uid == getuid(), st.st_mode & 0o077 == 0 else { close(fd); return nil }
         return fd
@@ -316,11 +321,25 @@ public final class UpdateStaging: @unchecked Sendable {
     /// The support folder may be on a different volume. A placement stages beside its destination,
     /// outside the ordinary updater's sweep, even when the destination does not exist yet.
     static func placementRoot(_ installed: URL) -> URL {
-        installed.deletingLastPathComponent().appendingPathComponent(".briglia-placement-\(getuid())")
+        installed.deletingLastPathComponent().appendingPathComponent(".briglia-placement-\(getuid())", isDirectory: true)
+    }
+
+    /// Only after a move. Keep the root descriptor open for the identity check and let
+    /// the kernel refuse a nonempty directory or a link, including a late substitution.
+    func removeEmptyPlacementRoot(for installed: URL, parent: Int32) {
+        guardLock.lock(); defer { guardLock.unlock() }
+        let name = Self.placementRoot(installed).lastPathComponent
+        guard let createdRoot, createdRoot != .absent, !transferred, rootFD >= 0,
+              PlacementObject.entry(rootFD, ".") == createdRoot,
+              PlacementObject.entry(parent, name) == createdRoot else { return }
+        _ = unlinkat(parent, name, AT_REMOVEDIR)
     }
 
     static func make(in root: URL, beside installed: URL) -> Result<UpdateStaging, UpdateInstallFailure> {
-        guard let rootFD = openRoot(root, create: true) else { return .failure(.staging("mode")) }
+        var createdRoot: PlacementObject?
+        guard let rootFD = openRoot(root, create: true, didCreate: { createdRoot = PlacementObject.entry($0, $1) }) else {
+            return .failure(.staging("mode"))
+        }
         var here = stat(), there = stat()
         guard stat(installed.path, &here) == 0, fstat(rootFD, &there) == 0, here.st_dev == there.st_dev else {
             close(rootFD)
@@ -352,7 +371,8 @@ public final class UpdateStaging: @unchecked Sendable {
                 return .failure(.staging("lock"))
             }
             return .success(UpdateStaging(folder: root.appendingPathComponent(name), name: name, device: Int64(st.st_dev),
-                                          inode: UInt64(st.st_ino), rootFD: rootFD, folderFD: folderFD, lockFD: lockFD))
+                                          inode: UInt64(st.st_ino), rootFD: rootFD, folderFD: folderFD, lockFD: lockFD,
+                                          createdRoot: createdRoot))
         }
         close(rootFD)
         return .failure(.staging("folder"))

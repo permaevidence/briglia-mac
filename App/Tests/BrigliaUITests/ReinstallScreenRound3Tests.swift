@@ -7,9 +7,9 @@ import StarterCore
 /// adoption of the verified install opens the next step.
 extension ReinstallScreenTests {
     private func verified(_ seen: Seen) async throws -> AppModel {
-        seen.found = [try candidate("0.2.79", at: "/x/briglia")]
-        seen.evidence = .oneRelease(version: "0.2.79", fingerprint: fingerprint("/x/briglia"))
-        seen.starterCandidates = [try candidate("0.2.79", at: "/a/briglia"), try candidate("0.2.79", at: "/x/briglia")]
+        seen.found = [try candidate("0.2.80", at: "/x/briglia")]
+        seen.evidence = .oneRelease(version: "0.2.80", fingerprint: fingerprint("/x/briglia"))
+        seen.starterCandidates = [try candidate("0.2.80", at: "/a/briglia"), try candidate("0.2.80", at: "/x/briglia")]
         seen.fingerprintNow = fingerprint("/x/briglia")
         let m = model(seen, reason: .interference)
         m.setup(.checkAgain)
@@ -50,7 +50,7 @@ extension ReinstallScreenTests {
         seen.adoptReply = HostReply(code: "refused", refusal: "another_owner", refusalDetail: "adopted")
         var other = Screenshots.snap(view: "off", desired: "stopped")
         other.adoption = .init(executable: "/a/briglia", dataRoot: "/a/data", hostedConsent: true, hostedEstablished: false,
-                               permissionsPassed: nil, cliVersion: "0.2.79")
+                               permissionsPassed: nil, cliVersion: "0.2.80")
         m.snapshot = other
         m.setup(.next)
         await waitUntil { if case .reinstall = m.setup { return true }; return false }
@@ -76,9 +76,9 @@ extension ReinstallScreenTests {
 extension ReinstallScreenTests {
     func testAnotherAdoptionSendsTheScreenBackAndNothingIsTriedAgain() async throws {
         let seen = Seen()
-        seen.found = [try candidate("0.2.79", at: "/x/briglia")]
-        seen.evidence = .oneRelease(version: "0.2.79", fingerprint: fingerprint("/x/briglia"))
-        seen.starterCandidates = [try candidate("0.2.79", at: "/a/briglia"), try candidate("0.2.79", at: "/x/briglia")]
+        seen.found = [try candidate("0.2.80", at: "/x/briglia")]
+        seen.evidence = .oneRelease(version: "0.2.80", fingerprint: fingerprint("/x/briglia"))
+        seen.starterCandidates = [try candidate("0.2.80", at: "/a/briglia"), try candidate("0.2.80", at: "/x/briglia")]
         seen.fingerprintNow = fingerprint("/x/briglia")
         seen.adoptReply = HostReply(code: "refused", refusal: "another_owner", refusalDetail: "adopted")
         let m = model(seen, reason: .interference)
@@ -86,7 +86,7 @@ extension ReinstallScreenTests {
         await waitUntil { if case .reinstall = m.setup { return false }; return true }
         var other = Screenshots.snap(view: "off", desired: "stopped")
         other.adoption = .init(executable: "/a/briglia", dataRoot: "/a/data", hostedConsent: true, hostedEstablished: false,
-                               permissionsPassed: nil, cliVersion: "0.2.79")
+                               permissionsPassed: nil, cliVersion: "0.2.80")
         m.snapshot = other
         m.setup(.understood(true))
         m.setup(.next)
@@ -106,16 +106,16 @@ extension ReinstallScreenTests {
 
     func testThePermissionsDecisionIsBoundToTheVerifiedInstall() async throws {
         let seen = Seen()
-        seen.found = [try candidate("0.2.79", at: "/x/briglia")]
-        seen.evidence = .oneRelease(version: "0.2.79", fingerprint: fingerprint("/x/briglia"))
-        seen.starterCandidates = [try candidate("0.2.79", at: "/x/briglia")]
+        seen.found = [try candidate("0.2.80", at: "/x/briglia")]
+        seen.evidence = .oneRelease(version: "0.2.80", fingerprint: fingerprint("/x/briglia"))
+        seen.starterCandidates = [try candidate("0.2.80", at: "/x/briglia")]
         seen.fingerprintNow = fingerprint("/x/briglia")
         let m = model(seen, reason: .interference)
         m.setup(.checkAgain)
         await waitUntil { if case .reinstall = m.setup { return false }; return true }
         var mine = Screenshots.snap(view: "off", desired: "stopped")
         mine.adoption = .init(executable: "/x/briglia", dataRoot: "/x/data", hostedConsent: true, hostedEstablished: false,
-                              permissionsPassed: nil, cliVersion: "0.2.79")
+                              permissionsPassed: nil, cliVersion: "0.2.80")
         m.snapshot = mine
         m.setup(.understood(true))
         m.setup(.next)
@@ -131,15 +131,15 @@ extension ReinstallScreenTests {
     /// shows; a reply whose adoption names another install does not move on.
     func testAnOrdinaryPermissionsDecisionIsBoundToTheShownInstall() async throws {
         let seen = Seen()
-        seen.found = [try candidate("0.2.79", at: "/b/briglia")]
-        seen.starterCandidates = [try candidate("0.2.79", at: "/b/briglia")]
+        seen.found = [try candidate("0.2.80", at: "/b/briglia")]
+        seen.starterCandidates = [try candidate("0.2.80", at: "/b/briglia")]
         let m = model(seen)
         m.setup(.checkAgain)
         await waitUntil { if case .fullAccess = m.setup { return true }; return false }
         XCTAssertNil(m.verifiedCLI, "the ordinary repair path: no evidence taken")
         var shown = Screenshots.snap(view: "off", desired: "stopped")
         shown.adoption = .init(executable: "/b/briglia", dataRoot: "/b/data", hostedConsent: true, hostedEstablished: false,
-                               permissionsPassed: nil, cliVersion: "0.2.79")
+                               permissionsPassed: nil, cliVersion: "0.2.80")
         m.snapshot = shown
         m.setup(.understood(true))
         m.setup(.next)

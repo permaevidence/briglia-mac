@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { join, resolve } from "node:path";
-import { chmodSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync, readdirSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync, readdirSync, readlinkSync, symlinkSync } from "node:fs";
 import { expectedFiles, bundle, starter, requirement, sha256, staging } from "./config.mjs";
 import { run, inventory, appPath, hostPath, scratch, cdhash, Refused } from "./bundle.mjs";
 
@@ -22,7 +22,7 @@ function equal(actual, expected) {
 
 const displayName = product => product === staging ? "Briglia Staging" : "Briglia";
 
-export function verifyApp(app, record, tool = run) {
+export function verifyApp(app, record, tool = run, { dmg = false } = {}) {
   scratch(dir => {
     const forged = join(dir, "Briglia.app");
     cpSync(app, forged, { recursive: true });
@@ -35,7 +35,10 @@ export function verifyApp(app, record, tool = run) {
       tool("plutil", "-replace", field, "-string", "forged", plist(forged));
       pair(field, app, forged, path => equal(readField(path, field), value));
     }
-    pair("release configuration", app, forged, path => tool("scripts/release_config_check.sh", path, "release", "--unsigned"));
+    // Give the forged app the same surrounding layout so the scan still has to reject its contents.
+    if (dmg) symlinkSync("/Applications", join(dir, "Applications"));
+    pair("release configuration", app, forged, path =>
+      tool("scripts/release_config_check.sh", path, "release", "--unsigned", ...(dmg ? ["--dmg"] : [])));
     pair("bundle inventory", app, forged, path => equal(inventory(path), record.inventory));
     // Keep the paths but invalidate both code objects and the stapled ticket.
     for (const file of [appPath, hostPath]) {
@@ -89,7 +92,12 @@ export function verifyCandidate(record, tool = run) {
       const info = join(dir, "volume.plist");
       writeFileSync(info, tool("diskutil", "info", "-plist", mount));
       equal(tool("plutil", "-extract", "VolumeName", "raw", info), displayName(record.product));
-      verifyApp(join(mount, "Briglia.app"), record, tool);
+      const entries = readdirSync(mount, { withFileTypes: true });
+      equal(entries.length, 2);
+      equal(entries.find(e => e.name === "Briglia.app")?.isDirectory(), true);
+      equal(entries.find(e => e.name === "Applications")?.isSymbolicLink(), true);
+      equal(readlinkSync(join(mount, "Applications")), "/Applications");
+      verifyApp(join(mount, "Briglia.app"), record, tool, { dmg: true });
     }
     finally { tool("hdiutil", "detach", mount); }
   });

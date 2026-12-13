@@ -1,0 +1,24 @@
+wait 60 row=15
+press start
+wait 20 action=start
+answer yes start
+wait 120 row=6
+shot on
+settings open
+settings providers
+wait 45 provider=ready
+vm providerAdd
+vm chatgpt
+vm signIn
+wait 60 signin=daemon
+wait 60 signin=paste
+shot settings-paste
+vm pasteCallback
+wait 90 provider=voice
+shot settings-voice
+vm voiceKey
+vm routerFile /Users/bri/vmapp/private/router
+vm routerSave
+wait 150 media=openrouter
+shot settings-media
+quit

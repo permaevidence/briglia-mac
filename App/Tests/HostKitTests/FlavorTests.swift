@@ -6,6 +6,13 @@ import StarterCore
 /// Which install a build may adopt. Built with `-DLAB -DTESTER` (scripts/flavor_test.sh), the last test
 /// checks the tester build's places and roots: the test assistant in ~/.local/briglia-tester and nothing else.
 final class FlavorTests: LabCase {
+    func testDisplayVersionUsesTheBundleShortVersionWhenAvailable() {
+        XCTAssertEqual(Flavor.displayVersion(in: ["CFBundleShortVersionString": "0.1.2", "CFBundleVersion": "23"]), "0.1.2")
+        XCTAssertEqual(Flavor.displayVersion(in: ["CFBundleVersion": "23"]), Flavor.build)
+        XCTAssertEqual(Flavor.displayVersion(in: ["CFBundleShortVersionString": ""]), Flavor.build)
+        XCTAssertEqual(Flavor.displayVersion(in: nil), Flavor.build)
+    }
+
     /// The kernel's own form of a path (the temporary folder is reached through /var, which is /private/var).
     func canonical(_ url: URL) -> URL {
         guard let c = realpath(url.path, nil) else { return url }

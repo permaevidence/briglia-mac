@@ -55,7 +55,7 @@ final class CLIInstallTests: XCTestCase {
     }
 
     /// A CLI archive: `briglia` (a script answering `--version` and `bundle-check`), its bundle and the licence.
-    func release(version: String = "0.2.79", reports: String? = nil, sequence: Int = 140, bundleCheck: Int = 0,
+    func release(version: String = "0.2.80", reports: String? = nil, sequence: Int = 140, bundleCheck: Int = 0,
                  extra: ((URL) throws -> Void)? = nil) throws -> Release {
         let folder = scratch.appendingPathComponent("pack-\(UUID().uuidString)")
         let bundle = folder.appendingPathComponent(CLIPaths.bundleName)
@@ -184,7 +184,7 @@ final class CLIInstallTests: XCTestCase {
         var steps: [CLIInstallStep] = []
         let lock = NSLock()
         let outcome = await installer(s).run { step in lock.lock(); steps.append(step); lock.unlock() }
-        XCTAssertEqual(outcome, .installed(version: "0.2.79", sequence: 140))
+        XCTAssertEqual(outcome, .installed(version: "0.2.80", sequence: 140))
         try assertInstalled(r)
         XCTAssertEqual(steps.first, .downloading)
         XCTAssertTrue(steps.contains(.checking) && steps.contains(.installing))
@@ -236,7 +236,7 @@ final class CLIInstallTests: XCTestCase {
         do { let got = await installer(s).run(); XCTAssertEqual(got, .failed("manifest_invalid")) }
         s.envelope = try envelope(r, platform: "linux-arm64")
         do { let got = await installer(s).run(); XCTAssertEqual(got, .failed("no_platform")) }
-        let older = try release(version: "0.2.77")
+        let older = try release(version: "0.2.79")
         s.envelope = try envelope(older)
         do { let got = await installer(s).run(); XCTAssertEqual(got, .failed("too_old")) }
         XCTAssertEqual(placed, [])
@@ -252,7 +252,7 @@ final class CLIInstallTests: XCTestCase {
         XCTAssertEqual(placed, [], "the staging folder removed")
         XCTAssertEqual(journal()?.phase, .accepted, "a retry fetches the manifest again")
         // The retry, with the right archive, installs.
-        do { let got = await installer(try served(r)).run(); XCTAssertEqual(got, .installed(version: "0.2.79", sequence: 140)) }
+        do { let got = await installer(try served(r)).run(); XCTAssertEqual(got, .installed(version: "0.2.80", sequence: 140)) }
     }
 
     func testAnArchiveWithAnythingElseIsRefused() async throws {
@@ -272,7 +272,7 @@ final class CLIInstallTests: XCTestCase {
     }
 
     func testTheStagedCLIMustCheckItsBundleAndNameTheManifestsVersion() async throws {
-        let wrong = try release(reports: "0.2.80")
+        let wrong = try release(reports: "0.2.81")
         do { let got = await installer(try served(wrong)).run(); XCTAssertEqual(got, .failed("version")) }
         XCTAssertEqual(placed, [])
         let broken = try release(bundleCheck: 1)
@@ -290,7 +290,7 @@ final class CLIInstallTests: XCTestCase {
         lock.release()
         lock = try XCTUnwrap(try InstallPlacementLock.acquire(in: bin, timeout: 1))
         lock.release()
-        do { let got = await installer(try served(r)).run(); XCTAssertEqual(got, .installed(version: "0.2.79", sequence: 140)) }
+        do { let got = await installer(try served(r)).run(); XCTAssertEqual(got, .installed(version: "0.2.80", sequence: 140)) }
         try assertInstalled(r)
     }
 
@@ -315,7 +315,7 @@ final class CLIInstallTests: XCTestCase {
             other?.release()
             return false
         }
-        do { let got = await CLIInstaller(world: world).run(); XCTAssertEqual(got, .installed(version: "0.2.79", sequence: 140)) }
+        do { let got = await CLIInstaller(world: world).run(); XCTAssertEqual(got, .installed(version: "0.2.80", sequence: 140)) }
         XCTAssertEqual(free, ["placing": false, "placed:\(CLIPaths.bundleName)": false, "placed:\(CLIPaths.binaryName)": false, "placed": false,
                               "settling": true])
     }
@@ -336,6 +336,47 @@ final class CLIInstallTests: XCTestCase {
 
     // MARK: §3.5 and §18 N2–N3
 
+    func testRepairAfterTheMinimumRisesNeverFinishesTheOldRelease() async throws {
+        let old = try release(version: "0.2.79", sequence: 135)
+        let current = try release(version: "0.2.80", sequence: 136)
+        for point in ["staged", "checked", "placing", "placed:\(CLIPaths.bundleName)", "placed:\(CLIPaths.binaryName)", "placed"] {
+            Self.removeAll(home)
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+            JSONFile.remove(InstallJournalFile.url(paths))
+            let first = try served(old)
+            first.stopAt = [point]
+            var previous = installer(first).world
+            previous.minimumVersion = old.version
+            let interrupted = await CLIInstaller(world: previous).run()
+            XCTAssertEqual(interrupted, .failed("stopped"), point)
+            XCTAssertEqual(journal()?.release?.version, old.version)
+            XCTAssertEqual(floor(), .value(old.sequence))
+
+            let staging = try XCTUnwrap(journal()?.stagingName)
+            let before = placed.filter { $0 != staging }
+            let next = try served(current)
+            var repair = installer(next).world
+            repair.tools = ToolRun { job in
+                XCTAssertGreaterThan(next.downloads, 0, "the old staged CLI must never run during repair")
+                return ToolRun.system.run(job)
+            }
+            let result = await CLIInstaller(world: repair).run()
+            if before.isEmpty {
+                XCTAssertEqual(result, .installed(version: current.version, sequence: current.sequence), point)
+                XCTAssertEqual(next.downloads, 1)
+                try assertInstalled(current)
+            } else {
+                guard case .interference = result else { return XCTFail("finished a stale placement at \(point): \(result)") }
+                XCTAssertEqual(placed, before, point)
+                XCTAssertEqual(next.downloads, 0)
+                XCTAssertEqual(floor(), .value(old.sequence))
+                XCTAssertNotNil(journal()?.abandoned)
+                XCTAssertNil(journal()?.completed)
+                XCTAssertEqual(CLIInstaller.toolsOwed(paths, home: home), .absent)
+            }
+        }
+    }
+
     /// Killed after every step, then run again: it finishes, or starts again from the manifest.
     func testKilledAfterEveryStepItFinishesOrStartsAgain() async throws {
         let r = try release()
@@ -351,7 +392,7 @@ final class CLIInstallTests: XCTestCase {
             s.stopAt = [point]
             do { let got = await installer(s).run(); XCTAssertEqual(got, .failed("stopped"), point) }
             s.stopAt = []
-            do { let got = await installer(s).run(); XCTAssertEqual(got, .installed(version: "0.2.79", sequence: 140), point) }
+            do { let got = await installer(s).run(); XCTAssertEqual(got, .installed(version: "0.2.80", sequence: 140), point) }
             try assertInstalled(r)
         }
     }
@@ -454,7 +495,7 @@ final class CLIInstallTests: XCTestCase {
         do { let got = await installer(s).run(); XCTAssertEqual(got, .failed("stopped")) }
         XCTAssertNil(journal()?.dataRoot)
         s.stopAt = []
-        do { let got = await installer(s).run(); XCTAssertEqual(got, .installed(version: "0.2.79", sequence: 140)) }
+        do { let got = await installer(s).run(); XCTAssertEqual(got, .installed(version: "0.2.80", sequence: 140)) }
         // But a data root holding anything else is not ours.
         try FileManager.default.removeItem(at: InstallJournalFile.url(paths))
         Self.removeAll(home)
@@ -574,6 +615,11 @@ final class CLIInstallTests: XCTestCase {
 
     func testTheCopiedCommandRunsOnlyTheInstallerWithTheCompiledDigest() throws {
         let line = ReinstallCommand.line
+        XCTAssertEqual(CLIRelease.minimumVersion, "0.2.80")
+        XCTAssertEqual(ReinstallCommand.installerVersion, CLIRelease.minimumVersion)
+        XCTAssertFalse(ReinstallCommand.isPlaceholder)
+        XCTAssertEqual(ReinstallCommand.installerSHA256, "3ad2822b2e0180906d2553ec58ec0bcec439d60d0a923c73848ffcd93e0e7df9")
+        XCTAssertTrue(line.contains(ReinstallCommand.installerSHA256))
         XCTAssertFalse(line.contains("\n"), "one line")
         XCTAssertTrue(line.contains("https://github.com/permaevidence/briglia-cli/releases/download/v\(ReinstallCommand.installerVersion)/install.sh"))
         XCTAssertFalse(line.contains("latest"))

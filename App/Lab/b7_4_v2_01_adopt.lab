@@ -1,0 +1,25 @@
+wait 60 setup=welcome
+shot welcome
+setup acceptTerms
+setup next
+wait 45 found=installed
+setup understood
+shot found
+setup next
+wait 60 background=enabled
+wait 90 adopted=yes
+wait 45 access=not_detected
+shot permissions
+setup lessAccess
+setup lessAccessConfirmed
+wait 30 setup=email
+setup emailSkip
+wait 45 setup=move
+shot move
+setup moveNow
+wait 120 setup=done
+shot done
+setup finish
+wait 120 row=6
+shot on
+quit

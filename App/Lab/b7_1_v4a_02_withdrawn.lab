@@ -1,0 +1,8 @@
+wait 45 row=15
+settings open
+settings general
+wait 75 notice=up_to_date
+vm checkForUpdates
+wait 75 notice=up_to_date
+shot settings-withdrawn
+quit

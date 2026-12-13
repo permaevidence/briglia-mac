@@ -11,11 +11,11 @@ extension CLIInstallTests {
         let s = try served(r)
         let engine = installer(s)
         let got = await engine.run()
-        XCTAssertEqual(got, .installed(version: "0.2.79", sequence: 140))
+        XCTAssertEqual(got, .installed(version: "0.2.80", sequence: 140))
         return (s, engine)
     }
 
-    var release140: PlacedRelease { PlacedRelease(version: "0.2.79", sequence: 140) }
+    var release140: PlacedRelease { PlacedRelease(version: "0.2.80", sequence: 140) }
 
     /// What the official installer does to put another release in place: under the lock, a new file renamed over.
     func placeOver(_ name: String, contents: String) throws {
@@ -47,7 +47,7 @@ extension CLIInstallTests {
 
     func testAReleasePlacedOverOursAfterItCompletedGetsNoTools() async throws {
         let (_, installer) = try await installed()
-        try placeOver("briglia", contents: "#!/bin/sh\necho 0.2.80\n")
+        try placeOver("briglia", contents: "#!/bin/sh\necho 0.2.81\n")
         var started = 0
         let got = installer.startPlaced(release140) { _ in started += 1; return true }
         guard case .changed = got else { return XCTFail("\(got)") }
@@ -78,7 +78,7 @@ extension CLIInstallTests {
     func testToolsAreAskedOfTheCompletedReleaseOnly() async throws {
         let (_, installer) = try await installed()
         var started = 0
-        for other in [PlacedRelease(version: "0.2.80", sequence: 141), PlacedRelease(version: "0.2.79", sequence: 139)] {
+        for other in [PlacedRelease(version: "0.2.81", sequence: 141), PlacedRelease(version: "0.2.80", sequence: 139)] {
             let got = installer.startPlaced(other) { _ in started += 1; return true }
             guard case .changed = got else { return XCTFail("\(other): \(got)") }
         }
@@ -99,10 +99,34 @@ extension CLIInstallTests {
         XCTAssertEqual(installer.startPlaced(release140) { _ in false }, .notKnown("the operation could not be started"))
     }
 
+    func testACompletedReleaseBelowTheMinimumCannotRecoverOrStartTools() async throws {
+        let old = try release(version: "0.2.79", sequence: 135)
+        let current = installer(try served(old))
+        var previous = current.world
+        previous.minimumVersion = old.version
+        let outcome = await CLIInstaller(world: previous).run()
+        XCTAssertEqual(outcome, .installed(version: old.version, sequence: old.sequence))
+        try assertInstalled(old)
+        let saved = try XCTUnwrap(journal())
+        XCTAssertNil(saved.tools)
+
+        let recorded = PlacedRelease(version: old.version, sequence: old.sequence)
+        XCTAssertEqual(CLIInstaller.toolsOwed(paths, home: home), .absent)
+        let start = current.startPlaced(recorded) { _ in
+            XCTFail("even a direct request must not start the old CLI")
+            return true
+        }
+        guard case .changed = start else { return XCTFail("\(start)") }
+        XCTAssertFalse(CLIInstaller.noteTools(.marked, of: recorded, paths, home: home))
+        XCTAssertFalse(current.noteChangedAfterCompletion(recorded))
+        guard case .notClean = await current.run() else { return XCTFail("the old install must remain in place for reinstall") }
+        XCTAssertEqual(journal(), saved)
+    }
+
     func testTheJournalKeepsTheToolsOwedUntilAMarkIsConfirmed() async throws {
         _ = try await installed()
         XCTAssertEqual(CLIInstaller.toolsOwed(paths), .value(release140))
-        XCTAssertFalse(CLIInstaller.noteTools(.marked, of: PlacedRelease(version: "0.2.80", sequence: 141), paths), "only for that release")
+        XCTAssertFalse(CLIInstaller.noteTools(.marked, of: PlacedRelease(version: "0.2.81", sequence: 141), paths), "only for that release")
         XCTAssertEqual(CLIInstaller.toolsOwed(paths), .value(release140))
         XCTAssertTrue(CLIInstaller.noteTools(.marked, of: release140, paths))
         XCTAssertEqual(CLIInstaller.toolsOwed(paths), .absent)

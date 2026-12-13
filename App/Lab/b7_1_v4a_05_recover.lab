@@ -1,0 +1,13 @@
+wait 150 transaction=complete
+wait 40 version=1.0.2
+wait 60 row=15
+settings open
+settings general
+# The new starter can supersede the window's launch check during handoff.
+wait 60 updateCheck=ready
+assert updateDisplay=clean
+shot settings-after-update
+vm checkForUpdates
+wait 60 notice=up_to_date
+shot settings-complete
+quit

@@ -30,8 +30,8 @@ public enum CLIRelease {
     /// The CLI's own embedded release sequence at the pinned verifier commit: never accept a lower one.
     public static let compiledFloor = 134
     /// The oldest CLI this app's screens work with.
-    public static let minimumVersion = "0.2.79"
-    /// The setup tools' installed size, from the pack table of the CLI this app requires (v0.2.79: ripgrep, python,
+    public static let minimumVersion = "0.2.80"
+    /// The setup tools' installed size, from the pack table of the CLI this app requires (v0.2.80: ripgrep, python,
     /// fonts and ffmpeg for macos-arm64), for the consent screen before the CLI exists (plan §21.3).
     public static let setupToolsBytes: Int64 = 571_441_770
     /// The free space the install asks for (plan §7.2: "about 2 GB").
@@ -119,6 +119,24 @@ public final class CLIInstaller: @unchecked Sendable {
 
     /// The production install: the CLI's own release channel and verifier, this user's home folder.
     public static func production(paths: HostPaths, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> CLIInstaller {
+        #if DRIVER && B7_GUEST
+        let base = "http://127.0.0.1:47391/cli"
+        let production = ReleasePolicy.production(repository: CLIPaths.repository)
+        let key = ReleaseKey(keyId: VMRun.cliID, publicKeyHex: VMRun.cliPin)!
+        let policy = ReleasePolicy(keys: [key], channel: production.channel,
+            artifactURLPrefix: base + "/download/v{version}/", acceptsDevVersions: true)
+        precondition(policy.trustDomain != production.trustDomain &&
+                     !production.keys.contains { $0.keyId == key.keyId || $0.publicKey == key.publicKey })
+        func manifest(_ folder: String) async throws -> Data {
+            try await BoundedHTTP.fetchData(url: URL(string: "\(base)/\(folder)/manifest.sig.json")!, maxBytes: 128 * 1024)
+        }
+        return CLIInstaller(world: World(home: home, paths: paths, policy: policy, compiledFloor: CLIRelease.compiledFloor,
+            minimumVersion: CLIRelease.minimumVersion, fetchEnvelope: { try await manifest("latest/download") },
+            fetchVersionEnvelope: { try await manifest("download/v" + $0) },
+            download: { try await BoundedHTTP.fetchData(url: $0, maxBytes: Int($1), timeout: 600) },
+            tools: .system, processes: CleanCheck.runningExecutables, settle: 5, lockWait: 5, now: Date.init,
+            stopAt: { VMRun.interrupt("cli-" + $0); return false }))
+        #else
         CLIInstaller(world: World(
             home: home, paths: paths, policy: .production(repository: CLIPaths.repository), compiledFloor: CLIRelease.compiledFloor,
             minimumVersion: CLIRelease.minimumVersion,
@@ -128,6 +146,7 @@ public final class CLIInstaller: @unchecked Sendable {
             },
             download: { url, size in try await BoundedHTTP.fetchData(url: url, maxBytes: Int(size), timeout: 600) },
             tools: .system, processes: CleanCheck.runningExecutables, settle: 5, lockWait: 5, now: Date.init))
+        #endif
     }
 
     var home: URL { world.home }
@@ -601,6 +620,7 @@ public final class CLIInstaller: @unchecked Sendable {
     /// Step 8, after the lock is released: a settling time, one more look, and the journal says complete.
     func settle(_ journal: inout InstallJournal, bin: Int32) async -> CLIInstallOutcome {
         guard let release = journal.release else { return .failed("journal") }
+        guard Finder.isAtLeast(release.version, world.minimumVersion) else { return .failed("too_old") }
         if stops("settling") { return .failed("stopped") }
         try? await Task.sleep(nanoseconds: UInt64(world.settle * 1_000_000_000))
         if let stop = interference(journal) { return stop }
@@ -674,8 +694,11 @@ public final class CLIInstaller: @unchecked Sendable {
             held?.release(); held = nil
             return await fromStep2(&journal, progress)
         }
-        if journal.phase < .placing {
-            // Staged: everything rechecked (§18 N2); then the checks again, and the placement.
+        // A previous app could accept a release that still meets the sequence floor but is now
+        // too old. Check before running even its staged bundle-check or finishing a placement.
+        guard let release = journal.release else { return .failed("journal") }
+        let tooOld = !Finder.isAtLeast(release.version, world.minimumVersion)
+        if journal.phase < .placing || tooOld {
             guard let staged = openStaged(journal, bin) else { return stopForInterference(&journal, bin, ["the staging folder changed"]) }
             let now = reconcile(journal, staged, bin)
             staged.close()
@@ -683,8 +706,14 @@ public final class CLIInstaller: @unchecked Sendable {
             case .notKnown(let why): return .notKnown(why)
             case .changed(let found): return stopForInterference(&journal, bin, found)
             case .intact(let spots):
-                guard spots.values.allSatisfy({ $0 == .staged }) else { return stopForInterference(&journal, bin, ["placed before placing began"]) }
+                // Only a wholly staged release can be discarded and fetched again. As for a
+                // raised floor, never undo or overwrite anything already placed.
+                guard spots.values.allSatisfy({ $0 == .staged }) else {
+                    let reason = tooOld ? "the placed Briglia release is too old for this app" : "placed before placing began"
+                    return stopForInterference(&journal, bin, [reason])
+                }
             }
+            if tooOld { return undoStaging(&journal, bin, "superseded") }
             held?.release(); held = nil
             return await fromStep6(&journal, bin: bin, progress)
         }

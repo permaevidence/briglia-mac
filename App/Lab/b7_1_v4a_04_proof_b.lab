@@ -1,0 +1,11 @@
+wait 45 row=15
+wait 60 offer=1.0.2
+shot offered
+vm showUpdateNotice
+wait 5 action=installUpdate
+shot update-notice
+answer yes installUpdate
+wait 150 failure=proof_b
+wait 15 transaction=rolled_back
+shot rolled-back
+quit

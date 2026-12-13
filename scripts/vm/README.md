@@ -11,7 +11,8 @@ state into either app bundle or this Mac’s real installation. Never launch the
 this Mac. Delete the guest after the run.
 
 1. Bind the guest’s HTTP listener only to `127.0.0.1:47391`. Route `/v1/` to the
-   authority Worker under `workerd` with in-memory storage (see `authority/test/workerd.test.js`).
+   authority Worker under `workerd` with a fresh private disk directory in the
+   clone so idle eviction preserves committed state.
    Configure only `briglia-mac-vm` with bundle ID `com.permaevidence.briglia.mac.vm`,
    `delay_seconds` 14400 and one release pin using the key file’s `key_id` and
    `public_hex` as `public_key_hex`. Generate a separate, guest-only answer key.
@@ -37,3 +38,128 @@ this Mac. Delete the guest after the run.
    Keep `withdrawn` empty. The app’s self check needs only this signed state and its
    own promoted CDHash. Update offers still require a fresh answer from
    `/v1/eligibility?product=briglia-mac-vm` and the four-hour wait.
+
+## Running B7
+
+Use the repository root on the B7 build Mac. Only the author runs these commands.
+The host needs the existing M6b toolchain, its provisioned `m6b-base`, the shared
+build slot, the local `~/Desktop/briglia-mac-cli` tag `v0.2.80`, the cached Node
+24.23.0 and the arm64 workerd package. `B7_MODULES` can point at an existing
+authority `node_modules` directory. Its default is in the sibling B8 checkout.
+
+**Signing prerequisite.** The author supplies the executable `sign_vm.sh`
+at the path below. It receives the assembled app path as its only argument.
+Like `scripts/build_app.sh`, it uses the Developer ID in its dedicated
+keychain and never uses the login keychain. It signs the starter first as
+`com.permaevidence.briglia.mac.vm.host`, then the app as
+`com.permaevidence.briglia.mac.vm`, both with hardened runtime and no
+timestamp. The harness holds no signing identity or credentials. Preparation
+requires the signer, verifies both Apple requirements, team and identifiers
+and scans the signed bundle before packaging.
+
+Run V4a first. Each command must succeed before the next run. Teardown can
+also be run after an interruption.
+
+```sh
+cd /Users/alice/Desktop/briglia-mac-app-b7d
+export B7_SIGN_VM=/Users/alice/.cache/briglia-mac-app/vm/sign_vm.sh
+B7="$HOME/.cache/briglia-toolchain-m6b/venv/bin/python"
+"$B7" scripts/vm/b7.py prepare
+"$B7" scripts/vm/b7.py run V4a
+"$B7" scripts/vm/b7.py teardown
+```
+
+Preparation assembles 1.0.1 and 1.0.2 through `slot.sh` in a scratch tree
+under `.build-b7`. The two builds use DRIVER and the B7_GUEST test settings.
+They keep the fixed VM update channel and Developer ID requirements. The
+staged-copy notarization assessment is disabled for these local copies.
+They also enable TEST_RELEASE_POLICY for the signed development CLI.
+The M6b packager signs two channels containing the same 0.2.80-dev executable.
+The app reads the development version from loopback. The shell installer
+requires a numeric manifest, so V1x and V2 use 0.2.80 metadata and the
+official installer with an ephemeral public key on the guest file channel.
+
+Each case gets a new headless clone. The first V4a case is `full`. To run
+just that case use `run V4a full`. The suite continues with `too_new`,
+`withdrawn`, `not_current`, `retired`, `unreachable`, `late`, `proof_a`,
+`proof_b`, `proof_c`, `prepared`, `swapped`, `exchanged`, `verified`,
+`switched`, `complete` and `rolled_back`. The first failure stops the suite.
+
+The initial commits are the empty state and 1.0.1. After baseline setup,
+promotion 3 makes 1.0.2 current. The late withdrawal commits state 4 as
+the ZIP request arrives. Only the guest imports the test release JWK.
+The guest generates its own answer key and runs the Worker in workerd
+behind the loopback channel. The app and starter hashes come from the
+unpacked, signed copies. Non-offer cases require two fresh window publications
+and client state requests separate from the fixture's control probes. Proof C
+reports the authenticated new peer as a mismatch and requires the production
+rollback decision in `proofs.log`. Exit 85 hands the new or restored executable to the next
+scripted launch. Exit 86 interrupts a journal write just after persistence,
+or the exchange before its journal write in `swapped`. A matching one-shot
+marker and the resulting journal are required. The guest checks the final
+version, both CDHashes, staging cleanup, proof outcomes and swap-back count.
+
+Use the same prepared artifacts for the remaining suites in order.
+
+```sh
+"$B7" scripts/vm/b7.py run V1x
+"$B7" scripts/vm/b7.py run V3
+"$B7" scripts/vm/b7.py run V2
+"$B7" scripts/vm/b7.py run V1
+"$B7" scripts/vm/b7.py run V5
+"$B7" scripts/vm/b7.py run V7
+"$B7" scripts/vm/b7.py teardown
+```
+
+- V1x copies the repair line, verifies the pasteboard and runs it in Terminal.
+- V3 waits through actual expiry, cancels and kills the app with a pending
+  child, then reopens, cancels the recorded child and exercises daemon paste.
+  Only the loopback issuer receives the fake browser request. The final
+  optional OpenRouter step checks the media route.
+- V2 installs in Terminal, moves the running owner and cycles Off and On.
+  It checks that the same hosted daemon holds an idle-sleep assertion before
+  turning keep-awake off, releases it while off and reacquires it when turned
+  back on. It then observes the starter recover a killed hosted daemon.
+- V1 checks the update channel again at Done, uses the Providers pane,
+  confirms background operation and pairs an iPhone over two loopback
+  relays and requests one short reply. Subsequent cases interrupt each CLI
+  install checkpoint. The final case checks that a foreign file survives.
+- V5 deletes the app while On and Off, records background items and survivors,
+  restarts the clone and checks the full synthetic bot token and the Terminal
+  owner's recovered conversation. Both observer logs must survive. The first
+  stage records `PENDING_RESTART`. A separate SSH call checks the handoff and
+  schedules a clean macOS shutdown. The host waits for Tart to exit before
+  booting the same clone. Only the restart checks can produce `PASS`.
+  V7 checks both commands on the result sheet and runs its exact chat command.
+
+The host reads only the test assistant's OpenRouter key at run time. It
+scans all returned bytes and each tar member in memory before retaining
+anything. The scanner checks an independent synthetic positive control.
+A hit discards the entire pull and fails the run. Only V3 and V1 phone
+receive that key, over SSH stdin into a guest-only 0600 file. No credential,
+callback or pairing payload belongs in a story, command argument or picture.
+The driver accepts fixed guest paths for router, custom server and Telegram
+input. Use Telegram pairing in a separate clone because its setup probe
+redirects to the fake Bot API. Only app-owned main and Settings windows are
+photographed. No VNC or guest developer tools are needed.
+
+Results appear in `.build-b7/runs/<suite>-<case>-<clone>/out`. Start with
+`result`, `steps.log`, the numbered story folders and `observe.ndjson`.
+V4a also records channel decisions and any completed proofs and transactions.
+The runner serializes commands in this workspace and records the guest in
+`.build-b7/clone` before cloning. Teardown and each new invocation recover
+only that marked guest, including an earlier `b7d-<32 hex digits>` clone.
+The runner waits for Tart to exit and verifies deletion before clearing the
+marker. Other guests in the shared M6b Tart home are left alone. Teardown keeps
+scanned evidence and prepared bundles. After all tests, remind
+the coordinator that Matteo revokes the test key and the test assistant
+needs a replacement.
+
+The author can check driver units, the stripped VM controls, release scan
+fixtures and the pull filter independently.
+
+```sh
+"$HOME/.cache/briglia-mac-app/slot.sh" mac-b7d-tests scripts/flavor_test.sh
+"$HOME/.cache/briglia-mac-app/node/node-v24.23.0-darwin-arm64/bin/node" --test scripts/release/test/vm-policy.test.mjs
+"$B7" -B scripts/vm/test_b7.py
+```

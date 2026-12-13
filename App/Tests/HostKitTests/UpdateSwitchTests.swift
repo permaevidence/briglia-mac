@@ -3,7 +3,7 @@ import XCTest
 import StarterCore
 
 extension UpdateInstallTests {
-    /// One window, with a different signature for each starter. The peer changes only between awaited passes.
+    /// Each window has its own build policy. The peer changes only between awaited passes.
     final class SwitchPeer: @unchecked Sendable {
         enum Build { case new, previous, other, absent }
         var build = Build.new
@@ -15,6 +15,7 @@ extension UpdateInstallTests {
         var time = Date(timeIntervalSince1970: 1_796_650_000)
         var requests: [(String, HostRequest)] = []
         var restores = 0
+        var restoreSucceeds = true
         var onAnswer: () -> Void = {}
         var onRestore: () -> Void = {}
         let current: String
@@ -23,9 +24,14 @@ extension UpdateInstallTests {
         let app: URL
         let staged: StagedUpdate
         let swapper: UpdateSwapper
+        let updatedPolicy: UpdatePolicy
 
         init(_ swapper: UpdateSwapper, _ staged: StagedUpdate, _ app: URL, _ t: UpdateTransaction) {
             self.swapper = swapper; self.staged = staged; self.app = app
+            var policy = swapper.policy
+            policy.buildSequence = t.new.sequence
+            policy.buildVersion = t.new.version
+            updatedPolicy = policy
             let base = Flavor.peerRequirement(identifier: Flavor.hostLabel)
             current = base + " and cdhash H\"\(t.new.starterCDHash)\""
             previous = base + " and cdhash H\"\(t.previous.starterCDHash)\""
@@ -59,18 +65,30 @@ extension UpdateInstallTests {
             return .read(using: UpdateTools { _, _, _ in (0, output, "") })
         }
 
-        func pass(_ expected: UpdateSwitchResult, file: StaticString = #filePath, line: UInt = #line) async {
+        func window(restored: Bool = false) -> UpdateSwapper {
+            UpdateSwapper(paths: swapper.paths, policy: restored ? swapper.policy : updatedPolicy,
+                          proofs: swapper.proofs, now: { self.time })
+        }
+
+        func pass(_ expected: UpdateSwitchResult, restored: Bool = false, file: StaticString = #filePath, line: UInt = #line) async {
             let starter = UpdateStarter(enabled: { self.enabled }, request: { self.answer($0, $1) },
                                         launches: { self.launches() }, restore: {
                 XCTAssertEqual(self.record?.phase, .rolledBack)
                 self.restores += 1
                 self.onRestore()
-                return true
+                return self.restoreSucceeds
             })
             // As on a fresh opening of the window, only the journal survives between passes.
-            let window = UpdateSwapper(paths: swapper.paths, policy: swapper.policy, proofs: swapper.proofs, now: { self.time })
-            let result = await window.windowPass(installed: app, starter: starter)
+            let result = await window(restored: restored).windowPass(installed: app, starter: starter)
             XCTAssertEqual(result, expected, file: file, line: line)
+        }
+
+        func finishRollback() async {
+            XCTAssertEqual(restores, 0)
+            XCTAssertEqual(record?.restoreStarter, true)
+            await pass(.done, restored: true)
+            XCTAssertEqual(restores, 1)
+            XCTAssertNil(record?.restoreStarter)
         }
     }
 
@@ -90,6 +108,82 @@ extension UpdateInstallTests {
         XCTAssertEqual(p.requests.map { $0.1 }, [.snapshot])
         XCTAssertEqual(p.record?.phase, .complete)
         XCTAssertFalse(FileManager.default.fileExists(atPath: p.staged.folder.path))
+    }
+
+    #if DRIVER
+    func testVMStoryProofCMismatchUsesTheNormalPeerChecksAndRestores() async throws {
+        let p = try await verifiedPeer()
+        var starter = UpdateStarter(enabled: { true }, request: { p.answer($0, $1) },
+                                    launches: { p.launches() }, restore: {
+            XCTAssertEqual(p.record?.phase, .rolledBack)
+            p.restores += 1
+            return true
+        })
+        starter.injectMismatch = { true }
+        let result = await p.window().windowPass(installed: p.app, starter: starter)
+        XCTAssertEqual(result, .reopen)
+        XCTAssertEqual(p.requests.map { $0.0 }, [p.current, p.previous, p.neither])
+        XCTAssertEqual(p.record?.swapBacks, 1)
+        await p.finishRollback()
+        XCTAssertEqual(UpdateIdentity.at(p.app), .pair(try XCTUnwrap(p.record).previous.pair))
+    }
+    #endif
+
+    func testOnlyTheRestoredWindowCanFinishAProofCRollback() async throws {
+        let p = try await verifiedPeer()
+        p.build = .other
+        await p.pass(.reopen)
+        // The displaced window can no longer see its background item after the swap-back.
+        p.enabled = false
+        await p.pass(.reopen)
+        XCTAssertEqual(p.restores, 0)
+        XCTAssertEqual(p.record?.restoreStarter, true)
+
+        p.enabled = true
+        p.restoreSucceeds = false
+        await p.pass(.waiting, restored: true)
+        XCTAssertEqual(p.record?.restoreStarter, true)
+        p.restoreSucceeds = true
+        await p.pass(.done, restored: true)
+        XCTAssertNil(p.record?.restoreStarter)
+        await p.pass(.done, restored: true)
+        XCTAssertEqual(p.restores, 2)
+        XCTAssertEqual(p.record?.swapBacks, 1)
+    }
+
+    func testDisablingTheItemBeforeTheRestoredWindowOpensPreventsRegistration() async throws {
+        let p = try await verifiedPeer()
+        p.build = .other
+        await p.pass(.reopen)
+        p.enabled = false
+        await p.pass(.done, restored: true)
+        XCTAssertEqual(p.restores, 0)
+        XCTAssertNil(p.record?.restoreStarter)
+        XCTAssertEqual(p.record?.phase, .rolledBack)
+    }
+
+    func testFailedRegistrationRetriesAfterUnregisterEvenInAnotherWindow() async throws {
+        let p = try await verifiedPeer()
+        p.build = .other
+        await p.pass(.reopen)
+        XCTAssertNil(p.record?.registrationStarted)
+        p.onRestore = { [unowned p] in
+            XCTAssertEqual(p.record?.registrationStarted, true)
+            p.enabled = false  // unregister succeeded, register failed
+        }
+        p.restoreSucceeds = false
+        await p.pass(.waiting, restored: true)
+        XCTAssertFalse(p.enabled)
+        XCTAssertEqual(p.record?.restoreStarter, true)
+
+        p.onRestore = { [unowned p] in p.enabled = true }
+        p.restoreSucceeds = true
+        await p.pass(.done, restored: true)
+        XCTAssertTrue(p.enabled)
+        XCTAssertEqual(p.restores, 2)
+        XCTAssertNil(p.record?.registrationStarted)
+        XCTAssertNil(p.record?.restoreStarter)
+        XCTAssertEqual(p.record?.swapBacks, 1)
     }
 
     func testTheOldStarterIsAskedToSwitchOnlyWhenItIsThePreviousBuild() async throws {
@@ -151,8 +245,8 @@ extension UpdateInstallTests {
         XCTAssertEqual(p.record?.phase, .rolledBack)
         XCTAssertEqual(p.record?.swapBacks, 1)
         XCTAssertEqual(UpdateIdentity.at(p.app), .pair(try XCTUnwrap(p.record).previous.pair))
-        XCTAssertEqual(p.restores, 1)
-        await p.pass(.done)
+        await p.finishRollback()
+        await p.pass(.done, restored: true)
         XCTAssertEqual(p.restores, 1)
     }
 
@@ -162,7 +256,7 @@ extension UpdateInstallTests {
         await p.pass(.waiting)
         p.time.addTimeInterval(301)
         await p.pass(.reopen)
-        XCTAssertEqual(p.restores, 1)
+        await p.finishRollback()
         XCTAssertEqual(p.record?.phase, .rolledBack)
     }
 
@@ -201,7 +295,7 @@ extension UpdateInstallTests {
         p.runs += 1
         p.time.addTimeInterval(10)
         await p.pass(.reopen)
-        XCTAssertEqual(p.restores, 1)
+        await p.finishRollback()
         XCTAssertEqual(UpdateIdentity.at(p.app), .pair(try XCTUnwrap(p.record).previous.pair))
     }
 
@@ -215,7 +309,7 @@ extension UpdateInstallTests {
         await p.pass(.reopen)
         XCTAssertEqual(p.record?.switchedAt, p.time)
         XCTAssertEqual(p.record?.phase, .rolledBack)
-        XCTAssertEqual(p.restores, 1)
+        await p.finishRollback()
         XCTAssertEqual(UpdateIdentity.at(p.app), .pair(try XCTUnwrap(p.record).previous.pair))
     }
 
@@ -260,8 +354,8 @@ extension UpdateInstallTests {
         XCTAssertNil(p.launches())
         p.time.addTimeInterval(1)
         await p.pass(.reopen)
+        await p.finishRollback()
         XCTAssertEqual(p.record?.phase, .rolledBack)
-        XCTAssertEqual(p.restores, 1)
         XCTAssertEqual(UpdateIdentity.at(p.app), .pair(try XCTUnwrap(p.record).previous.pair))
     }
 
@@ -276,7 +370,7 @@ extension UpdateInstallTests {
         XCTAssertEqual(p.restores, 0)
         p.runs += 1
         await p.pass(.reopen)
-        XCTAssertEqual(p.restores, 1)
+        await p.finishRollback()
         XCTAssertEqual(p.record?.phase, .rolledBack)
         XCTAssertEqual(UpdateIdentity.at(p.app), .pair(try XCTUnwrap(p.record).previous.pair))
     }
@@ -339,6 +433,7 @@ extension UpdateInstallTests {
         p.onAnswer = { _ = IntentFile.cliStop(root, requestID: "off", now: 2) }
         p.onRestore = { XCTAssertEqual(IntentFile.read(root).value?.desired, .stopped) }
         await p.pass(.reopen)
+        await p.finishRollback()
         XCTAssertEqual(IntentFile.read(root).value?.requestID, "off")
         XCTAssertEqual(IntentFile.read(root).value?.counter, 2)
     }

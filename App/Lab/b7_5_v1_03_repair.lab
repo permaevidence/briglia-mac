@@ -1,0 +1,6 @@
+wait 60 install=interrupted
+shot interrupted
+vm repair
+wait 400 adopted=yes
+shot resumed
+quit

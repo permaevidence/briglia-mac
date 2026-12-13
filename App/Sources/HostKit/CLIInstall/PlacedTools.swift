@@ -150,6 +150,14 @@ public final class ToolsLaunch: @unchecked Sendable {
     }
 }
 
+private extension InstallJournal {
+    // A previous app may have completed an install below this app's minimum.
+    var supportedRelease: Release? {
+        guard let release, Finder.isAtLeast(release.version, CLIRelease.minimumVersion) else { return nil }
+        return release
+    }
+}
+
 extension CLIInstaller {
     /// Starts an operation on the CLI this app's own completed install placed (B2b round 1, finding 2), and on nothing
     /// else: the journal is complete for `release` and was never given up; `~/.local/bin` is the folder it recorded;
@@ -166,8 +174,8 @@ extension CLIInstaller {
         // A journal of another schema needs the evidence of one release (§18 N2), as at the look for Briglia (B2b round 2,
         // note): it never vouches for what is placed.
         guard journal.schema == InstallJournal.currentSchema, journal.phase == .complete, journal.abandoned == nil,
-              let recorded = journal.release, recorded.version == release.version, recorded.sequence == release.sequence else {
-            return .changed(["the recorded install is not release \(release.version) complete"])
+              let recorded = journal.supportedRelease, recorded.version == release.version, recorded.sequence == release.sequence else {
+            return .changed(["no supported, completed install of release \(release.version) is recorded"])
         }
         let bin: Int32
         switch openBin(&journal, create: false) {
@@ -259,7 +267,7 @@ extension CLIInstaller {
         guard case .held(let owner) = InstallJournalLock.take(world.paths, home: home, wait: world.lockWait) else { return false }
         defer { owner.release() }
         guard case .value(var journal) = InstallJournalFile.read(world.paths, home: home), journal.phase == .complete,
-              journal.abandoned == nil, let recorded = journal.release,
+              journal.abandoned == nil, let recorded = journal.supportedRelease,
               recorded.version == release.version, recorded.sequence == release.sequence else { return false }
         journal.abandoned = world.now()
         return save(journal)
@@ -274,7 +282,7 @@ extension CLIInstaller {
         case .notKnown: return .notKnown
         case .value(let journal):
             guard journal.schema == InstallJournal.currentSchema, journal.phase == .complete, journal.abandoned == nil, journal.tools == nil,
-                  let release = journal.release else { return .absent }
+                  let release = journal.supportedRelease else { return .absent }
             return .value(PlacedRelease(version: release.version, sequence: release.sequence))
         }
     }
@@ -288,7 +296,7 @@ extension CLIInstaller {
         guard case .held(let owner) = InstallJournalLock.take(paths, home: home, wait: 2) else { return false }
         defer { owner.release() }
         guard case .value(var journal) = InstallJournalFile.read(paths, home: home), journal.phase == .complete,
-              let recorded = journal.release, recorded.version == release.version, recorded.sequence == release.sequence else { return false }
+              let recorded = journal.supportedRelease, recorded.version == release.version, recorded.sequence == release.sequence else { return false }
         journal.tools = duty
         return InstallJournalFile.write(journal, paths, home: home)
     }

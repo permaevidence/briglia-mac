@@ -13,7 +13,7 @@ final class InstallScreenTests: XCTestCase {
         var clean: CleanCheck.Result = .clean
         var free: Int64? = 120_000_000_000
         /// The install's answers, one per run (the last one repeats); a run's progress callbacks are kept.
-        var outcomes: [CLIInstallOutcome] = [.installed(version: "0.2.79", sequence: 135)]
+        var outcomes: [CLIInstallOutcome] = [.installed(version: "0.2.80", sequence: 136)]
         var runs = 0
         var progress: [@Sendable (CLIInstallStep) -> Void] = []
         /// When set, a run waits here until the test lets it end.
@@ -62,7 +62,7 @@ final class InstallScreenTests: XCTestCase {
         }, cli: { _, operation, then in
             f.cliCalls.append(operation)
             then(operation == "packs.setup" ? ["schema": 1, "ok": true, "marked": true, "packs": []] : nil)
-        }, findBriglia: { f.finds += 1; return f.candidates }, installCLI: { progress in
+        }, findBriglia: { _ in f.finds += 1; return f.candidates }, installCLI: { progress in
             f.runs += 1
             f.progress.append(progress)
             for step in [CLIInstallStep.downloading, .checking, .installing] { progress(step) }
@@ -103,6 +103,21 @@ final class InstallScreenTests: XCTestCase {
     }
 
     // MARK: the consent on a clean Mac
+
+    func testFirstRunRefuses079AndAccepts080() async {
+        for version in ["0.2.79", "0.2.80"] {
+            let candidate = foundCLI("/x/briglia", version: version)
+            let m = AppModel(outside: AppOutside(findBriglia: { minimum in
+                XCTAssertEqual(minimum, CLIRelease.minimumVersion)
+                var result = candidate
+                result.tooOld = !Finder.isAtLeast(version, minimum)
+                return [result]
+            }))
+            await toConsent(m)
+            let expected: SetupScreen.Found = version == "0.2.79" ? .tooOld(version: version) : .installed(version: version)
+            XCTAssertEqual(m.setup, .fullAccess(found: expected, understood: false))
+        }
+    }
 
     func testACleanMacIsOfferedTheInstallAndNothingIsInstalledBeforeTheConsent() async {
         let f = Fake()
@@ -163,10 +178,10 @@ final class InstallScreenTests: XCTestCase {
         guard case .installing(let during) = m.setup else { return XCTFail() }
         XCTAssertEqual(during.done, [.downloading, .checking])
         XCTAssertTrue(during.running)
-        f.held.removeFirst().resume(returning: .installed(version: "0.2.79", sequence: 135))
+        f.held.removeFirst().resume(returning: .installed(version: "0.2.80", sequence: 136))
         await waitUntil { if case .installing(let i) = m.setup { return i.installed }; return false }
         await waitUntil { !f.toolsReleases.isEmpty }
-        XCTAssertEqual(f.toolsReleases, [PlacedRelease(version: "0.2.79", sequence: 135)], "the tools asked for at once, of the release just placed")
+        XCTAssertEqual(f.toolsReleases, [PlacedRelease(version: "0.2.80", sequence: 136)], "the tools asked for at once, of the release just placed")
         await waitUntil { if case .permissions = m.setup { return true }; return false }
         guard case .permissions = m.setup else { return XCTFail("did not move on") }
         XCTAssertTrue(f.requests.contains(.findBriglia), "the starter adopts the new install")
@@ -175,7 +190,7 @@ final class InstallScreenTests: XCTestCase {
 
     func testAWriterHoldingTheLockIsWaitedForAndTriedAgainByItself() async {
         let f = Fake()
-        f.outcomes = [.writerBusy, .installed(version: "0.2.79", sequence: 135)]
+        f.outcomes = [.writerBusy, .installed(version: "0.2.80", sequence: 136)]
         let m = model(f)
         await toConsent(m)
         m.setup(.understood(true))
@@ -199,7 +214,7 @@ final class InstallScreenTests: XCTestCase {
         XCTAssertEqual(i.details, ["sha256"], "the reason, for the details")
         try? await Task.sleep(nanoseconds: 200_000_000)
         XCTAssertEqual(f.runs, 2, "a refusal is not tried again by itself")
-        f.outcomes = [.installed(version: "0.2.79", sequence: 135)]
+        f.outcomes = [.installed(version: "0.2.80", sequence: 136)]
         f.runs = 0
         m.setup(.tryAgain)
         await waitUntil { f.runs == 1 }

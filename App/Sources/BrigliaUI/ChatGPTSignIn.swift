@@ -6,6 +6,12 @@ import StarterCore
 /// what comes back: a running Briglia answers a forwarded request at once (`owner: daemon`); with Briglia off, the app's
 /// own `setup-api subscription` child owns it and announces the address on its standard error before the browser opens.
 public struct SignIn: Equatable, Sendable {
+    static func acceptsAddress(_ url: URL) -> Bool {
+        #if DRIVER
+        if url.absoluteString.hasPrefix("http://127.0.0.1:47393/api/accounts/authorize?") { return true }
+        #endif
+        return url.scheme == "https"
+    }
     public enum Owner: String, Equatable, Sendable { case daemon, child }
     /// The attempt this sheet shows (0: none). Every answer, poll and ending belongs to the attempt it was asked for: one
     /// of an earlier attempt changes nothing on a later one (B3b round 1, finding 3).
@@ -188,7 +194,7 @@ final class SignInChild: SignInSession, @unchecked Sendable {
             child.lock.unlock()
             for line in lines {
                 guard let o = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any], o["event"] as? String == "siwc_authorize",
-                      let text = o["url"] as? String, let url = URL(string: text), url.scheme == "https",
+                      let text = o["url"] as? String, let url = URL(string: text), SignIn.acceptsAddress(url),
                       let expires = (o["expires_at"] as? NSNumber)?.intValue else { continue }
                 child.lock.lock()
                 let first = !child.announced

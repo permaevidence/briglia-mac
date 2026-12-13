@@ -1,0 +1,10 @@
+wait 60 row=15
+settings open
+settings providers
+wait 45 provider=ready
+wait 45 signin=earlier
+shot settings-earlier
+vm cancelEarlier
+wait 60 signin=gone
+shot settings-ended
+quit

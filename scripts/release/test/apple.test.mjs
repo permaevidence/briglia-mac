@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join, basename } from "node:path";
-import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { bundle, expectedFiles, requirement, team, starter, sha256, read, releaseTag, stamp } from "../config.mjs";
 import { createRunner, inventory, scratch, Refused, appPath, hostPath } from "../bundle.mjs";
 import { digest } from "../github.mjs";
@@ -38,7 +38,7 @@ function inFolder(testBody, product = ctx.product) {
 function tools(app, fail = false, product = ctx.product) {
   const events = [], controls = [];
   const search = { paths: [...initialKeychains] };
-  let secret, mount, volume;
+  let secret, mount, volume, destination;
   function refuse(tool) {
     controls.push(tool);
     throw new Refused("stub refused");
@@ -68,13 +68,22 @@ function tools(app, fail = false, product = ctx.product) {
     } else if (tool === "hdiutil") {
       if (args[0] === "create") {
         volume = args[args.indexOf("-volname") + 1];
+        const source = args[args.indexOf("-srcfolder") + 1];
+        assert.deepEqual(readdirSync(source).sort(), ["Applications", "Briglia.app"]);
+        assert(lstatSync(join(source, app)).isDirectory());
+        destination = readlinkSync(join(source, "Applications"));
+        assert.equal(destination, "/Applications");
         writeFileSync(last, "DMG");
       } else if (args[0] === "attach") {
         mount = args[4];
         assert.deepEqual(args, ["attach", "-readonly", "-nobrowse", "-mountpoint", mount,
           join(process.cwd(), "candidate", expectedFiles(ctx.version, product)[1])]);
         cpSync(app, join(mount, app), { recursive: true });
-      } else assert.deepEqual(args, ["detach", mount]);
+        symlinkSync(destination, join(mount, "Applications"));
+      } else {
+        assert.deepEqual(args, ["detach", mount]);
+        mount = undefined;
+      }
     } else if (tool === "diskutil") {
       assert.deepEqual(args, ["info", "-plist", mount]);
       return JSON.stringify({ VolumeName: volume });
@@ -92,7 +101,7 @@ function tools(app, fail = false, product = ctx.product) {
       writeFileSync(last, JSON.stringify({ ...plist, [args[1]]: args[3] }));
     } else if (tool === "scripts/release_config_check.sh") {
       const [path] = args;
-      assert.deepEqual(args, [path, "release", "--unsigned"]);
+      assert.deepEqual(args, [path, "release", "--unsigned", ...(mount ? ["--dmg"] : [])]);
       if (JSON.parse(readFileSync(join(path, "Contents/Info.plist"))).CFBundleIdentifier !== bundle) refuse(tool);
     } else if (tool === "codesign" && args[0] === "--force") {
       assert(args.includes("--timestamp") && args.includes("runtime"));
@@ -407,6 +416,35 @@ test("testTheCandidateVerifierFailsEveryForgedCopyControl", () => {
     assert.throws(() => pair("broken tool", 1, 2, x => { if (x === 2) throw new Error("missing"); }), /missing/);
     assert.throws(() => verifyCandidate(record, (name, ...args) => name === "spctl" ?
       "source=Notarized Developer ID" : fake.stub(name, ...args)), /forgery accepted by Gatekeeper/);
+  });
+});
+
+test("the mounted image must contain only the app and the exact Applications link", () => {
+  inFolder((app, build) => {
+    const fake = tools(app);
+    const record = signCandidate(ctx, build, "--test", fake.stub, env);
+    verifyCandidate(record, fake.stub);
+    for (const change of [
+      (root, link) => rmSync(link),
+      (root, link) => { rmSync(link); mkdirSync(link); },
+      (root, link) => { rmSync(link); writeFileSync(link, "/Applications"); },
+      (root, link) => { rmSync(link); symlinkSync("/Applications/", link); },
+      (root, link) => { rmSync(link); symlinkSync("../Applications", link); },
+      root => writeFileSync(join(root, ".DS_Store"), "extra"),
+      root => mkdirSync(join(root, "Extra")),
+      root => rmSync(join(root, app), { recursive: true }),
+      root => {
+        rmSync(join(root, app), { recursive: true });
+        symlinkSync(join(process.cwd(), app), join(root, app));
+      },
+    ]) {
+      assert.throws(() => verifyCandidate(record, (tool, ...args) => {
+        const result = fake.stub(tool, ...args);
+        if (tool === "hdiutil" && args[0] === "attach") change(args[4], join(args[4], "Applications"));
+        return result;
+      }), /candidate mismatch/);
+      assert.deepEqual(fake.events.at(-1).slice(0, 2), ["hdiutil", "detach"]);
+    }
   });
 });
 

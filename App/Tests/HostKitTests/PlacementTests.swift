@@ -20,6 +20,8 @@ extension UpdateCheckTests {
         var writable = true
         var readOnly = false
         var exit: Int32? = 0
+        /// This lab's own record of placed copies (never the process-wide one).
+        let placed = AppPlacement.PlacedCopies()
         var notFound = false
         var selftests: [URL] = []
         var proofA = true
@@ -122,6 +124,7 @@ extension UpdateCheckTests {
                 self.selftests.append(url)
                 return self.notFound ? 2 : self.exit
             }
+            placement.placedCopies = placed
             return placement
         }
 
@@ -189,6 +192,7 @@ extension UpdateCheckTests {
         let lab = try PlacementLab(self)
         lab.reject = { check, _ in check == "/usr/sbin/spctl" }
         await lab.expect(.moveFailed, .move(lab.target))
+        XCTAssertTrue(lab.selftests.isEmpty)
         XCTAssertEqual(PlacementObject.at(lab.target), .absent)
         lab.reject = { _, _ in false }
         try FileManager.default.createDirectory(at: lab.target, withIntermediateDirectories: true)
@@ -253,11 +257,244 @@ extension UpdateCheckTests {
             await lab.expect(.move(target))
             XCTAssertEqual(PlacementObject.at(target), .absent)
             await lab.expect(.open(target), .move(target))
+            XCTAssertEqual(lab.selftests, [target])
             XCTAssertEqual(lab.identity(target), .pair(lab.pair))
+            XCTAssertEqual(PlacementObject.at(UpdateStaging.placementRoot(target)), .absent)
             XCTAssertEqual(PlacementObject.at(lab.source), .absent)
             XCTAssertTrue(lab.world.requests.isEmpty)
             await lab.expect(.installed, from: target)
             XCTAssertEqual(lab.world.requests.map(\.method), ["GET"])
+        }
+    }
+
+    func testFreshMoveRequiresThePlacedStarterToExitZeroBeforeOpeningOrRemovingSource() async throws {
+        for status: Int32? in [1, 2, nil] {
+            let lab = try PlacementLab(self)
+            lab.exit = status
+            await lab.expect(.moveFailed, .move(lab.target))
+            XCTAssertEqual(lab.selftests, [lab.target])
+            XCTAssertEqual(lab.identity(lab.source), .pair(lab.pair))
+        }
+    }
+
+    func testFreshMoveRejectsAReplacementOrChangedSignatureDuringSelftest() async throws {
+        for replace in [true, false] {
+            let lab = try PlacementLab(self)
+            var placement = lab.placement()
+            placement.selftest = { app in
+                XCTAssertEqual(app, lab.target)
+                XCTAssertEqual(lab.identity(app), .pair(lab.pair))
+                do {
+                    if replace {
+                        try FileManager.default.moveItem(at: app, to: lab.root.appendingPathComponent("saved.app"))
+                        try lab.bundle(app)
+                    } else {
+                        try Data("changed".utf8).write(to: app.appendingPathComponent("signature"))
+                    }
+                } catch { XCTFail("\(error)") }
+                return 0
+            }
+            let result = await placement.run(.move(lab.target))
+            XCTAssertEqual(result, .moveFailed)
+            XCTAssertEqual(lab.identity(lab.source), .pair(lab.pair))
+        }
+    }
+
+    // The owner's narrow exception: the moved copy's quarantine goes only after every check, so macOS asks once.
+    final class Seen: @unchecked Sendable { var events: [String] = [] }
+
+    func testAFreshMoveRemovesTheCopysQuarantineOnlyAfterItsChecks() async throws {
+        let lab = try PlacementLab(self)
+        let seen = Seen()
+        var placement = lab.placement()
+        let selftest = placement.selftest
+        placement.selftest = { app in seen.events.append("selftest"); return selftest(app) }
+        placement.quarantined = { app in XCTAssertEqual(app, lab.target); seen.events.append("look"); return true }
+        placement.clearQuarantine = { app in XCTAssertEqual(app, lab.target); seen.events.append("clear"); return true }
+        let result = await placement.run(.move(lab.target))
+        XCTAssertEqual(result, .open(lab.target))
+        XCTAssertEqual(seen.events, ["selftest", "look", "clear"])
+    }
+
+    func testNothingIsRemovedWhenTheSelfCheckFails() async throws {
+        let lab = try PlacementLab(self)
+        lab.exit = 1
+        let seen = Seen()
+        var placement = lab.placement()
+        placement.quarantined = { _ in seen.events.append("look"); return true }
+        placement.clearQuarantine = { _ in seen.events.append("clear"); return true }
+        let result = await placement.run(.move(lab.target))
+        XCTAssertEqual(result, .moveFailed)
+        XCTAssertFalse(seen.events.contains("clear"))
+    }
+
+    func testNothingIsRemovedWhenTheCopyChangesRightBeforeTheRemoval() async throws {
+        for replace in [true, false] {
+            let lab = try PlacementLab(self)
+            let seen = Seen()
+            var placement = lab.placement()
+            placement.quarantined = { app in
+                do {
+                    if replace {
+                        try FileManager.default.moveItem(at: app, to: lab.root.appendingPathComponent("saved.app"))
+                        try lab.bundle(app)
+                    } else {
+                        try Data("changed".utf8).write(to: app.appendingPathComponent("signature"))
+                    }
+                } catch { XCTFail("\(error)") }
+                return true
+            }
+            placement.clearQuarantine = { _ in seen.events.append("clear"); return true }
+            let result = await placement.run(.move(lab.target))
+            XCTAssertEqual(result, .moveFailed)
+            XCTAssertTrue(seen.events.isEmpty)
+        }
+    }
+
+    func testNothingIsRemovedForACopyOutsideTheTeam() async throws {
+        let lab = try PlacementLab(self)
+        let seen = Seen()
+        var placement = lab.placement()
+        placement.belongs = { _, _ in false }
+        placement.quarantined = { _ in true }
+        placement.clearQuarantine = { _ in seen.events.append("clear"); return true }
+        let result = await placement.run(.move(lab.target))
+        XCTAssertEqual(result, .moveFailed)
+        XCTAssertTrue(seen.events.isEmpty)
+    }
+
+    func testNothingIsRemovedWithoutAQuarantineAndAFailedRemovalStillOpens() async throws {
+        for (has, removes) in [(false, true), (true, false)] {
+            let lab = try PlacementLab(self)
+            let seen = Seen()
+            var placement = lab.placement()
+            placement.quarantined = { _ in has }
+            placement.clearQuarantine = { _ in seen.events.append("clear"); return removes }
+            let result = await placement.run(.move(lab.target))
+            XCTAssertEqual(result, .open(lab.target))
+            XCTAssertEqual(seen.events, has ? ["clear"] : [])
+        }
+    }
+
+    /// Real attributes on scratch files: every item of the copy loses its quarantine, and a file outside the copy,
+    /// reached through a link inside it, keeps its own.
+    func testTheRemovalStaysInsideTheCopyAndNeverFollowsALink() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("placement-qtn-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let copy = root.appendingPathComponent("Briglia.app"), outside = root.appendingPathComponent("outside")
+        let inner = copy.appendingPathComponent("Contents/MacOS")
+        try FileManager.default.createDirectory(at: inner, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        let file = inner.appendingPathComponent("Briglia"), foreign = outside.appendingPathComponent("keep")
+        try Data("x".utf8).write(to: file)
+        try Data("y".utf8).write(to: foreign)
+        try FileManager.default.createSymbolicLink(at: copy.appendingPathComponent("Contents/link"), withDestinationURL: outside)
+        let value = "0183;00000000;;00000000-0000-0000-0000-000000000000"
+        for url in [copy, inner, file, foreign, outside] {
+            XCTAssertEqual(setxattr(url.path, "com.apple.quarantine", value, value.utf8.count, 0, 0), 0)
+        }
+        XCTAssertTrue(AppPlacement.hasQuarantine(copy))
+        XCTAssertTrue(AppPlacement.removeQuarantine(under: copy))
+        for url in [copy, inner, file] { XCTAssertFalse(AppPlacement.hasQuarantine(url), url.path) }
+        XCTAssertTrue(AppPlacement.hasQuarantine(outside))
+        XCTAssertTrue(AppPlacement.hasQuarantine(foreign))
+    }
+
+    func testTryAgainAfterAFailedSelfCheckRemovesTheQuarantineOfThisPlacementsCopy() async throws {
+        let lab = try PlacementLab(self)
+        let seen = Seen()
+        var placement = lab.placement()
+        placement.quarantined = { _ in true }
+        placement.clearQuarantine = { app in XCTAssertEqual(app, lab.target); seen.events.append("clear"); return true }
+        lab.exit = 1
+        let first = await placement.run(.move(lab.target))
+        XCTAssertEqual(first, .moveFailed)
+        XCTAssertTrue(seen.events.isEmpty)
+        lab.exit = 0
+        let retry = await placement.run(.inspect)
+        XCTAssertEqual(retry, .open(lab.target))
+        XCTAssertEqual(seen.events, ["clear"])
+    }
+
+    func testTryAgainNeverRemovesTheQuarantineOfACopyThisProcessDidNotPlace() async throws {
+        let lab = try PlacementLab(self)
+        let seen = Seen()
+        var mover = lab.placement()
+        lab.exit = 1
+        let first = await mover.run(.move(lab.target))
+        XCTAssertEqual(first, .moveFailed)
+        // Another process (a relaunch) has its own, empty record.
+        mover.placedCopies = AppPlacement.PlacedCopies()
+        mover.quarantined = { _ in true }
+        mover.clearQuarantine = { _ in seen.events.append("clear"); return true }
+        lab.exit = 0
+        let retry = await mover.run(.inspect)
+        XCTAssertEqual(retry, .open(lab.target))
+        XCTAssertTrue(seen.events.isEmpty)
+    }
+
+    func testTryAgainRefusesItsOwnCopyChangedSinceThePlacement() async throws {
+        let lab = try PlacementLab(self)
+        let seen = Seen()
+        var placement = lab.placement()
+        placement.clearQuarantine = { _ in seen.events.append("clear"); return true }
+        lab.exit = 1
+        let first = await placement.run(.move(lab.target))
+        XCTAssertEqual(first, .moveFailed)
+        lab.exit = 0
+        placement.quarantined = { app in
+            do { try Data("changed".utf8).write(to: app.appendingPathComponent("signature")) } catch { XCTFail("\(error)") }
+            return true
+        }
+        let retry = await placement.run(.inspect)
+        XCTAssertNotEqual(retry, .open(lab.target))
+        XCTAssertTrue(seen.events.isEmpty)
+    }
+
+    func testMoveLeavesAnExistingEmptyPlacementRootAlone() async throws {
+        let lab = try PlacementLab(self)
+        let root = UpdateStaging.placementRoot(lab.target)
+        XCTAssertEqual(mkdir(root.path, 0o700), 0)
+        let before = try XCTUnwrap(PlacementObject.at(root))
+        await lab.expect(.open(lab.target), .move(lab.target))
+        XCTAssertEqual(PlacementObject.at(root), before)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
+    }
+
+    func testMoveLeavesANonemptyPlacementRootAlone() async throws {
+        let lab = try PlacementLab(self)
+        let root = UpdateStaging.placementRoot(lab.target)
+        var placement = lab.placement()
+        placement.readOnly = { _ in
+            XCTAssertEqual(mkdir(root.appendingPathComponent("keep").path, 0o700), 0)
+            return true
+        }
+        let result = await placement.run(.move(lab.target))
+        XCTAssertEqual(result, .open(lab.target))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["keep"])
+    }
+
+    func testMoveDoesNotRemoveASubstitutedRootOrFollowALink() async throws {
+        for link in [true, false] {
+            let lab = try PlacementLab(self)
+            let root = UpdateStaging.placementRoot(lab.target)
+            let saved = lab.system.appendingPathComponent("saved")
+            var placement = lab.placement()
+            placement.readOnly = { _ in
+                XCTAssertEqual(rename(root.path, saved.path), 0)
+                if link {
+                    XCTAssertEqual(symlink(saved.path, root.path), 0)
+                } else {
+                    XCTAssertEqual(mkdir(root.path, 0o700), 0)
+                }
+                return true
+            }
+            let result = await placement.run(.move(lab.target))
+            XCTAssertEqual(result, .open(lab.target))
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: saved.path), [])
+            var st = stat()
+            XCTAssertEqual(lstat(root.path, &st), 0)
+            XCTAssertEqual(st.st_mode & S_IFMT, link ? S_IFLNK : S_IFDIR)
         }
     }
 

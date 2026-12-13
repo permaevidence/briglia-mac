@@ -58,8 +58,9 @@ if let i = args.firstIndex(of: "__extra"), args.count > i + 1 {
     }
     while true { sleep(3600) }
 }
+let cliVersion = ProcessInfo.processInfo.environment["BRIGLIA_FAKE_VERSION"] ?? "\(CLIRelease.minimumVersion)-standin"
 if args.first == "--version" {
-    print("briglia 0.2.76-standin")
+    print("briglia \(cliVersion)")
     exit(0)
 }
 guard let dataHome = ProcessInfo.processInfo.environment["XDG_DATA_HOME"], dataHome.hasPrefix("/"),
@@ -118,7 +119,7 @@ if args.first == "setup-api" {
     case "discover":
         if flag("discover_fails") { exit(1) }
         let phones = (temper()["phones"] as? [String])?.count ?? 0
-        printJSON(["ok": true, "host_api": 1, "version": "0.2.76-standin", "sequence": 134,
+        printJSON(["ok": true, "host_api": 1, "version": cliVersion, "sequence": 134,
                    "data_root": root.url.path, "config_root": ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"]! + "/briglia",
                    "provider_configured": tri("provider_configured", true), "name_configured": tri("name_configured", true),
                    "telegram_configured": tri("telegram_configured", temper()["telegram_bot"] is String),
@@ -264,7 +265,7 @@ let wall = { Int(Date().timeIntervalSince1970) }
 func writeExit(_ reason: String, request: String? = nil) {
     guard hosted else { return }
     var o: [String: Any] = ["schema": 1, "nonce": nonce, "instance_id": instanceID, "image": 1, "reason": reason,
-                            "version": "0.2.76-standin", "at": wall()]
+                            "version": cliVersion, "at": wall()]
     if let request { o["request_id"] = request }
     if let counter = IntentFile.read(root).value?.counter { o["intent_counter"] = counter }
     if let data = try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]) { JSONFile.writeData(data, to: root.exit) }
@@ -353,7 +354,7 @@ func hostStatus(ref: Any?) -> [String: Any] {
     state.unlock()
     let t = temper()
     let phones = (t["phones"] as? [String])?.count ?? 0
-    var status: [String: Any] = ["type": "host_status_result", "ref": ref ?? NSNull(), "host_api": 1, "version": "0.2.76-standin", "sequence": 134,
+    var status: [String: Any] = ["type": "host_status_result", "ref": ref ?? NSNull(), "host_api": 1, "version": cliVersion, "sequence": 134,
             "instance_id": instanceID, "image": 1, "pid": Int(getpid()), "start_time": myStart, "data_root": root.url.path,
             "owner": ["kind": hosted ? "host" : (flag("supervised") ? "supervised" : (mode == "chat" ? "terminal_chat" : "terminal_daemon")),
                       "nonce": nonce, "tty": mode == "chat"] as [String: Any],

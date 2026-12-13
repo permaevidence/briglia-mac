@@ -5,11 +5,13 @@ public struct PowerButton: View {
     var look: ButtonLook
     var label: String
     var size: CGFloat = 132
+    var defaultAction: Bool
     var action: () -> Void
     @State private var pulse = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    public init(look: ButtonLook, label: String, size: CGFloat = 132, action: @escaping () -> Void) {
+    public init(look: ButtonLook, label: String, size: CGFloat = 132, defaultAction: Bool = true, action: @escaping () -> Void) {
+        self.defaultAction = defaultAction
         self.look = look; self.label = label; self.size = size; self.action = action
     }
 
@@ -37,7 +39,7 @@ public struct PowerButton: View {
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .keyboardShortcut(.defaultAction)
+        .keyboardShortcut(defaultAction ? .defaultAction : nil)
         .accessibilityLabel(label)
         .onAppear {
             guard pulsing, !reduceMotion else { return }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { join, resolve } from "node:path";
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, symlinkSync } from "node:fs";
 import { bundle, starter, team, expectedFiles, staging } from "./config.mjs";
 import { scratch, hostPath, inventory, run, cdhash } from "./bundle.mjs";
 import { digest } from "./github.mjs";
@@ -108,6 +108,8 @@ export function signCandidate(ctx, build, flag, stub, env = process.env) {
       const image = join(dir, "image");
       mkdirSync(image);
       tool("ditto", app, join(image, "Briglia.app"));
+      // Keep the drag destination beside the app, with no Finder metadata or GUI scripting.
+      symlinkSync("/Applications", join(image, "Applications"));
       const volume = product === staging ? "Briglia Staging" : "Briglia";
       tool("hdiutil", "create", "-format", "UDZO", "-volname", volume, "-srcfolder", image, dmg);
       sign(dmg);

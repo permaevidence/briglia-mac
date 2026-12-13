@@ -1,0 +1,50 @@
+wait 60 setup=welcome
+setup acceptTerms
+setup next
+wait 60 found=install
+setup understood
+shot install-consent
+vm install
+wait 15 setup=installing
+shot installing
+wait 400 adopted=yes
+wait 60 access=not_detected
+setup keepAwake on
+wait 60 setupAwake=working
+shot keep-awake
+setup lessAccess
+setup lessAccessConfirmed
+wait 45 setup=email
+setup emailSkip
+wait 45 setup=done
+wait 900 packs=ready
+shot done
+settings open
+settings general
+wait 60 updateCheck=ready
+vm checkForUpdates
+wait 75 notice=up_to_date
+settings providers
+wait 45 provider=ready
+vm providerAdd
+vm openrouter
+vm routerFile /Users/bri/vmapp/private/router
+vm routerSave
+wait 150 provider=router
+shot settings-provider
+vm providerClose
+vm pair
+wait 45 pairing=choose
+vm iphone
+wait 45 pairing=consent
+vm iphoneContinue
+wait 120 pairing=code
+vm simulateScan
+wait 180 pairing=paired
+vm pairedDone
+wait 120 row=6
+shot on
+wait 240 guest=answered
+wait 120 row=6
+shot answered
+quit

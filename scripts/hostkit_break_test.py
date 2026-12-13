@@ -1855,6 +1855,227 @@ BUGS = [
     ("V2", "a release build accepts plain HTTP on 127.0.0.1", "UpdateFlavorTests/testLoopbackUpdatesOnlyInVMAndLab",
      [(H + "Update/UpdateHTTP.swift", "        #else\n        return false\n        #endif",
        "        #else\n        return url.scheme == \"http\" && url.host == \"127.0.0.1\"\n        #endif")]),
+    # Beta B first run: placement, CLI discovery and recovery, and onboarding.
+    ("FR1", "quarantine cleared without rechecking the copy's code identity",
+     "UpdateCheckTests/testNothingIsRemovedWhenTheCopyChangesRightBeforeTheRemoval",
+     [(H + "Update/Placement.swift",
+       "guard let pair, PlacementObject.at(copy) == object, swapper.identity(copy) == .pair(pair),",
+       "guard pair != nil, PlacementObject.at(copy) == object,")]),
+    ("FR2", "quarantine cleared on a substituted directory with matching signatures",
+     "UpdateCheckTests/testNothingIsRemovedWhenTheCopyChangesRightBeforeTheRemoval",
+     [(H + "Update/Placement.swift",
+       "guard let pair, PlacementObject.at(copy) == object, swapper.identity(copy) == .pair(pair),",
+       "guard let pair, swapper.identity(copy) == .pair(pair),")]),
+    ("FR3", "quarantine cleared before the placed starter passes its self check",
+     "UpdateCheckTests/(testAFreshMoveRemovesTheCopysQuarantineOnlyAfterItsChecks|testNothingIsRemovedWhenTheSelfCheckFails)",
+     [(H + "Update/Placement.swift",
+       "        guard selftest(target) == 0, PlacementObject.at(target) == object,\n"
+       "              swapper.identity(target) == .pair(pair) else { return .moveFailed }\n"
+       "        guard clearPlacedQuarantine(target, object: object, pair: pair) else { return .moveFailed }",
+       "        guard clearPlacedQuarantine(target, object: object, pair: pair) else { return .moveFailed }\n"
+       "        guard selftest(target) == 0, PlacementObject.at(target) == object,\n"
+       "              swapper.identity(target) == .pair(pair) else { return .moveFailed }")]),
+    ("FR4", "Try again clears quarantine for a copy this process never placed",
+     "UpdateCheckTests/testTryAgainNeverRemovesTheQuarantineOfACopyThisProcessDidNotPlace",
+     [(H + "Update/Placement.swift", "return objects.contains(object)", "return true")]),
+    ("FR5", "cleanup removes an empty directory substituted for the placement root",
+     "UpdateCheckTests/testMoveDoesNotRemoveASubstitutedRootOrFollowALink",
+     [(H + "Update/UpdateInstall.swift",
+       "PlacementObject.entry(rootFD, \".\") == createdRoot,\n              PlacementObject.entry(parent, name) == createdRoot else { return }",
+       "PlacementObject.entry(rootFD, \".\") == createdRoot else { return }")]),
+    ("FR6", "first-run discovery accepts CLI v0.2.79",
+     "InstallScreenTests/testFirstRunRefuses079AndAccepts080",
+     [(U + "AppModel.swift", "return { find(CLIRelease.minimumVersion) }", 'return { find("0.2.79") }')]),
+    ("FR7", "the starter accepts CLI v0.2.79 at discovery, adoption and launch",
+     "EffectLabTests/testStarterChecksTheMinimumAtDiscoveryAdoptionAndLaunch",
+     [(H + "Driver.swift", "minimumVersion: CLIRelease.minimumVersion, extraEnvironment: extra,",
+       'minimumVersion: "0.2.79", extraEnvironment: extra,')]),
+    ("FR8", "the starter ignores a downgrade between discovery and adoption",
+     "EffectLabTests/testAdoptionRechecksTheVersionAfterDiscovery",
+     [(H + "Driver.swift", "guard current.rejected == nil, !current.tooOld else {", "guard current.rejected == nil else {")]),
+    ("FR9", "the app accepts a v0.2.79 candidate approved by an older starter",
+     "ReinstallScreenTests/testAnOlderStarterCannotOfferAnOutdatedCandidateForAdoption",
+     [(U + "AppModel.swift", "Finder.isAtLeast(version, CLIRelease.minimumVersion) else { return false }",
+       'Finder.isAtLeast(version, "0.2.79") else { return false }')]),
+    ("FR10", "a completed v0.2.79 journal authorizes a direct tools start",
+     "CLIInstallTests/testACompletedReleaseBelowTheMinimumCannotRecoverOrStartTools",
+     [(H + "CLIInstall/PlacedTools.swift",
+       "let recorded = journal.supportedRelease, recorded.version == release.version, recorded.sequence == release.sequence else {\n",
+       "let recorded = journal.release, recorded.version == release.version, recorded.sequence == release.sequence else {\n")]),
+    ("FR11", "a completed v0.2.79 journal schedules tools again at first run",
+     "InstallScreenTests/testACompleted079JournalDoesNotCountAsInstalledOrRecoverTools",
+     [(H + "CLIInstall/PlacedTools.swift", "let release = journal.supportedRelease else { return .absent }",
+       "let release = journal.release else { return .absent }")]),
+    ("FR12", "placement forgets its pending launch at the deadline and ignores late success",
+     "UpdateWindowTests/testPlacementWaitsForConfirmationAndLateSuccessQuitsOnce",
+     [(U + "AppModel.swift", "            placement = .waitingForLaunch",
+       "            openingAttempt = nil\n            placement = .waitingForLaunch")]),
+    ("FR13", "late success from the previous launch quits during a retry",
+     "UpdateWindowTests/testLatePlacementReplyCannotFinishOrCancelAnotherAttempt",
+     [(U + "AppModel.swift", "guard let self, self.openingAttempt == attempt else { return }",
+       "guard let self, self.openingAttempt != nil else { return }")]),
+    ("FR14", "onboarding ignores the visible frame's vertical origin and overlaps the Dock",
+     "SetupWindowTests/testCenterInTheVisibleAreaWithTheDockOnAnySide",
+     [(U + "SetupWindow.swift", "let top = visible.maxY - max(0, (visible.height - size.height) / 2)",
+       "let top = visible.height - max(0, (visible.height - size.height) / 2)")]),
+    ("FR15", "the onboarding primary button loses its Return shortcut",
+     "SetupWindowTests/testEachPagesPrimaryButtonUsesReturn",
+     [(U + "SetupViews.swift", "                .keyboardShortcut(primary.shortcut)\n", "")]),
+    ("FR16", "the display version always reports Flavor.build even with a bundle version",
+     "FlavorTests/testDisplayVersionUsesTheBundleShortVersionWhenAvailable",
+     [(H + "Flavor.swift", "        return version\n", "        return build\n")]),
+    # B7d. The tests in UpdateSwitchTests.swift and part of VMStoryTests.swift extend existing test classes.
+    ("B7S1", "proof C reports a reopen on injection without the normal peer checks or rollback",
+     "DRIVER:UpdateInstallTests/testVMStoryProofCMismatchUsesTheNormalPeerChecksAndRestores",
+     [(H + "Update/UpdateSwitch.swift", "let injectedMismatch = currentReply != nil && starter.injectMismatch()",
+       "let injectedMismatch = currentReply != nil && starter.injectMismatch()\n        if injectedMismatch { return .reopen }")]),
+    ("B7S2", "a non-offer check accepts the previous notice serial",
+     "DRIVER:UpdateWindowTests/testVMStoryRejectsAReusedTicketEvenIfPublicationReportsSuccess",
+     [(U + "AppModel.swift", "c.notice.serial > previous,", "c.notice.serial >= previous,")]),
+    ("B7S3", "V7 accepts extra arguments after the displayed Terminal path",
+     "DRIVER:VMStoryTests/testTerminalCommandRequiresBothExactCommandsOnTheResultSheet",
+     [(U + "VMStory.swift", "parts[1] == path,", "parts[1].hasPrefix(path),")]),
+    ("B7S4", "V7 accepts the displayed path without the daemon argument",
+     "DRIVER:VMStoryTests/testTerminalCommandRequiresBothExactCommandsOnTheResultSheet",
+     [(U + "VMStory.swift", 'parts[3] == path + " daemon"', 'parts[3].hasPrefix(path)')]),
+    ("B7S5", "the recovery display assertion can be satisfied after Check now",
+     "DRIVER:UpdateWindowTests/testVMStoryRecoveryRechecksAfterTheStarterSupersedesLaunch",
+     [(U + "AppModel.swift", "vmCheckAttempt == 1, updateNoted,", "vmCheckAttempt > 0, updateNoted,")]),
+    ("B7S6", "recovery accepts a last-check time from before relaunch",
+     "DRIVER:UpdateWindowTests/testVMStoryRecoveryRejectsStaleSettingsEvenWithoutAFooterOffer",
+     [(U + "AppModel.swift", "shown.checkedAt >= launch", "shown.checkedAt >= launch.addingTimeInterval(-120)")]),
+    ("B7S7", "Settings describes the installed release until another check publishes",
+     "DRIVER:UpdateWindowTests/testRelaunchAfterUpdateHidesInstalledOfferAndTimeBeforeAnyNewCheck",
+     [(U + "AppModel.swift", "sequence > max(view.floor, Flavor.releaseSequence)",
+       "sequence >= max(view.floor, Flavor.releaseSequence)")]),
+    # B7 V4a. Revert both the decision to refresh Settings and the value it displays.
+    ("VF1", "Settings shows the persisted pre-swap offer and its time for the installed release",
+     "DRIVER:UpdateWindowTests/testRelaunchAfterUpdateHidesInstalledOfferAndTimeBeforeAnyNewCheck",
+     [(U + "AppModel.swift", "settings.update != settingsUpdate", "settings.update != updateNotice"),
+      (U + "AppModel.swift", "settings.update = settingsUpdate", "settings.update = updateNotice")]),
+    ("VF2", "a stale offered version in Settings passes the display assertion when the footer is clear",
+     "DRIVER:UpdateWindowTests/testVMStoryRecoveryRejectsStaleSettingsEvenWithoutAFooterOffer",
+     [(U + "VMStory.swift", "settings.updateOffered == nil && ", "")]),
+    ("VF3", "a superseded Settings notice passes on its own serial and time",
+     "DRIVER:UpdateWindowTests/testVMStoryRecoveryRejectsStaleSettingsEvenWithoutAFooterOffer",
+     [(U + "AppModel.swift", "shown == view.notice && shown == updateNotice && ", "")]),
+    ("VF4", "a new ticket with an old Last checked time passes because the driver compares the clock to launch",
+     "DRIVER:UpdateWindowTests/testVMStoryRecoveryRejectsStaleSettingsEvenWithoutAFooterOffer",
+     [(U + "AppModel.swift", "shown.checkedAt >= launch && shown.checkedAt <= now()",
+       "now() >= launch && shown.checkedAt <= now()")]),
+    ("VF5", "the driver treats a visible offer at or below the installed floor as hidden",
+     "DRIVER:UpdateWindowTests/testVMStoryRecoveryRejectsStaleSettingsEvenWithoutAFooterOffer",
+     [(U + "AppModel.swift", "guard let shown = settings.update else {",
+       "guard let shown = settings.update, shown.kind != .offer else {")]),
+    ("VF6", "a pre-existing up_to_date notice satisfies the wait before the window publishes",
+     "DRIVER:UpdateWindowTests/testVMStoryNeedsTheWindowsOwnNewlyPublishedCheck",
+     [(U + "VMStory.swift", "guard let notice = model.vmCheckedNotice,", "guard let notice = model.settings.update,")]),
+    ("VF7", "the starter's superseding notice counts as the window's own result",
+     "DRIVER:UpdateWindowTests/testVMStoryRecoveryRechecksAfterTheStarterSupersedesLaunch",
+     [(U + "AppModel.swift", "let current = updateView?.current, current.serial == vmPublishedSerial,",
+       "let current = updateView?.current,")]),
+    ("VF8", "updateCheck reports ready while the handoff still shows installation in progress",
+     "DRIVER:UpdateWindowTests/testVMStoryRecoveryRechecksAfterTheStarterSupersedesLaunch",
+     [(U + "VMStory.swift", "!model.settings.updateInstalling && !model.settings.updateReopening",
+       "!model.settings.updateReopening")]),
+    ("VF9", "the driver accepts extra arguments after the recovery display assertion",
+     "DRIVER:VMStoryTests/testNoInlineKeysOrUnboundedWaits",
+     [(U + "VMStory.swift", 'words == ["assert", "updateDisplay=clean"]', 'name == "updateDisplay=clean"')]),
+    # B7 V4a rounds 3–4. The window tests supply their own windowPass, so plant the reopen on both sides.
+    ("VG1", "the displaced window clears restoreStarter before handing off to the restored build",
+     "DRIVER:UpdateInstallTests/testOnlyTheRestoredWindowCanFinishAProofCRollback",
+     [(H + "Update/UpdateSwitch.swift",
+       "guard policy.buildSequence == t.previous.sequence, policy.buildVersion == t.previous.version else { return .reopen }",
+       "guard policy.buildSequence == t.previous.sequence, policy.buildVersion == t.previous.version else {\n"
+       "            t.restoreStarter = nil\n"
+       "            _ = UpdateTransactionFile.write(t, paths)\n"
+       "            return .reopen\n"
+       "        }")]),
+    ("VG2", "the restored build requests another reopen after finishing registration",
+     "DRIVER:UpdateInstallTests/testOnlyTheRestoredWindowCanFinishAProofCRollback",
+     [(H + "Update/UpdateSwitch.swift",
+       "t.restoreStarter = nil\n        guard UpdateTransactionFile.write(t, paths) else { return .waiting }\n        return .done",
+       "t.restoreStarter = nil\n        guard UpdateTransactionFile.write(t, paths) else { return .waiting }\n        return .reopen")]),
+    ("VG3", "the restored window opens another copy after registering the starter",
+     "DRIVER:UpdateWindowTests/testRestoredWindowUnregistersThenRegistersWithoutReopening",
+     [(U + "AppModel.swift", "if background == .notRegistered { registerAgain() }",
+       "if background == .notRegistered { registerAgain() }\n        if background == .enabled { openInstalledApp(.restored) }")]),
+    ("VG4", "a new window skips a pending registration retry because unregister left the item absent",
+     "DRIVER:UpdateInstallTests/testFailedRegistrationRetriesAfterUnregisterEvenInAnotherWindow",
+     [(H + "Update/UpdateSwitch.swift", "if t.registrationStarted == true, !(await starter.restore())",
+       "if await starter.enabled(), !(await starter.restore())")]),
+    ("VG5", "the poll treats an absent item after failed registration as a completed restoration",
+     "DRIVER:UpdateWindowTests/testRollbackPollRetriesOnlyRegistrationAndRespectsAUserDisable",
+     [(U + "AppModel.swift", "guard !showsLeave, background != .requiresApproval else { return true }",
+       "guard !showsLeave, background == .enabled else { return true }")]),
+    ("VG6", "the retry registers an item the user disabled while registration was pending",
+     "DRIVER:UpdateWindowTests/testRollbackPollRetriesOnlyRegistrationAndRespectsAUserDisable",
+     [(U + "AppModel.swift", "guard !showsLeave, background != .requiresApproval else { return true }",
+       "guard !showsLeave else { return true }"),
+      (U + "AppModel.swift", "if background == .notRegistered { registerAgain() }",
+       "if background == .notRegistered || background == .requiresApproval { registerAgain() }"),
+      (U + "AppModel.swift", "guard background == .notRegistered else { return }",
+       "guard background == .notRegistered || background == .requiresApproval else { return }")]),
+    ("VG7", "the restored window starts registration even when the item was disabled before recovery",
+     "DRIVER:UpdateInstallTests/testDisablingTheItemBeforeTheRestoredWindowOpensPreventsRegistration",
+     [(H + "Update/UpdateSwitch.swift", "if t.registrationStarted != true, await starter.enabled() {",
+       "if t.registrationStarted != true {")]),
+    ("VG8", "restoredStarter=off probes the starter while restoration is still pending",
+     "DRIVER:UpdateWindowTests/testVMStoryCachedOffCannotProveTheRestoredStarterAnswers",
+     [(U + "VMStory.swift", "transaction.restoreStarter == nil, ", "")]),
+    ("VG9", "restoredStarter=off falls back to the cached Off row when the fresh request gets no reply",
+     "DRIVER:UpdateWindowTests/testVMStoryCachedOffCannotProveTheRestoredStarterAnswers",
+     [(U + "VMStory.swift", 'guard let reply = await model.updateRequest(requirement, .snapshot), reply.code == "ok",',
+       'guard let reply = await model.updateRequest(requirement, .snapshot) else { return model.face.row == "15" }\n'
+       '        guard reply.code == "ok",')]),
+    ("VG10", "restoredStarter=off accepts any starter matching the host requirement without a CDHash pin",
+     "DRIVER:UpdateWindowTests/testVMStoryCachedOffCannotProveTheRestoredStarterAnswers",
+     [(U + "VMStory.swift", r' + " and cdhash H\"\(previous.starterCDHash)\""', "")]),
+    ("VG11", "restoredStarter=off pins the displaced starter's CDHash",
+     "DRIVER:UpdateWindowTests/testVMStoryCachedOffCannotProveTheRestoredStarterAnswers",
+     [(U + "VMStory.swift", r"\(previous.starterCDHash)", r"\(transaction.new.starterCDHash)")]),
+    ("VG12", "restoredStarter=off accepts an error reply carrying an Off snapshot",
+     "DRIVER:UpdateWindowTests/testVMStoryCachedOffCannotProveTheRestoredStarterAnswers",
+     [(U + "VMStory.swift", ' reply.code == "ok",', "")]),
+    ("VG13", "restoredStarter=off accepts an Off snapshot while the lease is still held",
+     "DRIVER:UpdateWindowTests/testVMStoryCachedOffCannotProveTheRestoredStarterAnswers",
+     [(U + "VMStory.swift", 'return WindowModel.face(WindowInput(snapshot: snapshot), lang: model.lang).row == "15"',
+       'return snapshot.view == "off"')]),
+    # B7 V1. Exercise the pairing flow separately from the VM commands that drive it.
+    ("VH1", "a fresh install asks the starter to begin iPhone pairing without consent",
+     "PairingTests/testFreshIPhonePairingWaitsForConfirmationAndSavedConsentBeforeStarting",
+     [(U + "Pairing.swift",
+       '        if s.owner == nil, s.desired != "running", !adoption.hostedConsent {\n'
+       '            mode = .confirming(adoption)\n'
+       '            return show(.iphoneConsent)\n'
+       '        }\n', "")]),
+    ("VH2", "showing the iPhone consent screen saves consent without waiting for Continue",
+     "PairingTests/testFreshIPhonePairingWaitsForConfirmationAndSavedConsentBeforeStarting",
+     [(U + "Pairing.swift", "return show(.iphoneConsent)", "show(.iphoneConsent)\n            return confirmIPhone()")]),
+    ("VH3", "a failed consent save still sends a pairing start to the starter",
+     "PairingTests/testIPhoneConsentFailureOrChangedInstallNeverStartsPairing",
+     [(U + "Pairing.swift", 'return self.fail("could_not_save")',
+       "return self.port.starter(.beginPairing(instance: nil)) { _ in }")]),
+    ("VH4", "a save reply from before Back starts pairing during the next consent save",
+     "PairingTests/testLateIPhoneConsentCannotStartAfterBackCloseOrAnotherAttempt",
+     [(U + "Pairing.swift", "self.attempt == mine, !self.closed, self.mode == .savingConsent",
+       "self.attempt >= mine, !self.closed, self.mode == .savingConsent")]),
+    ("VH5", "pairing in place with an existing owner asks for background consent again",
+     "PairingTests/testIPhoneInPlaceNeedsNoBackgroundConsent",
+     [(U + "Pairing.swift", 'if s.owner == nil, s.desired != "running", !adoption.hostedConsent {',
+       "if !adoption.hostedConsent {")]),
+    ("VH6", "Continue saves consent for a different installation than the one shown",
+     "PairingTests/testIPhoneConsentFailureOrChangedInstallNeverStartsPairing",
+     [(U + "Pairing.swift", " s.adoption == install,", "")]),
+    ("VH7", "an ok reply with consent still unset returns to the prompt instead of reporting a stale save",
+     "PairingTests/testIPhoneConsentFailureOrChangedInstallNeverStartsPairing",
+     [(U + "Pairing.swift", "let saved = current.adoption, saved.hostedConsent,", "let saved = current.adoption,")]),
+    ("VH8", "the VM driver accepts iphoneContinue outside the consent screen",
+     "DRIVER:VMStoryTests/testInstallAndProviderActionsRequireTheirScreens",
+     [(U + "VMStory.swift", "            guard pairing == .iphoneConsent else { return false }\n", "")]),
+    ("VH9", "the VM driver reports the consent screen as pairing already starting",
+     "DRIVER:VMStoryTests/testInstallAndProviderActionsRequireTheirScreens",
+     [(U + "VMStory.swift", 'case .iphoneConsent?: return "consent"', 'case .iphoneConsent?: return "starting"')]),
 ]
 
 
@@ -1875,11 +2096,14 @@ def sync():
         shutil.copy2(REPO / rel, WORK / rel)
 
 
-def failed_tests(log):
+def failed_tests(log, required=None):
     names = []
     for line in open(log, errors="replace"):
         if ": error: -[" in line:
-            name = line.split(": error: -[", 1)[1].split("]", 1)[0].split(" ")[-1]
+            case, _, message = line.split(": error: -[", 1)[1].partition("]")
+            name = case.split(" ")[-1]
+            if required and (name != required or "XCTAssert" not in message):
+                continue
             if name not in names:
                 names.append(name)
     return names
@@ -1891,18 +2115,19 @@ def main():
     args = ap.parse_args()
     only = {x for x in args.only.split(",") if x}
     LOGS.mkdir(parents=True, exist_ok=True)
-    # A filter "TESTER:<tests>" is built and run as the tester build (-DLAB -DTESTER), in its own scratch folder.
-    tester_flags = ["-Xswiftc", "-DLAB", "-Xswiftc", "-DTESTER", "--scratch-path", ".build-tester"]
+    # Each filter prefix selects its own build for both the control and the planted bugs.
+    flags = {
+        "": [],
+        "TESTER": ["-Xswiftc", "-DLAB", "-Xswiftc", "-DTESTER", "--scratch-path", ".build-tester"],
+        "DRIVER": ["-Xswiftc", "-DDRIVER", "--scratch-path", ".build-vm-tests"],
+    }
 
-    def flags(filt):
-        return tester_flags if filt.startswith("TESTER:") else []
-
-    def build_for(filt):
-        return ["nice", "-n", "19", "swift", "build", "-j", "2", "--build-tests"] + flags(filt)
+    def build_for(kind):
+        return ["nice", "-n", "19", "swift", "build", "-j", "2", "--build-tests"] + flags[kind]
 
     def test(filt):
-        bare = filt.split(":", 1)[1] if filt.startswith("TESTER:") else filt
-        return ["nice", "-n", "19", "swift", "test", "-j", "2", "--skip-build", "--filter", bare] + flags(filt)
+        kind, _, bare = filt.rpartition(":")
+        return ["nice", "-n", "19", "swift", "test", "-j", "2", "--skip-build", "--filter", bare] + flags[kind]
 
     ids = [b[0] for b in BUGS]
     assert len(ids) == len(set(ids)), "duplicate bug ids"
@@ -1929,9 +2154,9 @@ def main():
     control = LOGS / "control.log"
     control.unlink(missing_ok=True)
     wanted = sorted({b[2] for b in BUGS if not only or b[0] in only})
-    for kind in sorted({bool(flags(f)) for f in wanted}):
-        if run(build_for("TESTER:x" if kind else "x"), control) != 0:
-            print("✖ positive control: the unmodified copy does not build" + (" as the tester build" if kind else "") + "; see", control)
+    for kind in sorted({f.rpartition(":")[0] for f in wanted}):
+        if run(build_for(kind), control) != 0:
+            print("✖ positive control: the unmodified copy does not build" + (f" for {kind}" if kind else "") + "; see", control)
             return 2
     for filt in wanted:
         if run(test(filt), control) != 0:
@@ -1959,7 +2184,7 @@ def main():
         if not ok:
             invalid += 1
             continue
-        if run(build_for(filt), log) != 0:
+        if run(build_for(filt.rpartition(":")[0]), log) != 0:
             print(f"✖ {bug_id} INVALID: does not compile ({log}): {what}")
             invalid += 1
             continue
@@ -1967,7 +2192,9 @@ def main():
             print(f"✖ {bug_id} MISSED: {what}   (output kept: {log})")
             missed += 1
         else:
-            names = failed_tests(log)
+            # Each DRIVER filter names one method. A thrown setup error cannot catch its bug.
+            required = filt.split("/")[-1] if filt.startswith("DRIVER:") else None
+            names = failed_tests(log, required)
             if not names:
                 print(f"✖ {bug_id} INVALID: the tests ended badly without a failed assertion ({log}): {what}")
                 invalid += 1

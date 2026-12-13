@@ -1,0 +1,8 @@
+wait 45 row=15
+settings open
+settings general
+wait 75 notice=network:eligibility_503
+vm checkForUpdates
+wait 75 notice=network:eligibility_503
+shot settings-retired
+quit

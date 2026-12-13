@@ -19,6 +19,9 @@ if arguments.count > 1, arguments[1] == ProofGuard.mode {
 if let i = arguments.firstIndex(of: "--update-verify"), arguments.count > i + 1 {
     // Its own deadline first: it ends at the proof's limit, and at once when its updater is gone (round 2, finding 5).
     ProofDeadline.arm(arguments)
+    #if DRIVER
+    if VMRun.take("proof_b") { exit(1) }
+    #endif
     let txn = arguments[i + 1]
     print("ready \(txn)")
     fflush(stdout)

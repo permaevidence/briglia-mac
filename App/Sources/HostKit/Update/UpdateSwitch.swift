@@ -7,6 +7,9 @@ public struct UpdateStarter: Sendable {
     public var request: @Sendable (String, HostRequest) async -> HostReply?
     public var launches: @Sendable () -> Launches?
     public var restore: @Sendable () async -> Bool
+    #if DRIVER
+    var injectMismatch: @Sendable () -> Bool = { VMRun.take("proof_c") }
+    #endif
 
     public init(enabled: @escaping @Sendable () async -> Bool,
                 request: @escaping @Sendable (String, HostRequest) async -> HostReply?,
@@ -107,8 +110,25 @@ extension UpdateSwapper {
         let host = Flavor.peerRequirement(identifier: Flavor.hostLabel)
         let current = host + " and cdhash H\"\(new)\""
         let previous = old.map { host + " and cdhash H\"\($0)\"" }
+        #if DRIVER
+        // Make the real, authenticated reply observable only on the neither-build
+        // probe when injecting a mismatch. All other observations stay live.
+        let request = starter.request
+        let currentReply = await request(current, .snapshot)
+        let injectedMismatch = currentReply != nil && starter.injectMismatch()
+        var starter = starter
+        starter.request = { requirement, operation in
+            if requirement == current && operation == .snapshot { return injectedMismatch ? nil : currentReply }
+            let reply = await request(requirement, operation)
+            if injectedMismatch && operation == .snapshot && requirement.hasPrefix(host + " and !(") { return currentReply }
+            return reply
+        }
+        #endif
         // Authentication first. Even without a hand-over (a logout, for instance), this is proof C.
         if await starter.request(current, .snapshot) != nil {
+            #if DRIVER
+            VMRun.proved("C")
+            #endif
             guard await starter.enabled() else { return waitDisabled(&t) }
             guard hold.claim(for: paths) else { return .waiting }
             defer { hold.unclaim() }
@@ -156,6 +176,9 @@ extension UpdateSwapper {
             UpdateTransactionFile.write(t, paths)
             return .damaged
         }
+        #if DRIVER
+        if injectedMismatch && mismatch { VMRun.proved("C mismatch rollback") }
+        #endif
         switch rollbackStarter(&t, reason: failed ? "starter_launches" : "proof_c", holding: hold) {
         case .rolledBack: return await restore(&t, starter)
         case .damaged: return .damaged
@@ -206,9 +229,19 @@ extension UpdateSwapper {
     /// No intent is saved or replayed. The restored starter reads the current one on its own first pass.
     private func restore(_ t: inout UpdateTransaction, _ starter: UpdateStarter) async -> UpdateSwitchResult {
         guard UpdateIdentity.at(URL(fileURLWithPath: t.installed)) == .pair(t.previous.pair) else { return .damaged }
-        if await starter.enabled(), !(await starter.restore()) { return .waiting }
+        // SMAppService resolves the agent in the caller's bundle. The displaced window has
+        // lost that bundle. Leave restoreStarter on disk for the restored build, even on retry.
+        guard policy.buildSequence == t.previous.sequence, policy.buildVersion == t.previous.version else { return .reopen }
+        // Record eligibility before unregistering. A failed register can leave the item
+        // absent even across a window restart. An item disabled before recovery stays so.
+        if t.registrationStarted != true, await starter.enabled() {
+            t.registrationStarted = true
+            guard UpdateTransactionFile.write(t, paths) else { return .waiting }
+        }
+        if t.registrationStarted == true, !(await starter.restore()) { return .waiting }
+        t.registrationStarted = nil
         t.restoreStarter = nil
         guard UpdateTransactionFile.write(t, paths) else { return .waiting }
-        return .reopen
+        return .done
     }
 }

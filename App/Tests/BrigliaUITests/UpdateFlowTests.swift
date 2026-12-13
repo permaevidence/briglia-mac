@@ -245,7 +245,7 @@ extension UpdateWindowTests {
         XCTAssertEqual(other.model.question?.confirm, "")
     }
 
-    func testRollbackUnregistersThenRegistersBeforeOpeningThePreviousWindow() async throws {
+    func testRestoredWindowUnregistersThenRegistersWithoutReopening() async throws {
         var events: [String] = []
         var item = BackgroundItem.enabled
         var o = AppOutside()
@@ -258,13 +258,46 @@ extension UpdateWindowTests {
             u.windowPass = { starter in
                 let restored = await starter.restore()
                 XCTAssertTrue(restored)
-                return .reopen
+                return .done
             }
         })
         w.model.startUpdates()
-        try await settle { events.count == (Flavor.isLab ? 2 : 4) }
-        XCTAssertEqual(events, Flavor.isLab ? ["unregister", "register"] : ["unregister", "register", "open", "quit"])
+        try await settle { w.model.updateNotice != nil }
+        XCTAssertEqual(events, ["unregister", "register"])
+        XCTAssertNotNil(w.model.updateNotice)
+        XCTAssertFalse(w.model.settings.updateReopening)
         XCTAssertTrue(w.model.reached.isEmpty)
+    }
+
+    func testRollbackPollRetriesOnlyRegistrationAndRespectsAUserDisable() async throws {
+        for disabled in [false, true] {
+            var item = BackgroundItem.enabled
+            var events: [String] = []
+            var o = AppOutside()
+            o.background = { item }
+            o.unregister = { done in events.append("unregister"); item = .notRegistered; done(true) }
+            o.register = {
+                if events.last == "register" { item = .enabled }
+                events.append("register")
+            }
+            let w = world(outside: o) { u in
+                u.windowPass = { starter in await starter.restore() ? .done : .waiting }
+            }
+            let m = w.model
+            m.startUpdates()
+            try await settle { m.updateNotice != nil }
+            XCTAssertEqual(events, ["unregister", "register"])
+            XCTAssertEqual(item, .notRegistered)
+            XCTAssertTrue(m.settings.updateInstalling)
+
+            if disabled { item = .requiresApproval }
+            w.clock.now = Self.t0.addingTimeInterval(6)
+            m.poll()
+            try await settle { !m.settings.updateInstalling }
+            XCTAssertFalse(m.settings.updateInstalling)
+            XCTAssertEqual(item, disabled ? .requiresApproval : .enabled)
+            XCTAssertEqual(events, disabled ? ["unregister", "register"] : ["unregister", "register", "register"])
+        }
     }
 
     func testRetryAfterRollbackOpensTheRestoredCopyWithoutAnotherSwitch() async throws {

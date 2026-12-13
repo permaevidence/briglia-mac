@@ -3,6 +3,89 @@ import XCTest
 @testable import HostKit
 
 extension UpdateWindowTests {
+    func testMoveTextForEitherApplicationsFolder() {
+        for path in ["/Applications/Briglia.app", "/Users/me/Applications/Briglia.app"] {
+            let move = PlacementResult.move(URL(fileURLWithPath: path))
+            XCTAssertEqual(PlacementView.message(move, L(.en)).text, "Move Briglia to your Applications folder to continue.")
+            XCTAssertEqual(PlacementView.message(move, L(.it)).text, "Sposta Briglia nella cartella Applicazioni per continuare.")
+            XCTAssertEqual(PlacementView.message(move, L(.en)).button, "Move to Applications and reopen")
+        }
+    }
+
+    private final class Launches {
+        var replies: [(Bool) -> Void] = []
+        var quits = 0
+    }
+
+    private func pendingPlacement() async throws -> (World, Launches) {
+        try XCTSkipIf(Flavor.isLab, "The lab refuses every opening.")
+        let launches = Launches()
+        var outside = AppOutside()
+        outside.workspace = { _ in true }
+        outside.applicationReply = { launches.replies.append($0) }
+        outside.quit = { launches.quits += 1 }
+        let w = world(outside: outside) { u in
+            let app = u.installed
+            u.placement = { _ in .open(app) }
+        }
+        w.model.lang = .en
+        w.model.startWatching()
+        try await settle { !launches.replies.isEmpty }
+        w.clock.now.addTimeInterval(9)
+        w.model.poll()
+        XCTAssertNil(w.model.placement)
+        w.clock.now.addTimeInterval(1)
+        w.model.poll()
+        XCTAssertEqual(w.model.placement, .waitingForLaunch)
+        XCTAssertNil(w.model.question)
+        XCTAssertEqual(launches.quits, 0)
+        return (w, launches)
+    }
+
+    func testPlacementWaitsForConfirmationAndLateSuccessQuitsOnce() async throws {
+        let (w, launches) = try await pendingPlacement()
+        let waiting = try XCTUnwrap(w.model.placement)
+        XCTAssertEqual(PlacementView.message(waiting, L(.en)).text, "Finishing the move. macOS may ask you to confirm.")
+        XCTAssertEqual(PlacementView.message(waiting, L(.it)).text, "Spostamento in corso. macOS potrebbe chiederti di confermare.")
+        XCTAssertNil(PlacementView.message(waiting, L(.en)).button)
+        let reply = try XCTUnwrap(launches.replies.first)
+        reply(true)
+        reply(true)
+        XCTAssertEqual(launches.quits, 1)
+        XCTAssertNil(w.model.question)
+        XCTAssertTrue(w.model.reached.isEmpty)
+    }
+
+    func testPlacementCanQuitWhileWaiting() async throws {
+        let (w, launches) = try await pendingPlacement()
+        w.model.quitPlacement()
+        launches.replies.first?(true)
+        XCTAssertEqual(launches.quits, 1)
+    }
+
+    func testLatePlacementReplyCannotFinishOrCancelAnotherAttempt() async throws {
+        let (w, launches) = try await pendingPlacement()
+        let first = try XCTUnwrap(launches.replies.first)
+        w.model.perform(.openAgain)
+        XCTAssertEqual(launches.replies.count, 2)
+        first(true)
+        first(false)
+        XCTAssertEqual(launches.quits, 0)
+        XCTAssertNil(w.model.question)
+        XCTAssertNil(w.model.placement)
+        w.clock.now.addTimeInterval(10)
+        w.model.poll()
+        XCTAssertEqual(w.model.placement, .waitingForLaunch)
+        launches.replies.last?(false)
+        XCTAssertEqual(w.model.question?.title, "Briglia for Mac could not open.")
+        XCTAssertEqual(w.model.question?.confirm, "Open again")
+        XCTAssertEqual(launches.quits, 0)
+        w.model.placementAction()
+        XCTAssertEqual(launches.replies.count, 3)
+        launches.replies.last?(true)
+        XCTAssertEqual(launches.quits, 1)
+    }
+
     func testAHealthyInstalledCopyIsOpenedAndThisCopyQuitsWithoutReplacingIt() async throws {
         try XCTSkipIf(Flavor.isLab, "The lab refuses every opening.")
         var outside = AppOutside()

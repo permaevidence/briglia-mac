@@ -1,0 +1,11 @@
+wait 45 row=15
+wait 60 offer=1.0.2
+shot offered
+vm showUpdateNotice
+wait 5 action=installUpdate
+shot update-notice
+answer yes installUpdate
+# The harness requires an immediate handoff or the requested interrupted exit.
+wait 180 transaction=verified
+sleep 10
+quit

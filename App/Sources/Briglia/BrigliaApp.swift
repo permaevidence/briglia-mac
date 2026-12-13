@@ -58,6 +58,7 @@ struct Root: View {
                 PlacementView(model: model)
             } else if model.needsSetup && !model.showsLeave {
                 SetupView(screen: model.setup, step: model.setupStep, steps: model.setupSteps, lang: model.lang, name: model.name) { model.setup($0) }
+                    .disabled(model.question?.action == .openAgain)
                     // A rollback at launch can need another opening even before setup is finished.
                     .overlay {
                         if let question = model.question, question.action == .openAgain {

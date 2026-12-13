@@ -1,0 +1,15 @@
+wait 60 row=15
+shot off
+settings open
+settings advanced
+shot settings-advanced
+vm stopUsingApp
+wait 15 action=stopUsingApp
+shot confirm
+answer yes stopUsingApp
+wait 150 leave=done
+wait 15 action=leaveQuit
+vm terminalCommand
+shot terminal-path
+answer no
+quit

@@ -10,7 +10,7 @@ extension InstallScreenTests {
         XCTAssertTrue(InstallJournalFile.write(journal, m.installPaths))
     }
 
-    func completeJournal(_ m: AppModel, version: String = "0.2.79", sequence: Int = 135, tools: ToolsDuty? = nil) {
+    func completeJournal(_ m: AppModel, version: String = "0.2.80", sequence: Int = 136, tools: ToolsDuty? = nil) {
         var journal = InstallJournal(txn: "abc123def456", started: Date())
         journal.phase = .complete
         let release: [String: Any] = ["version": version, "sequence": sequence, "url": "https://example.test/a.tar.gz",
@@ -84,7 +84,7 @@ extension InstallScreenTests {
         for resume in [false, true] {
             let f = Fake()
             let m = AppModel(outside: AppOutside(send: { _, reply in reply(HostReply(code: "ok")) }, onboardingFile: file,
-                                                 findBriglia: { f.candidates }, installCLI: { _ in f.runs += 1; return .installed(version: "0.2.79", sequence: 135) },
+                                                 findBriglia: { _ in f.candidates }, installCLI: { _ in f.runs += 1; return .installed(version: "0.2.80", sequence: 136) },
                                                  cleanCheck: { f.clean }, freeBytes: { f.free }, installAdvance: 0.05))
             if resume { unfinishedJournal(m) }
             XCTAssertEqual(m.setup, .fullAccess(found: .looking, understood: false), "the terms were accepted earlier")
@@ -146,7 +146,7 @@ extension InstallScreenTests {
         guard case .reinstall(let r) = m.setup else { return XCTFail("moved on with a changed install: \(m.setup)") }
         XCTAssertEqual(r.reason, .interference, "[Check again] needs the evidence of one release")
         XCTAssertEqual(r.details, ["~/.local/bin/briglia"])
-        XCTAssertEqual(f.toolsReleases, [PlacedRelease(version: "0.2.79", sequence: 135)])
+        XCTAssertEqual(f.toolsReleases, [PlacedRelease(version: "0.2.80", sequence: 136)])
         XCTAssertTrue(f.children.isEmpty, "no tools request reached it")
         try? await Task.sleep(nanoseconds: 150_000_000)
         guard case .reinstall = m.setup else { return XCTFail("the next screen followed anyway: \(m.setup)") }
@@ -196,6 +196,22 @@ extension InstallScreenTests {
 
     // MARK: Note 4: tools still owed are asked for again at the next launch
 
+    func testACompleted079JournalDoesNotCountAsInstalledOrRecoverTools() async {
+        let f = Fake()
+        var old = foundCLI("/x/briglia", version: "0.2.79")
+        old.tooOld = true
+        f.candidates = [old]
+        let m = model(f)
+        acceptWarning(m)
+        completeJournal(m, version: "0.2.79", sequence: 135)
+        m.startWatching()
+        await toConsent(m)
+        XCTAssertEqual(m.setup, .fullAccess(found: .tooOld(version: "0.2.79"), understood: false))
+        XCTAssertEqual(CLIInstaller.toolsOwed(m.installPaths), .absent)
+        XCTAssertTrue(f.toolsReleases.isEmpty)
+        XCTAssertEqual(journalTools(m), .some(nil))
+    }
+
     func testToolsOwedAfterAnInterruptionAreAskedForAgainAtTheNextLaunch() async {
         let f = Fake()
         let m = model(f)
@@ -203,7 +219,7 @@ extension InstallScreenTests {
         completeJournal(m)
         m.startWatching()
         await waitUntil { m.toolsSetup == "ready" }
-        XCTAssertEqual(f.toolsReleases, [PlacedRelease(version: "0.2.79", sequence: 135)], "of that release only")
+        XCTAssertEqual(f.toolsReleases, [PlacedRelease(version: "0.2.80", sequence: 136)], "of that release only")
         await waitUntil { self.journalTools(m) == .some(.marked) }
         XCTAssertEqual(journalTools(m), .some(.marked), "confirmed: not owed any more")
         // A later launch asks for nothing.
@@ -259,11 +275,11 @@ extension InstallScreenTests {
 
     func testABrokenInstallIsNotPresentedAsHealthy() async {
         let f = Fake()
-        f.candidates = [foundCLI("/Users/me/.local/bin/briglia", version: "0.2.79")]
+        f.candidates = [foundCLI("/Users/me/.local/bin/briglia", version: "0.2.80")]
         f.bundleOK = false
         let m = model(f)
         await toConsent(m)
-        XCTAssertEqual(m.setup, .fullAccess(found: .installed(version: "0.2.79"), understood: false))
+        XCTAssertEqual(m.setup, .fullAccess(found: .installed(version: "0.2.80"), understood: false))
         XCTAssertTrue(f.bundleChecks.isEmpty, "before the consent, only --version runs (round 2, note)")
         await continueAdopting(m)
         guard case .reinstall(let r) = m.setup else { return XCTFail("a failing bundle-check presented as healthy: \(m.setup)") }
@@ -291,13 +307,13 @@ extension InstallScreenTests {
 
     func testCheckAgainAdoptsOnlyAnInstallWhoseBundleCheckPasses() async {
         let f = Fake()
-        f.candidates = [foundCLI("/Users/me/.local/bin/briglia", version: "0.2.79")]
+        f.candidates = [foundCLI("/Users/me/.local/bin/briglia", version: "0.2.80")]
         f.bundleOK = false
         let m = model(f)
         m.setup = .reinstall(.init(command: ReinstallCommand.line, reason: .broken))
         m.setup(.checkAgain)
         await waitUntil { if case .fullAccess = m.setup { return true }; return false }
-        XCTAssertEqual(m.setup, .fullAccess(found: .installed(version: "0.2.79"), understood: false))
+        XCTAssertEqual(m.setup, .fullAccess(found: .installed(version: "0.2.80"), understood: false))
         XCTAssertTrue(f.bundleChecks.isEmpty, "the bundle-check waits for the consent")
         await continueAdopting(m)
         guard case .reinstall(let r) = m.setup else { return XCTFail("\(m.setup)") }
@@ -344,7 +360,7 @@ extension InstallScreenTests {
     func testATestBuildNeverOffersNorStartsAnInstall() async {
         let f = Fake()
         let m = AppModel(outside: AppOutside(send: { _, reply in reply(HostReply(code: "ok")) }, lab: true,
-                                             findBriglia: { [] }, installCLI: { _ in f.runs += 1; return .failed("x") },
+                                             findBriglia: { _ in [] }, installCLI: { _ in f.runs += 1; return .failed("x") },
                                              cleanCheck: { f.cleanLooks += 1; return .clean }, freeBytes: { 120_000_000_000 }, installAdvance: 0.05))
         await toConsent(m)
         guard case .reinstall(let r) = m.setup else { return XCTFail("a test build offered the install: \(m.setup)") }

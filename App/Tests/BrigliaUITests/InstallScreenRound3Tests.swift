@@ -11,7 +11,7 @@ extension InstallScreenTests {
         AppModel(outside: AppOutside(send: { request, reply in
             f.requests.append(request)
             reply(HostReply(code: "ok"))
-        }, onboardingFile: file, findBriglia: { f.candidates }, installAdvance: 0.05,
+        }, onboardingFile: file, findBriglia: { _ in f.candidates }, installAdvance: 0.05,
            startTools: { release in
             f.toolsReleases.append(release)
             let child = FakeChild(reply: f.toolsReply, hold: false)
@@ -38,7 +38,7 @@ extension InstallScreenTests {
         let file = try onboardingFile()
         let box = SaveBox()
         let f = Fake()
-        f.candidates = [foundCLI("/Users/me/.local/bin/briglia", version: "0.2.79")]
+        f.candidates = [foundCLI("/Users/me/.local/bin/briglia", version: "0.2.80")]
         // The new file is renamed into place (readable), then the folder's flush fails.
         let m = adoptingModel(f, file: file) { onboarding, url in JSONFile.write(onboarding, to: url) && !box.fails }
         completeJournal(m)
@@ -60,7 +60,7 @@ extension InstallScreenTests {
         await waitUntil { if case .permissions = m.setup { return true }; return false }
         m.poll()
         await waitUntil { f.toolsReleases.count == 1 }
-        XCTAssertEqual(f.toolsReleases, [PlacedRelease(version: "0.2.79", sequence: 135)])
+        XCTAssertEqual(f.toolsReleases, [PlacedRelease(version: "0.2.80", sequence: 136)])
         m.poll()
         try? await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertEqual(f.toolsReleases.count, 1)
@@ -72,7 +72,7 @@ extension InstallScreenTests {
         let file = try onboardingFile()
         let box = SaveBox()
         let f = Fake()
-        f.candidates = [foundCLI("/Users/me/.local/bin/briglia", version: "0.2.79")]
+        f.candidates = [foundCLI("/Users/me/.local/bin/briglia", version: "0.2.80")]
         let write: (Onboarding, URL) -> Bool = { onboarding, url in JSONFile.write(onboarding, to: url) && !box.fails }
         let m = adoptingModel(f, file: file, write: write)
         completeJournal(m)
@@ -95,7 +95,7 @@ extension InstallScreenTests {
         box.fails = false
         n.poll()
         await waitUntil { g.toolsReleases.count == 1 }
-        XCTAssertEqual(g.toolsReleases, [PlacedRelease(version: "0.2.79", sequence: 135)])
+        XCTAssertEqual(g.toolsReleases, [PlacedRelease(version: "0.2.80", sequence: 136)])
         n.poll()
         try? await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertEqual(g.toolsReleases.count, 1)
@@ -121,7 +121,7 @@ extension InstallScreenTests {
     func testARenewedConsentStaysUntilTheBundleCheckPasses() async throws {
         let file = try onboardingFile(setupCompleted: true)
         let f = Fake()
-        f.candidates = [foundCLI("/Users/me/.local/bin/briglia", version: "0.2.79")]
+        f.candidates = [foundCLI("/Users/me/.local/bin/briglia", version: "0.2.80")]
         f.bundleOK = false
         let m = adoptingModel(f, file: file)
         XCTAssertTrue(m.needsSetup, "an older warning is asked again")

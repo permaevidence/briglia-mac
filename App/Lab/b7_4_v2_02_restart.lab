@@ -1,0 +1,18 @@
+wait 60 row=6
+press stop
+wait 90 row=15
+shot off
+press start
+wait 120 row=6
+shot on
+settings open
+settings general
+wait 60 guest=awakeBeforeOffChecked
+settings keepAwakeOff
+wait 45 awake=off
+shot settings-awake-off
+wait 60 guest=awakeOffChecked
+settings keepAwakeOn
+wait 45 awake=working
+shot settings-awake-on
+quit
