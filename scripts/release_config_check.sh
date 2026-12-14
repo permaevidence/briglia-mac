@@ -53,7 +53,8 @@ LAB_CODE=("labProbe" "labRoot")
 DRIVER_TEXT=("--lab-unregister")
 DRIVER_CODE=("LabScript")
 VM_CODE=("VMStory" "VMRun" "vmCheckAttempt" "vmCheckedNotice" "vmPublishedSerial" "vmRecoveryNoticeIsClean"
-         "vmSetupTrace" "vmRouterKeyMounted" "vmRouterDefault" "localActive")
+         "vmSetupTrace" "vmRouterKeyMounted" "vmRouterPickerMounted" "vmRouterModelFieldMounted"
+         "vmRouterDefault" "localActive")
 # These strings are unique to the driver. Shared UI terms like "install" are
 # forbidden only in command form. Short literals can disappear into immediates.
 STORY_TEXT=("LabScript" "--lab-script" "--lab-out" "--lab-status" "--lab-unregister"

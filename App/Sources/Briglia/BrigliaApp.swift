@@ -72,7 +72,7 @@ struct Root: View {
                     .onAppear { model.setupWindow(visible: true) }
                     .onDisappear { model.setupWindow(visible: false) }
             } else {
-                MainWindowView(face: model.face, lang: model.lang, question: model.question,
+                MainWindowView(face: model.face, lang: model.lang, question: model.question, model: model,
                                perform: { model.perform($0) }, answer: { model.answer($0) }, openSettings: { openWindow(id: "settings") })
                     .onAppear { model.mainWindow(visible: true) }
                     .onDisappear { model.mainWindow(visible: false) }

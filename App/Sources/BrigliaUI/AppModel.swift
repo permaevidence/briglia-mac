@@ -499,7 +499,7 @@ public final class AppModel: ObservableObject {
     private var viewSince = Date()
     private var lastView = ""
     private var probe: AccessProbe.Report?
-    private var mainWindowVisible = false
+    @Published private var mainWindowVisible = false
     private var returningFromAccess = false
     private var accessReturnQueued = false
     private var accessCheckWanted = false
@@ -706,9 +706,18 @@ public final class AppModel: ObservableObject {
 
     // MARK: watching the starter
 
+    func schedulePoll() -> Timer {
+        let timer = Timer(fire: Date(timeIntervalSinceNow: 1), interval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.poll() }
+        }
+        // Keep the existing single poll running alongside the display link during menu tracking.
+        RunLoop.main.add(timer, forMode: .common)
+        return timer
+    }
+
     public func startWatching() {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in Task { @MainActor in self?.poll() } }
+        timer = schedulePoll()
         if placing {
             if !placementStarted { place(.inspect) }
             return
@@ -1347,6 +1356,25 @@ public final class AppModel: ObservableObject {
     public func mainWindow(visible: Bool) {
         mainWindowVisible = visible
         accessCheckWanted = visible && canRecheckAccess
+    }
+
+    /// poll() already asks for a snapshot once a second. HostService calls
+    /// Driver.noteAppContact(), keeping host_status on the same cadence.
+    func breeObservation(unoccluded: Bool, at now: Double = Driver.monotonicSeconds()) -> BreeObservation {
+        guard mainWindowVisible, unoccluded else { return .unavailable }
+        if needsSetup { return .inactive }
+        guard let s = snapshot, s.recordsReadable else { return .unavailable }
+        if s.view == "off" || (s.observed == true && s.owner?.mode == "setup") { return .inactive }
+        guard !placing, !showsLeave, background == .enabled, s.observed == true, !s.shuttingDown,
+              ["running", "another_owner", "waiting_idle", "supervised"].contains(s.view),
+              s.pending?.kind != "stop", s.pending?.kind != "pairing", let activity = BreeActivity(s.owner)
+        else { return .unavailable }
+        // The starter and window each poll once a second, independently.
+        // Allow both intervals plus scheduling jitter, never renew on XPC receipt.
+        if activity.working {
+            guard let read = s.ownerObservedAt, (0...2.5).contains(now - read) else { return .unavailable }
+        }
+        return .activity(activity)
     }
 
     public func becameActive() {

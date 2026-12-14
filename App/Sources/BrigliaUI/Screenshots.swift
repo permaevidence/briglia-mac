@@ -87,6 +87,10 @@ public enum Screenshots {
         pane.status?.rows.removeAll { !keySaved || $0.id != "openrouter" }
         pane.status?.active = keySaved ? "openrouter" : nil
         pane.status?.mediaVia = keySaved ? "openrouter" : nil
+        if step == .key {
+            // Show the empty prompt first and the masked key still in the field after a refusal.
+            pane.sheet?.key = error == nil ? "" : "fixture-key"
+        }
         pane.sheet?.status = error
         let index = step == .key || step == .skipWarning ? 3 : 4
         return Shot(name: "setup-" + name, size: Theme.setupSize, view: { lang in
@@ -384,10 +388,9 @@ public enum Screenshots {
 
     // MARK: drawing
 
-    /// A view as a picture, in a window frame like the real one, without ever putting a window on screen.
-    public static func render(_ view: AnyView, size: CGSize, dark: Bool) -> Data? {
+    static func framed(_ view: AnyView, size: CGSize, dark: Bool) -> some View {
         let margin: CGFloat = 28
-        let framed = ZStack {
+        return ZStack {
             LinearGradient(colors: [Theme.dynamic(0xE9E4DC, 0x2A2725), Theme.dynamic(0xD9D2C7, 0x1B1918)], startPoint: .top, endPoint: .bottom)
             ZStack(alignment: .topLeading) {
                 view
@@ -401,15 +404,21 @@ public enum Screenshots {
             .frame(width: size.width, height: size.height)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.black.opacity(0.12), lineWidth: 0.5))
+            // Only the window outline should cast a shadow, including in ImageRenderer.
+            .compositingGroup()
             .shadow(color: .black.opacity(dark ? 0.55 : 0.25), radius: 22, y: 12)
         }
         .frame(width: size.width + 2 * margin, height: size.height + 2 * margin)
         .environment(\.colorScheme, dark ? .dark : .light)
+    }
 
+    /// A view as a picture, in a window frame like the real one, without ever putting a window on screen.
+    public static func render(_ view: AnyView, size: CGSize, dark: Bool) -> Data? {
+        let framed = Self.framed(view, size: size, dark: dark)
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        let frame = NSRect(x: 0, y: 0, width: size.width + 2 * margin, height: size.height + 2 * margin)
         let hosting = NSHostingView(rootView: framed)
         hosting.appearance = appearance
+        let frame = NSRect(origin: .zero, size: hosting.fittingSize)
         hosting.frame = frame
         let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.appearance = appearance
@@ -431,11 +440,16 @@ public enum Screenshots {
                 for dark in [false, true] {
                     let folder = out.appendingPathComponent(lang.rawValue).appendingPathComponent(dark ? "dark" : "light")
                     try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                    guard let png = render(shot.view(lang), size: shot.size, dark: dark) else { continue }
+                    let view = shot.view(lang)
+                    let size = shot.input == nil ? shot.size : NSHostingView(rootView: view).fittingSize
+                    guard let png = render(view, size: size, dark: dark) else { continue }
                     do { try png.write(to: folder.appendingPathComponent(shot.name + ".png")); written += 1 } catch {}
                 }
             }
         }
+        #if !TESTER
+        written += writeComparisons(to: out, only: only)
+        #endif
         return written
     }
 }

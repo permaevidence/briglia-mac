@@ -256,6 +256,17 @@ struct ProviderSheetView: View {
 
     // MARK: OpenRouter (plan §21.5.1)
 
+    var showsOpenRouterModelPicker: Bool { setupStep == nil && !sheet.replacing }
+    var showsOpenRouterSave: Bool { setupStep == nil || status != nil }
+
+    var canSaveOpenRouter: Bool {
+        guard !sheet.busy, !sheet.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        if setupStep != nil { return status?.setupDefault != nil }
+        if sheet.replacing { return true }
+        if sheet.model == ProviderSheet.otherModelTag { return sheet.chosenModel != nil }
+        return sheet.chosenModel != nil || status?.setupDefault != nil
+    }
+
     private var saveUnconfirmed: String {
         if setupStep != nil { return l.setupSaveUnconfirmed }
         return l("Briglia could not confirm whether the change was saved. The list shows what is saved now.",
@@ -348,15 +359,23 @@ struct ProviderSheetView: View {
                 .onAppear { if setupStep == .key { VMStory.vmRouterKeyMounted = true } }
                 .onDisappear { if setupStep == .key { VMStory.vmRouterKeyMounted = false } }
                 #endif
-            if !sheet.replacing, setupStep != .key || status != nil {
+            if showsOpenRouterModelPicker {
                 Picker(l("Model", "Modello"), selection: Binding(get: { sheet.model ?? status?.setupDefault?.model }, set: { send(.model($0)) })) {
                     if let model = status?.setupDefault?.model { Text(model).tag(Optional(model)) }
                     Text(l("Another model…", "Un altro modello…")).tag(Optional(ProviderSheet.otherModelTag))
                 }
                 .font(Theme.body(12)).disabled(sheet.busy || sheet.ended).padding(.top, 8)
+                #if DRIVER
+                .onAppear { if setupStep == .key { VMStory.vmRouterPickerMounted = true } }
+                .onDisappear { if setupStep == .key { VMStory.vmRouterPickerMounted = false } }
+                #endif
                 if sheet.model == ProviderSheet.otherModelTag {
                     field(l("Type the model's exact identifier as your provider lists it.", "Scrivi l'identificativo esatto del modello come lo indica il fornitore."),
                           sheet.otherModel) { .otherModel($0) }.padding(.top, 6)
+                        #if DRIVER
+                        .onAppear { if setupStep == .key { VMStory.vmRouterModelFieldMounted = true } }
+                        .onDisappear { if setupStep == .key { VMStory.vmRouterModelFieldMounted = false } }
+                        #endif
                 }
             }
             Text(sheet.status == "checking" ? l("Checking the key…", "Verifica della chiave…")
@@ -371,10 +390,9 @@ struct ProviderSheetView: View {
                     Button(l("Check again", "Controlla di nuovo")) { send(.checkSaved) }.buttonStyle(Pill()).disabled(sheet.busy).keyboardShortcut(.defaultAction)
                 } else if formEnded {
                     Button(l("Done", "Fine")) { send(.close) }.buttonStyle(Pill()).keyboardShortcut(.defaultAction)
-                } else if setupStep != .key || status != nil {
+                } else if showsOpenRouterSave {
                     Button(l("Check and save", "Verifica e salva")) { send(.saveOpenRouter) }.buttonStyle(Pill())
-                        .disabled(sheet.busy || sheet.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                  || (!sheet.replacing && (sheet.model == ProviderSheet.otherModelTag ? sheet.chosenModel == nil : (sheet.chosenModel == nil && status?.setupDefault == nil))))
+                        .disabled(!canSaveOpenRouter)
                         .keyboardShortcut(.defaultAction)
                 }
             }

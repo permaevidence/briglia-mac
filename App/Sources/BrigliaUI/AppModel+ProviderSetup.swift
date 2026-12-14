@@ -110,9 +110,7 @@ extension AppModel {
         default: return
         }
         // A server chosen here is the main provider even with a media key saved.
-        var sheet = ProviderSheet(page: page, first: true)
-        if page == .openrouter { sheet.model = status.setupDefault?.model }
-        settings.providers.sheet = sheet
+        settings.providers.sheet = ProviderSheet(page: page, first: true)
         setup = .provider(.details)
     }
 
@@ -155,7 +153,7 @@ extension AppModel {
             return providerChangeBlocked || settings.providers.status?.canAddOpenRouter != true || settings.providers.status?.openRouter != nil
         case (.server, .saveServer), (.server, .lookForModels):
             return providerChangeBlocked || settings.providers.status?.canAddServer != true
-        case (.openrouter, .openOpenRouter), (.openrouter, .key), (.openrouter, .model), (.openrouter, .otherModel),
+        case (.openrouter, .openOpenRouter), (.openrouter, .key),
              (.server, .key), (.server, .model), (.server, .otherModel), (.server, .serverName), (.server, .serverAddress),
              (.server, .quickFill), (.server, .responses), (.chatgpt, .cancelSignIn), (.chatgpt, .startAgain),
              (.chatgpt, .signInLate), (.chatgpt, .signInPaste), (.chatgpt, .sendPaste), (.chatgpt, .openFullSettings),

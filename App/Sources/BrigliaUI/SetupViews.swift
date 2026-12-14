@@ -457,6 +457,15 @@ public struct SetupView: View {
 
     // MARK: 1 · Welcome and terms
 
+    var welcomeTermsBullets: [String] {
+        [
+            l("Briglia is free and provided as is, with no warranty.", "Briglia è gratuito e fornito così com'è, senza garanzia."),
+            l("Perma Evidence SA and the developers are not responsible for what it does on your Mac or for costs at the services you connect.",
+              "Perma Evidence SA e gli sviluppatori non sono responsabili di ciò che fa sul tuo Mac né dei costi presso i servizi che colleghi."),
+            l("The source code is available to inspect.", "Il codice sorgente è disponibile per essere esaminato.")
+        ]
+    }
+
     private func welcome(_ accepted: Bool) -> some View {
         VStack(spacing: 0) {
             Mascot(size: 76)
@@ -467,12 +476,7 @@ public struct SetupView: View {
             Card(padding: 16) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(l("Terms, in short", "I termini, in breve")).font(Theme.body(12.5, weight: .semibold)).foregroundStyle(Theme.ink)
-                    bullet(l("Briglia is free and provided as is, with no warranty.", "Briglia è gratuito e fornito così com'è, senza garanzia."))
-                    bullet(l("Perma Evidence SA and the developers are not responsible for what it does on your Mac or for costs at the services you connect.",
-                             "Perma Evidence SA e gli sviluppatori non sono responsabili di ciò che fa sul tuo Mac né dei costi presso i servizi che colleghi."))
-                    bullet(l("The source code is available to inspect.", "Il codice sorgente è disponibile per essere esaminato."))
-                    bullet(l("Free for individuals. Working use on behalf of a company needs a licence.",
-                             "Gratuito per le persone. L'uso lavorativo per conto di un'azienda richiede una licenza."))
+                    ForEach(welcomeTermsBullets, id: \.self) { bullet($0) }
                     HStack { Spacer(); Button(l("Read the terms ›", "Leggi i termini ›")) { send(.openTerms) }.buttonStyle(LinkStyle()) }
                 }
             }

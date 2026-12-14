@@ -6,19 +6,23 @@ public struct MainWindowView: View {
     var face: MainFace
     var lang: Lang
     var question: Question?
+    var model: AppModel?
+    var breeSide = BreeTile.defaultSide
+    var previewFrame: CGImage?
     var perform: (Action) -> Void
     var answer: (Action?) -> Void
     var openSettings: () -> Void
 
-    public init(face: MainFace, lang: Lang, question: Question? = nil, perform: @escaping (Action) -> Void = { _ in },
+    public init(face: MainFace, lang: Lang, question: Question? = nil, model: AppModel? = nil, perform: @escaping (Action) -> Void = { _ in },
                 answer: @escaping (Action?) -> Void = { _ in }, openSettings: @escaping () -> Void = {}) {
+        self.model = model
         self.face = face; self.lang = lang; self.question = question; self.perform = perform; self.answer = answer; self.openSettings = openSettings
     }
 
     public var body: some View {
         let l = L(lang, name: face.name)
-        ZStack {
-            Theme.paper
+        let compact = face.banner != nil
+        MainWindowFit {
             VStack(spacing: 0) {
                 HStack {
                     Spacer()
@@ -30,14 +34,15 @@ public struct MainWindowView: View {
                 }
                 .padding(.horizontal, 16).padding(.top, 12)
 
-                Mascot(size: 58).padding(.top, 2)
-                Text(face.name).font(Theme.title(19)).foregroundStyle(Theme.ink).padding(.top, 8)
+                BreeTile(side: breeSide, model: model, image: previewFrame)
+                    .padding(.top, compact ? -14 : 2)
+                Text(face.name).font(Theme.title(19)).foregroundStyle(Theme.ink).padding(.top, compact ? 4 : 8)
 
                 PowerButton(look: face.button, label: face.buttonLabel) { perform(face.press) }
-                    .padding(.top, 12)
+                    .padding(.top, compact ? 4 : 12)
 
                 Text(face.title).font(Theme.title(21)).foregroundStyle(Theme.ink).multilineTextAlignment(.center)
-                    .padding(.top, 14).padding(.horizontal, 24)
+                    .padding(.top, compact ? 5 : 14).padding(.horizontal, 24)
                     .accessibilityAddTraits(.isHeader)
                 if !face.line.isEmpty || face.lineAction != nil {
                     HStack(spacing: 4) {
@@ -75,12 +80,14 @@ public struct MainWindowView: View {
                 }
                 .padding(.horizontal, 22).padding(.bottom, 22)
             }
+        }
+        .background(Theme.paper)
+        .overlay {
             if let question {
                 Theme.dim
                 QuestionSheet(question, answer: answer)
             }
         }
-        .frame(width: Theme.mainSize.width, height: Theme.mainSize.height)
     }
 
     private func row(_ title: String, _ value: String, action: @escaping () -> Void) -> some View {
@@ -95,6 +102,20 @@ public struct MainWindowView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// Keep the usual size and the rows pinned to the bottom. If translated copy,
+/// a banner and an update footer need more room, add just the measured excess.
+private struct MainWindowFit: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let base = Theme.mainSize
+        let needed = subviews[0].sizeThatFits(ProposedViewSize(width: base.width, height: nil))
+        return CGSize(width: base.width, height: max(base.height, ceil(needed.height)))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews[0].place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(bounds.size))
     }
 }
 

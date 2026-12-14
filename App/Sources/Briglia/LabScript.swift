@@ -321,7 +321,7 @@ final class LabScript {
         // A picture's name is a file name, never a path.
         guard LabPaths.plainName(name) else { return log("BAD shot name \(name)") }
         #if DRIVER
-        guard VMStory.canPhotograph(model),
+        guard VMStory.canPhotograph(model, forShot: name),
               let wanted = VMStory.windowTitle(forShot: name, pairing: model.pairingScreen) else {
             log("BAD sensitive window"); exit(67)
         }
@@ -332,6 +332,10 @@ final class LabScript {
         guard let view = windows.first?.contentView,
               let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return log("NO WINDOW for shot \(name)") }
         view.cacheDisplay(in: view.bounds, to: rep)
+        #if DRIVER
+        // Drawing can finish a pending SwiftUI layout. Check the mounted controls again before writing.
+        guard VMStory.canPhotograph(model, forShot: name) else { log("BAD shot \(name)"); exit(67) }
+        #endif
         if let png = rep.representation(using: .png, properties: [:]) {
             // Written beside it and renamed into place: a leftover link of that name is replaced, never followed.
             try? png.write(to: out.appendingPathComponent(name + ".png"), options: .atomic)

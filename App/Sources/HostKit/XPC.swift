@@ -81,6 +81,9 @@ public struct Snapshot: Codable, Equatable, Sendable {
     public var pending: Pending?
     /// Who answers `host_status` now.
     public var owner: OwnerStatus?
+    /// Driver.monotonicSeconds() at the start of this pass's host_status read.
+    /// Reading the published snapshot again leaves this timestamp unchanged.
+    public var ownerObservedAt: Double?
     /// The one that answers is the starter's own child.
     public var ownerIsOwnChild: Bool
     public var leaseHeld: Bool

@@ -40,6 +40,18 @@ final class DriverLabTests: LabCase {
         XCTAssertEqual(HostXPCCodec.decodeReply(HostXPCCodec.encode(reply))?.snapshot?.storedAt, refreshed.storedAt)
     }
 
+    func testOwnerObservationTimeBelongsToTheReadAcrossCachedReplies() throws {
+        let running = on()
+        let first = try XCTUnwrap(running.ownerObservedAt)
+        let cached = lab.driver.snapshot()
+        XCTAssertEqual(cached.pass, running.pass)
+        XCTAssertEqual(cached.ownerObservedAt, first)
+        let reply = HostReply(code: "ok", snapshot: cached)
+        XCTAssertEqual(HostXPCCodec.decodeReply(HostXPCCodec.encode(reply))?.snapshot?.ownerObservedAt, first)
+        let fresh = lab.tick()
+        XCTAssertGreaterThan(try XCTUnwrap(fresh.ownerObservedAt), first)
+    }
+
     func testOnThenOff() {
         let running = on()
         XCTAssertTrue(running.ownerIsOwnChild)

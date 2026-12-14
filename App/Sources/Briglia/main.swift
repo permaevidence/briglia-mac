@@ -32,11 +32,46 @@ if let i = arguments.firstIndex(of: "--update-verify"), arguments.count > i + 1 
 }
 #if TESTER
 // The tester build writes nothing outside the test assistant's root: no pictures to a place named here.
-if arguments.contains("--screenshots") {
-    FileHandle.standardError.write(Data("--screenshots is not part of the tester build\n".utf8))
+if let mode = arguments.first(where: { $0 == "--screenshots" || $0 == "--anim-preview" }) {
+    FileHandle.standardError.write(Data("\(mode) is not part of the tester build\n".utf8))
     exit(64)
 }
 #else
+if let i = arguments.firstIndex(of: "--anim-preview") {
+    var options = arguments.dropFirst(i + 1)
+    func usage() -> Never {
+        FileHandle.standardError.write(Data("usage: --anim-preview <out-dir> [--quick] [--size S] [--appearance light|dark|both]\n".utf8))
+        exit(64)
+    }
+    guard let path = options.popFirst(), !path.hasPrefix("--") else { usage() }
+    var side: CGFloat?
+    var appearance = Screenshots.AnimationAppearance.light
+    var quick = false
+    while let key = options.popFirst() {
+        if key == "--quick" { quick = true; continue }
+        guard let value = options.popFirst() else { usage() }
+        switch key {
+        case "--size":
+            guard let size = Double(value), size.isFinite, size > 0, size <= Theme.mainSize.width else { usage() }
+            side = CGFloat(size)
+        case "--appearance":
+            guard let mode = Screenshots.AnimationAppearance(rawValue: value) else { usage() }
+            appearance = mode
+        default: usage()
+        }
+    }
+    do {
+        try MainActor.assumeIsolated {
+            let count = try Screenshots.writeAnimation(to: URL(fileURLWithPath: path), side: side,
+                                                       appearance: appearance, quick: quick)
+            print("wrote \(count) frames at \(Screenshots.animationFPS(quick: quick)) fps")
+        }
+        exit(0)
+    } catch {
+        FileHandle.standardError.write(Data("animation preview failed: \(error)\n".utf8))
+        exit(1)
+    }
+}
 if let i = arguments.firstIndex(of: "--screenshots"), arguments.count > i + 1 {
     // Every window state as a picture, from fixed values. Nothing is contacted.
     let only = arguments.firstIndex(of: "--only").flatMap { arguments.count > $0 + 1 ? arguments[$0 + 1] : nil }

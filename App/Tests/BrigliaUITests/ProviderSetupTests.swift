@@ -1045,6 +1045,65 @@ extension ProvidersTests {
         XCTAssertFalse(m.providerChangeBlocked)
     }
 
+    func testOpenRouterModelPickerIsHiddenThroughoutSetupAndAvailableInSettings() throws {
+        let status = try XCTUnwrap(ProviderStatus.parse(Self.status()))
+        var view = ProviderSheetView(sheet: ProviderSheet(page: .openrouter, first: true), status: status,
+                                     lang: .en, name: "Bree") { _ in }
+        XCTAssertTrue(view.showsOpenRouterModelPicker, "Settings can also add the first provider")
+        for step in [SetupScreen.ProviderStep.key, .details] {
+            view.setupStep = step
+            view.sheet.model = nil
+            XCTAssertFalse(view.showsOpenRouterModelPicker)
+            view.sheet.model = ProviderSheet.otherModelTag
+            XCTAssertFalse(view.showsOpenRouterModelPicker, "The custom model field stays hidden too")
+        }
+    }
+
+    func testOpenRouterSetupHidesSaveUntilStatusIsKnownAndRequiresADefaultModel() throws {
+        var sheet = ProviderSheet(page: .openrouter, first: true)
+        sheet.key = "fixture-key"
+        sheet.model = "fixture/stale"
+        for step in [SetupScreen.ProviderStep.key, .details] {
+            var view = ProviderSheetView(sheet: sheet, status: nil, setupStep: step, lang: .en, name: "Bree") { _ in }
+            XCTAssertFalse(view.showsOpenRouterSave)
+            XCTAssertFalse(view.showsOpenRouterModelPicker)
+            view.status = try XCTUnwrap(ProviderStatus.parse(Self.status()))
+            XCTAssertTrue(view.showsOpenRouterSave)
+            XCTAssertTrue(view.canSaveOpenRouter)
+            view.status?.setupDefault = nil
+            XCTAssertTrue(view.showsOpenRouterSave)
+            XCTAssertFalse(view.canSaveOpenRouter)
+        }
+    }
+
+    func testOpenRouterSetupIgnoresModelEditsAndSendsTheCLIDefaultForProbeAndSave() throws {
+        for step in [SetupScreen.ProviderStep.key, .details] {
+            let cli = CLI()
+            cli.status["openrouter_setup_default"] = ["model": "fixture/cli-default"]
+            cli.answers["probe"] = { _ in ["ok": true] }
+            cli.answers["apply"] = { _ in ["ok": true] }
+            let m = keyPage(cli)
+            if step == .details {
+                m.setup(.skipOpenRouter)
+                m.setup(.next)
+                m.setup(.provider(.choose(.openrouter)))
+                m.setup(.provider(.key("fixture-key")))
+            }
+            XCTAssertEqual(m.setup, .provider(step))
+            m.setup(.provider(.model(ProviderSheet.otherModelTag)))
+            m.setup(.provider(.otherModel("fixture/override")))
+            XCTAssertNil(m.settings.providers.sheet?.model)
+            XCTAssertEqual(m.settings.providers.sheet?.otherModel, "")
+
+            // Even a stale selection in the shared editor must not override the CLI default.
+            m.settings.providers.sheet?.model = "fixture/stale"
+            m.setup(.provider(.saveOpenRouter))
+            XCTAssertEqual(cli.ops("probe").first?["model"] as? String, "fixture/cli-default")
+            let provider = try XCTUnwrap(cli.ops("apply").first?["provider"] as? [String: Any])
+            XCTAssertEqual(provider["model"] as? String, "fixture/cli-default")
+        }
+    }
+
     func testSetupUsesTheFirstKeyOnceAndOnlyAfterReadBack() throws {
         let cli = CLI()
         let m = savedKey(cli)

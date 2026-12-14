@@ -7,6 +7,8 @@ import HostKit
 @MainActor
 public enum VMStory {
     static var vmRouterKeyMounted = false
+    static var vmRouterPickerMounted = false
+    static var vmRouterModelFieldMounted = false
     // nil until the setup choice appears. A rendered false must fail immediately.
     static var vmRouterDefault: Bool?
 
@@ -84,7 +86,8 @@ public enum VMStory {
         } catch { return false }
     }
 
-    public static func canPhotograph(_ model: AppModel) -> Bool {
+    public static func canPhotograph(_ model: AppModel, forShot name: String) -> Bool {
+        if name == "openrouter-key", !holds("provider", "routerKeyRendered", on: model) { return false }
         let sheet = model.settings.providers.sheet
         return sheet?.key.isEmpty != false && sheet?.signIn.paste.isEmpty != false && model.telegramToken.isEmpty
     }
@@ -286,7 +289,8 @@ public enum VMStory {
             switch value {
             case "ready": return !model.providerChangeBlocked
             case "routerKeyRendered":
-                return vmRouterKeyMounted && model.needsSetup && model.setup == .provider(.key) &&
+                return vmRouterKeyMounted && !vmRouterPickerMounted && !vmRouterModelFieldMounted &&
+                    model.needsSetup && model.setup == .provider(.key) && !model.providerChangeBlocked &&
                     sheet?.page == .openrouter && sheet?.key.isEmpty == true
             case "chooserRendered":
                 return vmRouterDefault != nil && model.needsSetup && model.setup == .provider(.choose) && sheet?.page == .choose

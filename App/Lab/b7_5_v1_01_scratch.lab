@@ -16,6 +16,7 @@ setup lessAccess
 setup lessAccessConfirmed
 wait 45 setup=openrouter-key
 wait 45 provider=ready
+wait 45 provider=routerKeyRendered
 shot openrouter-key
 vm routerFile /Users/bri/vmapp/private/router
 vm routerSave

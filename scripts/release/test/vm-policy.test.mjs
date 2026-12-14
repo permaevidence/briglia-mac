@@ -170,7 +170,8 @@ test("release refuses standalone VM conditions while allowing shared production 
 });
 
 test("release refuses VM driver names independently in resources and symbols", () => {
-  for (const type of ["VMStory", "VMRun", "vmRecoveryNoticeIsClean", "vmSetupTrace", "vmRouterKeyMounted", "vmRouterDefault", "localActive"]) {
+  for (const type of ["VMStory", "VMRun", "vmRecoveryNoticeIsClean", "vmSetupTrace", "vmRouterKeyMounted",
+    "vmRouterPickerMounted", "vmRouterModelFieldMounted", "vmRouterDefault", "localActive"]) {
     scratch(dir => {
       const check = fixture(dir, "release");
       check("Contents/Resources/en.lproj/nested/fixture.bin", Buffer.from(type), 1, '"' + type + '"');

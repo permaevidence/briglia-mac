@@ -371,6 +371,9 @@ func hostStatus(ref: Any?) -> [String: Any] {
             "assistants": ["registry": flag("registry"), "supervisor": t["supervisor"] ?? false] as [String: Any],
             "display": display(), "email": email(), "landing": t["landing"] ?? "available"]
     status["capabilities"] = t["capabilities"]
+    // Change these in fake.json between polls, independently of task_active.
+    status["activity"] = t["activity"]
+    status["image"] = t["image"] ?? 1
     return status
 }
 

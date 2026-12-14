@@ -74,6 +74,29 @@ public enum Landing: String, Codable, Equatable, Sendable {
     case notAllowed = "not_allowed"
 }
 
+/// Visible turns in just one CLI process image. A bad block must not lose the rest of the status.
+public struct OwnerActivity: Codable, Equatable, Sendable {
+    public enum State: String, Codable, Sendable { case idle, working }
+    public let state: State
+    public let since: Int
+    public let turnsStarted: Int
+    public let turnsFinished: Int
+
+    static func count(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              !["f", "d"].contains(String(cString: number.objCType)),
+              let n = number as? Int, n >= 0 else { return nil }
+        return n
+    }
+
+    static func decode(_ value: Any?) -> Self? {
+        guard let o = value as? [String: Any], let raw = o["state"] as? String, let state = State(rawValue: raw),
+              let since = count(o["since"]), let started = count(o["turns_started"]), let finished = count(o["turns_finished"]),
+              started - finished == (state == .working ? 1 : 0) else { return nil }
+        return Self(state: state, since: since, turnsStarted: started, turnsFinished: finished)
+    }
+}
+
 /// The reply to `host_status` (design §4.2).
 public struct OwnerStatus: Codable, Equatable, Sendable {
     public var instanceID: String
@@ -85,6 +108,8 @@ public struct OwnerStatus: Codable, Equatable, Sendable {
     public var version: String
     public var mode: String
     public var taskActive: Bool
+    public var image: Int?
+    public var activity: OwnerActivity?
     public var admissionOpen: Bool
     /// nil: the owner answered `not_known` (it could not read its store). Never "no" or "none".
     public var telegram: Bool?
@@ -117,6 +142,7 @@ public struct OwnerStatus: Codable, Equatable, Sendable {
             instanceID: instance, pid: Int32(pid), startTime: start, ownerKind: kind, tty: Tri.bool(owner["tty"]) ?? false,
             hostAPI: Tri.int(o["host_api"]) ?? 0, version: o["version"] as? String ?? "", mode: o["mode"] as? String ?? "full",
             taskActive: Tri.bool((o["task"] as? [String: Any])?["active"]) ?? false,
+            image: OwnerActivity.count(o["image"]), activity: OwnerActivity.decode(o["activity"]),
             admissionOpen: (o["admission"] as? String ?? "open") == "open",
             telegram: Tri.bool(channels["telegram"]), phonesPaired: Tri.int(channels["phones_paired"]),
             phoneSwitchSaved: Tri.bool(channels["phone_switch_saved"]),

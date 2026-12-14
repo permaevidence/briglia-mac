@@ -20,8 +20,9 @@ final class VMStoryTests: XCTestCase {
             XCTAssertTrue(lines.contains { $0.hasPrefix("shot ") }, file.lastPathComponent)
             if file.lastPathComponent == "b7_5_v1_01_scratch.lab" {
                 let permissions = try XCTUnwrap(lines.firstIndex(of: "setup lessAccessConfirmed"))
-                XCTAssertEqual(Array(lines[permissions...].prefix(10)), [
-                    "setup lessAccessConfirmed", "wait 45 setup=openrouter-key", "wait 45 provider=ready", "shot openrouter-key",
+                XCTAssertEqual(Array(lines[permissions...].prefix(11)), [
+                    "setup lessAccessConfirmed", "wait 45 setup=openrouter-key", "wait 45 provider=ready",
+                    "wait 45 provider=routerKeyRendered", "shot openrouter-key",
                     "vm routerFile /Users/bri/vmapp/private/router", "vm routerSave", "wait 150 setup=provider-choice",
                     "shot provider-choice", "vm openrouter", "wait 45 setup=email",
                 ])
@@ -136,24 +137,47 @@ final class VMStoryTests: XCTestCase {
         }
     }
 
-    func testV8RequiresMountedKeyFieldAndChooserEvenWithReadySheets() throws {
+    func testRouterKeyPhotographRequiresOnlyTheMountedKeyField() throws {
         VMStory.vmRouterKeyMounted = false
-        VMStory.vmRouterDefault = nil
+        VMStory.vmRouterPickerMounted = false
+        VMStory.vmRouterModelFieldMounted = false
         defer {
             VMStory.vmRouterKeyMounted = false
-            VMStory.vmRouterDefault = nil
+            VMStory.vmRouterPickerMounted = false
+            VMStory.vmRouterModelFieldMounted = false
         }
         let model = AppModel(outside: AppOutside())
-        func rendered(_ value: String) -> Bool { VMStory.holds("provider", value, on: model) }
-
         model.setup = .provider(.key)
         model.settings.providers.status = ProviderStatus.parse(ProvidersTests.status())
         model.settings.providers.sheet = ProviderSheet(page: .openrouter, first: true)
-        XCTAssertTrue(VMStory.holds("provider", "ready", on: model))
-        XCTAssertFalse(rendered("routerKeyRendered"))
-        _ = try returnEvents(on: model.setup, providers: model.settings.providers) {
-            XCTAssertTrue(rendered("routerKeyRendered"))
+        func check(_ expected: Bool, line: UInt = #line) {
+            XCTAssertEqual(VMStory.holds("provider", "routerKeyRendered", on: model), expected, line: line)
+            XCTAssertEqual(VMStory.canPhotograph(model, forShot: "openrouter-key"), expected, line: line)
         }
+        XCTAssertTrue(VMStory.holds("provider", "ready", on: model))
+        check(false)
+        _ = try returnEvents(on: model.setup, providers: model.settings.providers) {
+            XCTAssertTrue(VMStory.vmRouterKeyMounted)
+            check(true)
+
+            // Same mounted key and ready sheet, but either model control invalidates the shot.
+            VMStory.vmRouterPickerMounted = true
+            check(false)
+            VMStory.vmRouterPickerMounted = false
+            VMStory.vmRouterModelFieldMounted = true
+            check(false)
+            VMStory.vmRouterModelFieldMounted = false
+            check(true)
+            model.provider(.key("fixture"))
+            check(false)
+        }
+    }
+
+    func testV8RequiresMountedChooserEvenWithReadySheet() throws {
+        VMStory.vmRouterDefault = nil
+        defer { VMStory.vmRouterDefault = nil }
+        let model = AppModel(outside: AppOutside())
+        func rendered(_ value: String) -> Bool { VMStory.holds("provider", value, on: model) }
 
         // After the first save OpenRouter is already active, even before the chooser appears.
         model.setup = .provider(.choose)
@@ -248,9 +272,9 @@ final class VMStoryTests: XCTestCase {
         XCTAssertEqual(model.settings.providers.sheet?.serverAddress, "http://127.0.0.1:47393/v1")
         XCTAssertFalse(VMStory.perform("vm chatgpt", on: model))
         model.provider(.key(UUID().uuidString))
-        XCTAssertFalse(VMStory.canPhotograph(model))
+        XCTAssertFalse(VMStory.canPhotograph(model, forShot: "settings-provider"))
         XCTAssertTrue(VMStory.perform("vm providerClose", on: model))
-        XCTAssertTrue(VMStory.canPhotograph(model))
+        XCTAssertTrue(VMStory.canPhotograph(model, forShot: "settings-provider"))
         XCTAssertEqual(VMStory.pairingState(.iphonePaired(name: "Sim")), "paired")
         XCTAssertEqual(VMStory.pairingState(.telegram(.candidate(bot: nil, name: "Guest"))), "candidate")
     }

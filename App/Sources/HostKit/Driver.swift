@@ -274,6 +274,7 @@ public final class Driver: @unchecked Sendable {
         var records: Records
         var obs: Observations
         var owner: OwnerStatus?
+        var ownerObservedAt: Double?
         var stored: Discovered?
         var storedAt: Date?
     }
@@ -308,6 +309,7 @@ public final class Driver: @unchecked Sendable {
             obs.acknowledgedInTime = acknowledgedInTime(pending.id, at: pending.at) == true
         }
         let ownAlive = records.launch.value?.phase == .running && obs.recorded?.isAlive == true
+        let ownerObservedAt = Driver.monotonicSeconds()
         let owner = hostStatus(root)
         obs.answering = owner?.core
         // A pairing start with its child ready needs the child's phone ids (the baseline, then a new phone): read
@@ -355,7 +357,8 @@ public final class Driver: @unchecked Sendable {
         }
         let storedAt = stored == nil ? nil : discovered?.at
         afterLook?()
-        return Seen(pass: pass, records: records, obs: obs, owner: owner, stored: stored, storedAt: storedAt)
+        return Seen(pass: pass, records: records, obs: obs, owner: owner, ownerObservedAt: ownerObservedAt,
+                    stored: stored, storedAt: storedAt)
     }
 
     func makeFresh(_ adoption: Adoption?) -> Fresh {
@@ -460,6 +463,7 @@ public final class Driver: @unchecked Sendable {
                               acknowledged: p.acknowledged == true, baselineTaken: p.phoneBaseline != nil)
         }
         s.owner = seen.owner
+        s.ownerObservedAt = seen.ownerObservedAt
         s.leaseHeld = seen.obs.leaseHeld
         s.leaseLabel = seen.obs.leaseLabel
         s.stored = seen.stored

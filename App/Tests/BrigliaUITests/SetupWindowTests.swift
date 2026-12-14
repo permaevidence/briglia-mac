@@ -4,6 +4,23 @@ import XCTest
 @testable import BrigliaUI
 
 final class SetupWindowTests: XCTestCase {
+    @MainActor
+    func testWelcomeShowsOnlyThreeTermsBulletsInEnglishAndItalian() {
+        let screen = SetupScreen.welcome(accepted: false)
+        let en = SetupView(screen: screen, step: 0, steps: 5, lang: .en)
+        let it = SetupView(screen: screen, step: 0, steps: 5, lang: .it)
+        XCTAssertEqual(en.welcomeTermsBullets, [
+            "Briglia is free and provided as is, with no warranty.",
+            "Perma Evidence SA and the developers are not responsible for what it does on your Mac or for costs at the services you connect.",
+            "The source code is available to inspect."
+        ])
+        XCTAssertEqual(it.welcomeTermsBullets, [
+            "Briglia è gratuito e fornito così com'è, senza garanzia.",
+            "Perma Evidence SA e gli sviluppatori non sono responsabili di ciò che fa sul tuo Mac né dei costi presso i servizi che colleghi.",
+            "Il codice sorgente è disponibile per essere esaminato."
+        ])
+    }
+
     func testCenterInTheVisibleAreaWithTheDockOnAnySide() {
         let size = CGSize(width: 560, height: 668)
         for visible in [

@@ -205,6 +205,7 @@ public struct QuestionSheet: View {
         .frame(width: 316)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.surface))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.line, lineWidth: 1))
+        .compositingGroup()
         .shadow(color: .black.opacity(0.25), radius: 24, y: 10)
     }
 }

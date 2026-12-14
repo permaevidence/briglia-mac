@@ -199,12 +199,16 @@ test("testThePromotionRefusesAnUnreviewedShaAPathOffTheListOrRedCI", async t => 
   }
   for (const path of ["scripts/hostkit_break_test.py", "scripts/startercore_break_test.py", "authority/tools/break-test.mjs",
     "scripts/release/test/planted-bug.mjs", "scripts/release/test/apple.test.mjs", "scripts/release/node-version",
-    "scripts/vm/README.md"]) {
+    "scripts/vm/README.md", "scripts/encode_bree_anim.sh", "App/Resources/bree-still.png",
+    "scripts/matte_bree_dark.py", "App/Resources/bree-still-dark.png", "App/Resources/bree-start-dark.mp4",
+    "App/Resources/bree-typing-dark.mp4", "App/Resources/bree-return-dark.mp4",
+    "App/Resources/bree-start.mp4", "App/Resources/bree-typing.mp4", "App/Resources/bree-return.mp4"]) {
     assert.deepEqual(await verify({ path }), plan(sha, tag));
   }
   for (const path of ["docs/private.md", ".claude/services.env", "AGENTS.md", "App/Tests/AGENTS.md",
     "App/Sources/node_modules/file.swift", "scripts/other.py", ".github/workflows/other.yml",
-    "scripts/vm/test-release-key.private.json", "scripts/vm/key.json"]) {
+    "scripts/vm/test-release-key.private.json", "scripts/vm/key.json", "App/Resources/bree-other.mp4",
+    "App/Resources/bree-other-dark.mp4", "App/Resources/bree-start-dark-dark.mp4"]) {
     assert(!allowed(path));
     await assert.rejects(verify({ path }), /off-list/);
   }

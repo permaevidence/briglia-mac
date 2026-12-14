@@ -512,9 +512,16 @@ extension AppModel {
         guard let sheet = settings.providers.sheet, !sheet.busy, sheet.pendingRequest == nil, !sheet.ended else { return }
         let key = sheet.key.trimmingCharacters(in: .whitespacesAndNewlines)
         let current = settings.providers.status?.rows.first { $0.id == "openrouter" }
-        // "Another model…" with nothing typed is no model.
-        if !sheet.replacing, sheet.model == ProviderSheet.otherModelTag, sheet.chosenModel == nil { return }
-        let model = sheet.replacing ? current?.model : (sheet.chosenModel ?? settings.providers.status?.setupDefault?.model)
+        let model: String?
+        if inProviderSetup {
+            model = settings.providers.status?.setupDefault?.model
+        } else if sheet.replacing {
+            model = current?.model
+        } else {
+            // "Another model…" with nothing typed is no model.
+            if sheet.model == ProviderSheet.otherModelTag, sheet.chosenModel == nil { return }
+            model = sheet.chosenModel ?? settings.providers.status?.setupDefault?.model
+        }
         guard !key.isEmpty, let model else { return }
         // Replacing the key keeps everything else as the CLI reports it; without those values known, it is not done here.
         if sheet.replacing, current?.textOnly == nil { return updateSheet { $0.status = "full_settings" } }
