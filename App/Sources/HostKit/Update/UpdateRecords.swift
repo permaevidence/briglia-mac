@@ -45,6 +45,21 @@ public struct UpdateRecords: Codable, Equatable, Sendable {
     /// the history above: one that cannot be read is dropped, never a reason to refuse the records.
     public var notice: UpdateNotice?
 
+    public struct EngineNotice: Codable, Equatable, Sendable {
+        public let id: String
+        public let version: String
+        public let security: OwnerUpdates.Security
+        public let firstSeen: Int
+    }
+    public var engineNotices: [EngineNotice] = []
+
+    mutating func record(_ notices: [OwnerUpdates.Notice], at now: Int) {
+        for notice in notices.suffix(32) where !engineNotices.contains(where: { $0.id == notice.id }) {
+            engineNotices.append(.init(id: notice.id, version: notice.version, security: notice.security, firstSeen: now))
+        }
+        engineNotices = Array(engineNotices.suffix(32))
+    }
+
     public init() {}
 
     /// The first fields are required (missing or null: the copy does not decode). Fields added later will be read with
@@ -56,6 +71,7 @@ public struct UpdateRecords: Codable, Equatable, Sendable {
         retiredKeys = try c.decode([RetiredKey].self, forKey: .retiredKeys)
         releaseFloor = try c.decode(Int.self, forKey: .releaseFloor)
         checkSerial = try c.decodeIfPresent(Int.self, forKey: .checkSerial) ?? 0
+        engineNotices = try c.decodeIfPresent([EngineNotice].self, forKey: .engineNotices) ?? []
         notice = (try? c.decodeIfPresent(UpdateNotice.self, forKey: .notice)) ?? nil
     }
 
@@ -78,6 +94,9 @@ public struct UpdateRecords: Codable, Equatable, Sendable {
         for entry in other.retiredKeys where seen.insert(entry).inserted { r.retiredKeys.append(entry) }
         r.releaseFloor = max(r.releaseFloor, other.releaseFloor)
         r.checkSerial = max(r.checkSerial, other.checkSerial)
+        // The primary is written first. A torn write may leave older entries only in the backup.
+        let ids = Set(engineNotices.map(\.id))
+        r.engineNotices = Array((other.engineNotices.filter { !ids.contains($0.id) } + engineNotices).suffix(32))
         r.notice = UpdateNotice.later(of: r.notice, other.notice)
         return r
     }

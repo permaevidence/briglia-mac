@@ -85,6 +85,8 @@ struct AppOutside {
     var workspace: ((Opening) -> Bool)?
     /// An accepted application opening can still fail, or never answer. By default the stand-in answers at once.
     var applicationReply: ((@escaping (Bool) -> Void) -> Void)?
+    /// Launch arguments delivered to a stand-in replacement on successful startup.
+    var successor: (([String]) -> Void)?
     /// Makes this model refuse every opening, as a lab build does. It can only add the refusal:
     /// a lab build refuses whatever this says.
     var lab = false
@@ -223,6 +225,9 @@ struct AppUpdates: Sendable {
         UpdateCheckReport(outcome: .couldNotCheck(.records), clockBehind: false)
     }
     var swap: @Sendable (StagedUpdate, UpdateLockHold) -> UpdateSwapper.Result = { _, _ in .failed("none") }
+    var swapStep: @Sendable (StagedUpdate, UpdateLockHold, OwnerUpdates.Wanted, String, Double) -> UpdateSwapper.Result =
+        { _, _, _, _, _ in .failed("none") }
+    var stillInstalled: @Sendable () -> Bool = { true }
     var placement: (@Sendable (PlacementRequest) async -> PlacementResult)?
     var windowPass: @Sendable (UpdateStarter) async -> UpdateSwitchResult = { _ in .done }
 
@@ -257,6 +262,17 @@ struct AppUpdates: Sendable {
             let policy = parts.made.checker.policy
             let swapper = UpdateSwapper(paths: paths, policy: policy, proofs: .system())
             return swapper.swap(staged, installed: installed, runningVersion: policy.buildVersion, runningSequence: policy.buildSequence, holding: hold)
+        }
+        let executable = Bundle.main.executablePath
+        u.stillInstalled = {
+            guard let executable else { return false }
+            return Proc.executable(of: getpid()) == executable && FileManager.default.fileExists(atPath: executable)
+        }
+        let monotonic = u.monotonic
+        u.swapStep = { staged, hold, step, txn, deadline in
+            let swapper = UpdateSwapper(paths: paths, policy: parts.made.checker.policy, proofs: .system())
+            return swapper.swap(staged, installed: installed, holding: hold, step: step, txn: txn,
+                                beforeDeadline: { monotonic() <= deadline })
         }
         u.windowPass = { starter in
             let swapper = UpdateSwapper(paths: paths, policy: parts.made.checker.policy, proofs: .system())
@@ -346,6 +362,10 @@ actor UpdateDesk {
         let report = await updates.check(bound)
         let notice = UpdateNotice(report, serial: serial)
         let published = updates.publish(notice)
+        // Publication can retain a previous id for the same signed manifest.
+        if case .published(let view) = published, let stored = view.notice {
+            return Check(stamp: next(), notice: stored, published: published, offer: report.offer)
+        }
         return Check(stamp: next(), notice: notice, published: published, offer: report.offer)
     }
 
@@ -407,9 +427,19 @@ struct ProviderEvidence {
 
 @MainActor
 public final class AppModel: ObservableObject {
-    @Published public var snapshot: Snapshot?
+    @Published public var snapshot: Snapshot? {
+        didSet {
+            if oldValue?.adoption != snapshot?.adoption {
+                routeAdoptionGeneration += 1
+                settings.providers.routeStatusCurrent = false
+                if routeSession != nil { routeSession?.invalidated = true }
+            }
+        }
+    }
     @Published public var background: BackgroundItem = .unknown
-    @Published public var question: Question?
+    @Published public var question: Question? {
+        didSet { if question != nil { routeSession = nil } }
+    }
     @Published public var lang: Lang
     @Published public var onboarding: Onboarding
     @Published public var setup: SetupScreen = .welcome(accepted: false)
@@ -419,14 +449,137 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var updateNotice: UpdateNotice?
     /// A plain update check of the window's is under way.
     @Published public private(set) var updateChecking = false
+    @Published private(set) var updateAnswer: UpdateAnswer?
+    @Published private var cancellingUpdate = false
+    private var supersededShown: String?
+    private var updateReplyPass: (starter: String, pass: Int)?
+    // Admission ids are chosen by the starter. Until an active id appears,
+    // distinguish a new settlement from one already visible at the click.
+    private struct UpdateOperation {
+        let installation: Snapshot.AdoptionFacts?
+        let generation: Int?
+        let cancelID: String?
+        let previousSettlement: String?
+
+        init(_ snapshot: Snapshot?, cancelID: String? = nil) {
+            installation = snapshot?.adoption
+            generation = snapshot?.updates?.generation
+            self.cancelID = cancelID
+            previousSettlement = snapshot?.settledUpdate?.id
+        }
+
+        func superseded(by new: Snapshot) -> Bool {
+            guard let updates = new.updates, let epoch = updates.generation else { return false }
+            guard installation?.sameInstallation(as: new.adoption) == true, epoch == generation else { return true }
+            guard updates.activeUnreadable != true else { return false }
+            if updates.active != nil { return true }
+            if cancelID != nil && updates.explicitlyIdle == true { return true }
+            guard updates.explicitlyIdle == true, let settled = new.settledUpdate else { return false }
+            return settled.id != previousSettlement
+        }
+    }
+    private var updateOperation: UpdateOperation?
+    private var explicitAppCheckFailed = false
+    private var explicitAppCheckSerial: Int?
+    private struct EngineCheckBoundary: Codable, Equatable, Sendable {
+        let executable, dataRoot, instance: String
+        let pid: Int32
+        let start: Int
+        let image: Int?
+        var checkedAt: Int
+
+        init?(_ s: Snapshot?) {
+            guard let a = s?.adoption, let owner = s?.owner else { return nil }
+            executable = a.executable
+            dataRoot = a.dataRoot
+            instance = owner.instanceID
+            pid = owner.pid
+            start = owner.startTime
+            image = owner.image
+            checkedAt = owner.updates?.cli?.checkedAt ?? -1
+        }
+
+        func matches(_ s: Snapshot?) -> Bool {
+            guard var other = Self(s) else { return false }
+            other.checkedAt = checkedAt
+            return self == other
+        }
+    }
+    private var failedEngineCheck: EngineCheckBoundary?
+    private var engineCheckUnreadable = false
+    private var engineCheckNeedsSave = false
+    private var engineCheckFile: URL { onboardingFile.appendingPathExtension("engine-check") }
+
+    private func saveEngineCheck(_ failure: EngineCheckBoundary) {
+        failedEngineCheck = failure
+        engineCheckNeedsSave = !JSONFile.write(failure, to: engineCheckFile)
+            || JSONFile.read(EngineCheckBoundary.self, at: engineCheckFile) != .value(failure)
+        if !engineCheckNeedsSave { engineCheckUnreadable = false }
+    }
+
+    private func observeEngineCheck(_ s: Snapshot?) {
+        if engineCheckNeedsSave, let failedEngineCheck {
+            saveEngineCheck(failedEngineCheck)
+        } else if engineCheckUnreadable {
+            let record = JSONFile.read(EngineCheckBoundary.self, at: engineCheckFile)
+            failedEngineCheck = record.value
+            engineCheckUnreadable = record.isNotKnown
+        }
+        guard let failed = failedEngineCheck, failed.matches(s),
+              s?.failedEngineCheck == nil, s?.engineCheckUnreadable != true,
+              UpdateRoute(s, enabled: background == .enabled).asksEngine,
+              let cli = s?.updates?.cli, cli.check == .ok, cli.latestUnreadable != true,
+              cli.eligible != nil, cli.eligible != true || cli.latest != nil,
+              let checked = cli.checkedAt, checked > failed.checkedAt else { return }
+        if JSONFile.remove(engineCheckFile) {
+            failedEngineCheck = nil
+            engineCheckNeedsSave = false
+        }
+    }
+
+    var updateSelection: UpdateSelection { selection(for: updateOffered()?.digest) }
+
+    private func selection(for digest: String?) -> UpdateSelection {
+        UpdateSelection(snapshot: snapshot, enabled: background == .enabled, offerID: digest == nil ? nil : updateNotice?.offerID)
+    }
+
+    private var updateMessage: String? {
+        let selection = updateSelection
+        let saved = snapshot?.engineSubmissionID != nil
+        guard selection.offerID != nil || saved || updateAnswer != nil || selection.route == .legacy || selection.route == .terminal
+        else { return nil }
+        if updateAnswer == .upToDate {
+            return updateCheckFailed || settingsUpdate?.kind == .couldNotCheck ? l.checkFailed : nil
+        }
+        return l.updateMessage(updateAnswer, route: selection.route, saved: saved)
+    }
     /// An [Update] is under way, from its first bound check through the exchange.
     @Published public private(set) var updateInstalling = false
+    /// Drives the main window even if the app was running only in the menu bar.
+    @Published public private(set) var updatingStep: OwnerUpdates.Wanted?
+    private var presentUpdateWindow: (() -> Void)?
+
+    private static let showAfterUpdate = "--show-update-window"
+
+    public func connectUpdateWindow(arguments: [String] = CommandLine.arguments,
+                                    open: @escaping (String) -> Void, activate: @escaping () -> Void) {
+        presentUpdateWindow = {
+            open("main")
+            activate()
+        }
+        if updatingStep != nil || arguments.contains(Self.showAfterUpdate) { presentUpdateWindow?() }
+    }
+
+    private(set) var stepInFlight = false
+    private var stepWork: StepWork?
+    private var finishedStep: OwnerUpdates.Wanted?
+    private var pendingClaim: OwnerUpdates.Wanted?
     @Published private var switchingUpdate = false
     private var switchInFlight = false
     private var nextSwitchPass = Date.distantPast
     private var switchBackground: BackgroundItem?
     private var updateDamaged = false
-    private enum InstalledCopy: Equatable { case updated, restored, placed(URL) }
+    private enum InstalledCopy: Equatable { case updated, updatedStep, restored, placed(URL) }
     @Published public private(set) var placing = false
     @Published public private(set) var placement: PlacementResult?
     private var placementStarted = false
@@ -499,7 +652,7 @@ public final class AppModel: ObservableObject {
     private var viewSince = Date()
     private var lastView = ""
     private var probe: AccessProbe.Report?
-    @Published private var mainWindowVisible = false
+    @Published private(set) var mainWindowVisible = false
     private var returningFromAccess = false
     private var accessReturnQueued = false
     private var accessCheckWanted = false
@@ -598,6 +751,9 @@ public final class AppModel: ObservableObject {
         supportFolder = support
         let paths = HostPaths(support: support.appendingPathComponent("host"))
         onboardingFile = outside.onboardingFile ?? paths.onboarding
+        let failure = JSONFile.read(EngineCheckBoundary.self, at: onboardingFile.appendingPathExtension("engine-check"))
+        failedEngineCheck = failure.value
+        engineCheckUnreadable = failure.isNotKnown
         let stored = JSONFile.read(Onboarding.self, at: onboardingFile).value ?? Onboarding()
         onboarding = stored
         lang = stored.language.flatMap(Lang.init(rawValue:)) ?? Lang.preferred
@@ -636,12 +792,12 @@ public final class AppModel: ObservableObject {
     public var showsLeave: Bool { leave != nil || leaveNotKnown }
 
     public var face: MainFace {
-        WindowModel.face(WindowInput(snapshot: snapshotWithConfirmedAccess, background: background, sameViewFor: Int(Date().timeIntervalSince(viewSince)),
-                                     documents: documentsShown, fullAccess: fullAccess,
-                                     registrationExpected: onboarding.setupCompleted && leave == nil && !leaveNotKnown,
-                                     leave: leaveFace, pairingWindowOpen: pairingFlow != nil,
-                                     updateVersion: updateOffered()?.version, installing: installing,
-                                     toolsNotMarked: toolsSetup == "marker_failed"), lang: lang)
+        var input = WindowInput(snapshot: snapshotWithConfirmedAccess, background: background, sameViewFor: Int(Date().timeIntervalSince(viewSince)),
+                                documents: documentsShown, fullAccess: fullAccess,
+                                registrationExpected: onboarding.setupCompleted && leave == nil && !leaveNotKnown,
+                                leave: leaveFace, pairingWindowOpen: pairingFlow != nil, toolsNotMarked: toolsSetup == "marker_failed")
+        input.update = unifiedUpdate
+        return WindowModel.face(input, lang: lang)
     }
 
     /// Full access, as the last access probe found it: it covers the Documents folder.
@@ -788,18 +944,140 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    /// The window's last check could not begin, or its result could not be saved: Settings says the check failed.
+    private var updateRoute: UpdateRoute { UpdateRoute(snapshot, enabled: background == .enabled) }
+
+    private var engineBehind: Bool {
+        guard updateRoute.asksEngine, let cli = snapshot?.updates?.cli, cli.eligible == true,
+              let latest = cli.latest else { return false }
+        return snapshot?.owner?.sequence.map { latest.sequence > $0 } ?? true
+    }
+
+    /// Covers a normal engine offer as well as a refused submission,
+    /// an excluded join and a retry with a current engine selection.
+    private var engineOnlyAction: Bool {
+        guard let button = unifiedUpdate.row(l)?.button, !button.disabled,
+              case .install(nil, let selection) = button.command else { return false }
+        return selection.route.asksEngine && selection.request != nil
+    }
+
+    private var unifiedUpdate: UnifiedUpdate {
+        let offer = updateOffered()
+        let selection = selection(for: offer?.digest)
+        let updates = selection.route.asksEngine ? snapshot?.updates : nil
+        let intent = updates?.active ?? (updates?.explicitlyIdle == true ? snapshot?.settledUpdate : nil)
+        let dispatched = updates.map { u in
+            if u.appStepWanted?.current(in: u) == true { return true }
+            guard let step = snapshot?.appStepInProgress, let active = u.active, active.id == step.id else { return false }
+            return active.steps.contains { $0.kind == .app && $0.state == .wanted && $0.stepGen == step.stepGen }
+        } ?? false
+        let unknown = selection.route.asksEngine && (updates?.generation == nil || updates?.activeUnreadable == true)
+        let current = selection.route == .unified && updates?.explicitlyIdle == true &&
+            (updates?.cli?.latest == nil || snapshot?.owner?.sequence != nil) &&
+            snapshot?.settledUpdate != nil && updateAnswer == nil && updateUpToDate
+        return UnifiedUpdate(selection: selection, digest: offer?.digest,
+                             engineOffered: engineBehind, security: updates?.cli?.latest?.security,
+                             intent: intent, unreadable: unknown,
+                             answer: updateAnswer, saved: snapshot?.engineSubmissionID != nil,
+                             installing: installing, appStep: updatingStep != nil || dispatched,
+                             busy: cancellingUpdate || updateChecking || installing || stepInFlight || reopening || showsLeave,
+                             damaged: updateDamaged, checkFailed: updateCheckFailed || settingsUpdate?.kind == .couldNotCheck,
+                             checkNowFailed: checkNowFailed,
+                             checksCurrent: current,
+                             now: Int(now().timeIntervalSince1970),
+                             changedAlreadyShown: supersededShown != nil && supersededShown == intent?.id)
+    }
+
+    // The request can return a newer intent alongside the last published
+    // (pre-request) snapshot. A repeat of that pass carries no new evidence.
+    private func recordUpdateReply(_ reply: HostReply?) {
+        guard let answer = reply?.update else { return }
+        switch answer {
+        case .accepted, .cancelled: break
+        default: return
+        }
+        let baseline = reply?.snapshot ?? snapshot
+        if let starter = baseline?.starter, let pass = baseline?.pass {
+            if let current = snapshot, let id = current.starter,
+               id != starter || (current.pass ?? 0) > pass { return }
+            updateReplyPass = (starter, pass)
+        }
+        updateAnswer = answer
+    }
+
+    private func observeUpdate(_ new: Snapshot?) {
+        guard let new, new.observed == true else { return }
+        if let boundary = updateReplyPass {
+            guard let starter = new.starter, let pass = new.pass,
+                  starter != boundary.starter || pass > boundary.pass else { return }
+            updateReplyPass = nil
+        }
+        if let id = new.starter, id == snapshot?.starter, let pass = new.pass, pass == snapshot?.pass { return }
+        let previous = snapshot?.updates?.active ?? snapshot?.settledUpdate
+        let sameGeneration = updateRoute.asksEngine && UpdateRoute(new, enabled: background == .enabled).asksEngine &&
+            new.updates?.generation != nil && new.updates?.generation == snapshot?.updates?.generation &&
+            new.adoption?.sameInstallation(as: snapshot?.adoption) == true
+        let changed = previous?.outcome == .superseded || (previous?.outcome != nil &&
+            previous?.steps.contains(where: { $0.state == .superseded || $0.outcome == .superseded }) == true)
+        supersededShown = sameGeneration && changed ? previous?.id : nil
+
+        // A poll may also beat the transport timeout. Retire the operation
+        // now so a late missing reply cannot reinstate its failure.
+        if UpdateRoute(new, enabled: background == .enabled).asksEngine,
+           updateOperation?.superseded(by: new) == true {
+            updateOperation = nil
+            if updateAnswer == .failed { updateAnswer = nil }
+        }
+
+        // A reply bridges the gap to the next owner observation. It must not
+        // mask later progress, a cancellation or a fresh offer.
+        switch updateAnswer {
+        case .offerChanged?, .staleGeneration?, .cancelled?, .accepted?: updateAnswer = nil
+        case .notSaved? where new.owner != nil && !installing: updateAnswer = nil
+        case .failed? where new.engineSubmissionRefused == true: updateAnswer = nil
+        default: break
+        }
+    }
+
+    // Keep an explicit failure ahead of offers without treating incomplete
+    // passive engine data as a failed Check now.
+    private var checkNowFailed: Bool {
+        if updateNoTicket { return true }
+        if let serial = explicitAppCheckSerial {
+            if case .result(let notice)? = updateUnsaved, notice.serial == serial { return true }
+            if let notice = settingsUpdate, notice.serial == serial, notice.kind == .couldNotCheck { return true }
+        }
+        guard updateRoute.asksEngine else { return false }
+        return explicitAppCheckFailed || snapshot?.failedEngineCheck != nil || failedEngineCheck?.matches(snapshot) == true
+    }
+
     private var updateCheckFailed: Bool {
         if updateNoTicket { return true }
         if case .result? = updateUnsaved { return true }
+        let route = updateRoute
+        let blocked = engineCheckUnreadable || snapshot?.engineCheckUnreadable == true || snapshot?.failedEngineCheck != nil
+        if route == .unavailable { return blocked || explicitAppCheckFailed || failedEngineCheck != nil }
+        guard route.asksEngine else { return false }
+        guard !blocked, !explicitAppCheckFailed, failedEngineCheck?.matches(snapshot) != true,
+              let cli = snapshot?.updates?.cli, cli.check == .ok,
+              cli.checkedAt != nil, cli.eligible != nil, cli.latestUnreadable != true,
+              cli.eligible != true || cli.latest != nil else { return true }
         return false
     }
 
-    /// The release offered now, the same for the footer, the notice's question and Settings: the stored notice's while
+    private var updateUpToDate: Bool {
+        guard updateNoted, let first = updateLaunchSerial, updateUnsaved == nil, !installing, !reopening,
+              !updateDamaged, !updateChecking, !updateCheckFailed, updateRoute != .unavailable, !engineBehind,
+              !updateRoute.asksEngine || !UnifiedUpdate.needsNewerHost(snapshot?.updates, sequence: snapshot?.owner?.sequence),
+              snapshot?.updates?.active == nil, snapshot?.updates?.activeUnreadable != true,
+              let current = updateView?.current, current.serial >= first, current == settingsUpdate else { return false }
+        return current.kind == .upToDate || current.kind == .waiting
+    }
+
+    /// The release offered now, the same for the row and Settings: the stored notice's while
     /// it is current (no check that began after it is still to publish, and none of the window's own is running), from
     /// a check that began since the window's first one, above every build that ran here, with nothing left unsaved.
     func updateOffered() -> (version: String, digest: String)? {
-        guard !switchingUpdate, !updateDamaged, !reopening else { return nil }
+        guard !switchingUpdate, !updateDamaged, !reopening, updateRoute != .unavailable else { return nil }
         guard updateNoted, !updateNoTicket, !updateChecking, !updateInstalling, updateUnsaved == nil,
               let v = updateView, let n = v.current, let first = updateLaunchSerial, n.serial >= first else { return nil }
         return n.offered(now: now(), floor: max(v.floor, Flavor.releaseSequence), buildVersion: Flavor.releaseVersion)
@@ -882,16 +1160,14 @@ public final class AppModel: ObservableObject {
         updateShown()
     }
 
-    /// What follows from the notice: Settings, and an open notice question that no longer matches what is offered.
+    /// Refresh the card when an offer or a settled result ages out, even without a new snapshot.
     private func updateShown() {
-        if case .installUpdate(let digest, let serial)? = question?.action,
-           updateNotice?.serial != serial || updateOffered()?.digest != digest {
-            question = nil
-        }
         let offered = updateOffered()
         if settings.update != settingsUpdate || settings.updateChecking != updateChecking || settings.updateInstalling != installing
             || settings.updateCouldNotCheck != updateCheckFailed || settings.updateOffered != offered?.version
-            || settings.updateDigest != offered?.digest || settings.updateReopening != reopening {
+            || settings.updateDigest != offered?.digest || settings.updateReopening != reopening
+            || settings.updateEngineOnly != engineOnlyAction || settings.updateUpToDate != updateUpToDate
+            || settings.unified?.busy != unifiedUpdate.busy || settings.unified?.row(l) != unifiedUpdate.row(l) {
             refreshSettings()
         }
     }
@@ -917,20 +1193,49 @@ public final class AppModel: ObservableObject {
     }
 
     /// One plain check of the window's own (at launch, once a day, [Check now]).
-    public func checkForUpdates() {
+    public func checkForUpdates(explicit: Bool = false) {
         guard !placing else { return }
-        guard !updateChecking, !updateInstalling, !reopening else { return }
+        guard !updateChecking, !updateInstalling, !reopening, !cancellingUpdate else { return }
         #if DRIVER
         let previous = max(updateView?.checkSerial ?? 0, updateNotice?.serial ?? 0)
         vmCheckAttempt += 1
         vmPublishedSerial = nil
         #endif
+        let boundary = explicit && updateSelection.route.asksEngine ? EngineCheckBoundary(snapshot) : nil
+        if explicit && updateReplyPass == nil { updateAnswer = nil }
         updateChecking = true
         nextUpdateCheck = now().addingTimeInterval(UpdateSchedule.interval)
         updateShown()
         Task { [weak self] in
             guard let self else { return }
-            let c = await self.desk.check(bound: nil)
+            let desk = self.desk
+            async let app = desk.check(bound: nil)
+            if var boundary {
+                // Until the starter's own boundary arrives, keep a lower
+                // bound even if the request or the answer is lost.
+                let sentAt = Int(self.now().timeIntervalSince1970)
+                boundary.checkedAt = max(boundary.checkedAt, self.snapshot?.at ?? -1)
+                let answer = await self.askForUpdate(.checkBoth)
+                self.explicitAppCheckFailed = false
+                if answer != .checked {
+                    if answer == nil { boundary.checkedAt = max(boundary.checkedAt, sentAt) }
+                    // The starter may have observed a later baseline than
+                    // the last window poll before the handled command.
+                    if boundary.matches(self.snapshot) {
+                        boundary.checkedAt = max(boundary.checkedAt, self.snapshot?.updates?.cli?.checkedAt ?? -1,
+                                                 self.snapshot?.failedEngineCheck?.floor ?? -1)
+                    }
+                    if self.failedEngineCheck?.matches(self.snapshot) == true, boundary.matches(self.snapshot) {
+                        boundary.checkedAt = max(boundary.checkedAt, self.failedEngineCheck?.checkedAt ?? -1)
+                    }
+                    self.saveEngineCheck(boundary)
+                }
+            }
+            let c = await app
+            if explicit { self.explicitAppCheckSerial = c?.notice.serial }
+            if explicit, let c, case .superseded = c.published, c.notice.kind == .couldNotCheck {
+                self.explicitAppCheckFailed = true
+            }
             self.updateChecking = false
             self.checked(c)
             #if DRIVER
@@ -960,28 +1265,138 @@ public final class AppModel: ObservableObject {
         adopt(v, stamp: r.stamp)
     }
 
-    /// Both checks are bound to the offer the user accepted. Discard after the swap releases the staging lock
-    /// but can remove only a copy that never passed to the transaction.
-    func installUpdate(_ digest: String) {
-        guard !installing, !updateDamaged, !reopening else { return }
+    private func askForUpdate(_ request: HostRequest) async -> UpdateAnswer? {
+        await withCheckedContinuation { reply in
+            self.request(request) { response in
+                if case .unifiedUpdate = request { self.recordUpdateReply(response) }
+                reply.resume(returning: response?.update)
+            }
+        }
+    }
+
+    func cancelUpdate(id: String) {
+        guard let button = unifiedUpdate.row(l)?.button, !button.disabled, button.command == .cancel(id: id) else { return }
+        cancellingUpdate = true
+        updateOperation = UpdateOperation(snapshot, cancelID: id)
+        refreshSettings()
+        request(.cancelUpdate(id: id)) { [weak self] reply in
+            guard let self else { return }
+            self.cancellingUpdate = false
+            switch reply?.update {
+            case .accepted?, .cancelled?: self.recordUpdateReply(reply)
+            case .failed?, nil:
+                if self.updateOperation != nil { self.updateAnswer = .failed }
+            default: self.updateAnswer = reply?.update
+            }
+            if self.updateAnswer != .failed { self.updateOperation = nil }
+            self.refreshSettings()
+        }
+    }
+
+    /// A nil digest is an engine-only selection. Local installs still run
+    /// both digest-bound checks and can never be a fallback for admission.
+    @discardableResult
+    func installUpdate(_ digest: String?, displayed: UpdateSelection? = nil) -> Task<InstallOutcome, Never> {
+        guard !installing, !updateChecking, !updateDamaged, !reopening, !stepInFlight, !cancellingUpdate,
+              !showsLeave else { return Task { .busy } }
+        let shown = displayed ?? updateSelection
+        guard updateOffered()?.digest == digest, shown.offerID == updateSelection.offerID,
+              digest != nil || (engineOnlyAction && shown.request != nil),
+              digest == nil || shown.offerID != nil || !shown.route.asksEngine,
+              shown.route == updateSelection.route || (shown.route.asksEngine && updateSelection.route.asksEngine) else {
+            updateAnswer = .offerChanged
+            refreshSettings()
+            return Task { .changed }
+        }
+        updateAnswer = nil
+        updateReplyPass = nil
+        updateOperation = shown.route.asksEngine ? UpdateOperation(snapshot) : nil
         updateFailure = nil
+        let confirmLocal = shown.route.isLocal && background == .enabled
         updateInstalling = true
         updateShown()
-        Task { [weak self] in
-            guard let self else { return }
+        return Task {
+            if let request = shown.request {
+                var answer = await self.askForUpdate(request)
+                if shown.route == .off, answer == nil {
+                    // A missing answer grants no permission. Re-observe the
+                    // route, then retry the same idempotent save once so the
+                    // starter also checks the displayed installation and offer.
+                    let confirmation = await self.askForUpdate(.confirmLocalUpdate(route: .off))
+                    if confirmation == .offerChanged || (self.updateRoute != .off && self.updateRoute != .unavailable) {
+                        answer = .offerChanged
+                    } else if confirmation == .localConfirmed, self.updateRoute == .off {
+                        answer = await self.askForUpdate(request)
+                    }
+                }
+                if shown.route == .off, answer != .offerChanged, self.updateRoute != .off {
+                    answer = self.updateRoute == .unavailable ? .failed : .offerChanged
+                }
+                // An admission was applied synchronously with its reply.
+                // A poll may already have superseded it before this task resumes.
+                if let answer, case .accepted = answer {
+                    self.updateOperation = nil
+                    self.updateInstalling = false
+                    self.refreshSettings()
+                    return .admission(answer)
+                }
+                let result = answer ?? .failed
+                if result != .failed || !shown.route.asksEngine || self.updateOperation != nil {
+                    self.updateAnswer = result
+                }
+                if result != .failed { self.updateOperation = nil }
+                guard shown.route == .off, self.updateAnswer == .saved || self.updateAnswer == .notSaved else {
+                    self.updateInstalling = false
+                    self.refreshSettings()
+                    return .admission(result)
+                }
+                self.refreshSettings()
+            } else if confirmLocal || (shown.route.isLocal && self.background == .enabled) {
+                let confirmation = await self.askForUpdate(.confirmLocalUpdate(route: shown.route))
+                guard confirmation == .localConfirmed, self.updateRoute == shown.route else {
+                    self.updateAnswer = .offerChanged
+                    self.updateInstalling = false
+                    self.refreshSettings()
+                    return .changed
+                }
+            } else if shown.route.asksEngine || shown.route == .unavailable || shown.route == .off {
+                self.updateAnswer = .failed
+                self.updateInstalling = false
+                self.refreshSettings()
+                return .admission(.failed)
+            }
+            guard let digest else {
+                self.updateInstalling = false
+                self.refreshSettings()
+                return .changed
+            }
+            if let id = shown.offerID, await self.desk.view().view?.current?.offerID != id {
+                self.updateInstalling = false
+                self.updateAnswer = .offerChanged
+                self.refreshSettings()
+                return .changed
+            }
             let c = await self.desk.check(bound: digest)
             self.updateInstalling = false
             self.checked(c)
+            if self.updateNotice?.offerID != shown.offerID {
+                self.updateAnswer = .offerChanged
+                self.refreshSettings()
+            }
             guard let c, case .published = c.published, let offer = c.offer, offer.manifest.digest == digest,
-                  self.updateOffered()?.digest == digest else { return self.checkForUpdates() }
+                  self.updateNotice?.offerID == shown.offerID, self.updateOffered()?.digest == digest else {
+                self.checkForUpdates()
+                if case .failed(let reason) = UpdateDesk.failure(c) { return .failed(reason) }
+                return .changed
+            }
             self.updateInstalling = true
             self.updateShown()
             let staged = await self.desk.stage(offer.manifest)
             var result: UpdateSwapper.Result?
             if case .success(let s) = staged {
-                let (check, swapped) = await self.desk.finish(s, digest: digest, now: self.now)
+                let (check, swapped) = await self.desk.finish(s, digest: digest, offerID: shown.offerID, now: self.now)
                 self.checked(check)
-                result = swapped
+                if case .swap(let value)? = swapped { result = value }
             }
             if case .success(let s) = staged { await self.desk.discard(s) }
             self.updateInstalling = false
@@ -1000,7 +1415,168 @@ public final class AppModel: ObservableObject {
                 self.question = Questions.updateFailed(self.l)
             }
             self.updateShown()
+            if let result { return .swap(result) }
+            if let failure = self.updateFailure { return .failed(failure) }
+            return .changed
         }
+    }
+
+    private struct StepWork {
+        let grant: AppStepClaim
+        var staged: StagedUpdate?
+        var txn: String?
+        var authorizeDeadline: Double?
+        var failure: AppStepFailure?
+        var attemptedSwap = false
+        var delay = 1.0
+        var retryAt = 0.0
+    }
+
+    /// One attempt per poll. The first check and staging run once. Every retry
+    /// takes a new lock, repeats the final check and reuses the reserved UUID.
+    func pullAppStep() {
+        guard updatesStarted, !stepInFlight, !switchInFlight, !switchingUpdate, !reopening,
+              !updateDamaged, !placing, !updateChecking, updateNoted else { return }
+        if let work = stepWork {
+            guard desk.updates.monotonic() >= work.retryAt else { return }
+            stepInFlight = true
+            Task { await runStep(work) }
+            return
+        }
+        guard !updateInstalling, !showsLeave, background == .enabled,
+              UpdateRoute(snapshot, enabled: true) == .unified,
+              let updates = snapshot?.updates, let wanted = updates.appStepWanted ?? pendingClaim,
+              wanted != finishedStep, wanted.current(in: updates) == true else { return }
+        // A claim reply can be lost after the starter has reported claimed.
+        pendingClaim = wanted
+        stepInFlight = true
+        request(.claimAppStep(wanted)) { [weak self] reply in
+            guard let self else { return }
+            guard reply?.code == "ok", let grant = reply?.appClaim, grant.step == wanted else {
+                self.stepInFlight = false
+                return
+            }
+            self.pendingClaim = nil
+            self.updatingStep = wanted
+            self.presentUpdateWindow?()
+            self.updateInstalling = true
+            self.updateFailure = nil
+            self.updateShown()
+            let work = StepWork(grant: grant)
+            self.stepWork = work
+            Task { await self.runStep(work) }
+        }
+    }
+
+    private func stepInterruption() -> AppAuthorization? {
+        refreshBackground()
+        if showsLeave { return .refused("cancelled_stop") }
+        if background == .unknown { return .wait }
+        if background != .enabled || !desk.updates.stillInstalled() { return .refused("not_opened") }
+        return nil
+    }
+
+    private func authorizeStep(_ request: HostRequest, deadline: Double?) async -> AppAuthorization {
+        if let deadline, desk.updates.monotonic() >= deadline { return .refused("authorize_wait") }
+        if let answer = stepInterruption() { return answer }
+        let reply: HostReply? = await withCheckedContinuation { continuation in
+            sendToStarter(request) { value, _ in continuation.resume(returning: value) }
+        }
+        if let answer = stepInterruption() { return answer }
+        if let deadline, desk.updates.monotonic() >= deadline { return .refused("authorize_wait") }
+        guard reply?.code == "ok" else { return .wait }
+        return reply?.authorization ?? .wait
+    }
+
+    private func runStep(_ initial: StepWork) async {
+        defer { stepInFlight = false }
+        var work = initial
+        let grant = work.grant
+        func retry() {
+            work.retryAt = desk.updates.monotonic() + work.delay
+            if let deadline = work.authorizeDeadline, work.failure == nil { work.retryAt = min(work.retryAt, deadline) }
+            work.delay = min(30, work.delay * 2)
+            stepWork = work
+        }
+        // Unknown background status defers the decision. Keep any real
+        // failure until we can classify it, without doing the work again.
+        func dispatchKnown() -> Bool {
+            switch stepInterruption() {
+            case .wait?: return false
+            case .refused(let code)?: work.failure = code == "not_opened" ? .notOpened : .failed(code)
+            default: break
+            }
+            return true
+        }
+        // Also bound a lost XPC reply or a missing observation that keeps
+        // the window from reaching the starter again.
+        if work.failure == nil, let deadline = work.authorizeDeadline, desk.updates.monotonic() >= deadline {
+            work.failure = .failed("authorize_wait")
+        }
+        if work.failure == nil {
+            guard dispatchKnown() else { return retry() }
+            if work.failure == nil {
+                guard UpdateRoute(snapshot, enabled: true) == .unified, let updates = snapshot?.updates,
+                      let current = grant.step.current(in: updates) else { return retry() }
+                if !current { work.failure = .failed("stale_claim") }
+            }
+        }
+        if work.failure == nil, work.staged == nil {
+            let check = await desk.check(bound: grant.digest)
+            checked(check)
+            if let check, case .published(let view) = check.published,
+               view.current?.offerID == grant.step.offerID, let offer = check.offer, grant.accepts(offer.manifest) {
+                guard dispatchKnown() else { return retry() }
+                if work.failure == nil {
+                    switch await desk.stage(offer.manifest) {
+                    case .success(let copy): work.staged = copy
+                    case .failure(let failure): work.failure = .failed(failure.why.code)
+                    }
+                    guard dispatchKnown() else { return retry() }
+                }
+            } else { work.failure = UpdateDesk.failure(check) }
+        }
+        var result: UpdateSwapper.Result?
+        if let staged = work.staged, work.failure == nil {
+            let attempt = StepAttempt(claim: grant, reserved: work.txn) { [weak self, deadline = work.authorizeDeadline] request in
+                await self?.authorizeStep(request, deadline: deadline) ?? .wait
+            }
+            let (check, finish) = await desk.finish(staged, digest: grant.digest, offerID: grant.step.offerID,
+                                                   now: now, step: attempt)
+            if let check { checked(check) }
+            switch finish {
+            case .waiting(let txn)?:
+                work.txn = txn
+                if txn != nil, work.authorizeDeadline == nil {
+                    work.authorizeDeadline = desk.updates.monotonic() + AppAuthorization.waitLimit
+                }
+                guard dispatchKnown(), work.failure != nil else { return retry() }
+            case .ended(let reason)?: work.failure = reason
+            case .swap(let swapped)?:
+                result = swapped
+                work.attemptedSwap = true
+                if case .failed(let reason) = swapped { work.failure = .failed(reason) }
+            case nil: work.failure = UpdateDesk.failure(check)
+            }
+            if !work.attemptedSwap, !dispatchKnown() { return retry() }
+        }
+        if let staged = work.staged { await desk.discard(staged); work.staged = nil }
+        if work.failure != nil, !work.attemptedSwap, !dispatchKnown() { return retry() }
+        if let failure = work.failure {
+            guard await desk.record(failure, for: grant) else { return retry() }
+            if case .failed(let code) = failure { updateFailure = code }
+        }
+        finishedStep = grant.step
+        stepWork = nil
+        updateInstalling = false
+        updatingStep = nil
+        switch result {
+        case .verified?: openInstalledApp(.updatedStep)
+        case .damaged?: showUpdateDamage()
+        case .rolledBack(let reason)?: updateFailure = reason
+        default: break
+        }
+        updateShown()
     }
 
     private func showUpdateDamage() {
@@ -1029,7 +1605,8 @@ public final class AppModel: ObservableObject {
                 self.question = Questions.placementOpening(self.l)
             } else { self.question = Questions.openAgain(self.l, restored: copy == .restored) }
         }
-        if open(.application(target), launched: finish) {
+        let arguments = copy == .updatedStep ? [Self.showAfterUpdate] : []
+        if open(.application(target), arguments: arguments, launched: finish) {
             if openingAttempt == attempt { openingDeadline = desk.updates.monotonic() + 10 }
         } else if placing { finish(false) }
     }
@@ -1118,10 +1695,15 @@ public final class AppModel: ObservableObject {
     private func pollUpdates() {
         checkOpeningDeadline()
         let t = now()
+        if updateRoute == .appOnly, updateAnswer == .offerChanged || updateAnswer == .staleGeneration {
+            updateAnswer = nil
+        }
         if switchingUpdate, !switchInFlight, t >= nextSwitchPass || switchBackground != background {
             switchInFlight = true
             Task { [weak self] in await self?.switchPass() }
         }
+        pullAppStep()
+        if stepInFlight { return }
         // The last bound check can be waiting on the network with the lock held. Do not queue a read of
         // that same lock ahead of the desk's continuation.
         guard !updateInstalling, !switchInFlight, !reopening else { return }
@@ -1328,6 +1910,10 @@ public final class AppModel: ObservableObject {
         }
         let lastLoss = providerEvidence.lastLoss
         providerEvidence.observe(new)
+        observeEngineCheck(new)
+        observeUpdate(new)
+        if updateAnswer == .saved, new?.engineSubmissionID == nil,
+           snapshot?.engineSubmissionID != nil || new?.engineSubmissionRefused == true { updateAnswer = nil }
         snapshot = new
         if needsSetup, providerEvidence.lastLoss != lastLoss, currentProviderStatus?.hasSetupProvider == true {
             settings.providers.stale = true
@@ -1354,6 +1940,7 @@ public final class AppModel: ObservableObject {
     /// Opening and gaining focus can happen together, before even the first starter snapshot.
     /// Let the next poll serve both. A return during a slow probe still gets a fresh check.
     public func mainWindow(visible: Bool) {
+        if !visible { routeSession = nil }
         mainWindowVisible = visible
         accessCheckWanted = visible && canRecheckAccess
     }
@@ -1536,12 +2123,8 @@ public final class AppModel: ObservableObject {
         switch action {
         case .none:
             break
-        case .showUpdate:
-            if let offered = updateOffered(), let serial = updateNotice?.serial {
-                question = Questions.update(l, version: offered.version, digest: offered.digest, serial: serial)
-            }
-        case .installUpdate(let digest, _):
-            installUpdate(digest)
+        case .update(let command):
+            settings(command.event)
         case .openAgain:
             if let copyToOpen, openingDeadline == nil { openInstalledApp(copyToOpen) }
         case .start:
@@ -1564,6 +2147,8 @@ public final class AppModel: ObservableObject {
         case .pair:
             // The pairing window (Beta B design §6): the view layer opens it.
             pairingWanted = true
+        case .chooseRoute:
+            openRoutePicker()
         case .addProvider:
             // Settings › Providers, with the "Add a provider" sheet (plan §21.5).
             settings.pane = .providers
@@ -1636,6 +2221,10 @@ public final class AppModel: ObservableObject {
     @Published public var pairingWanted = false
     /// The Settings window is to be opened (the view layer opens it).
     @Published public var settingsWanted = false
+    @Published var routeSession: RouteSession?
+    var routeRequestID: () -> String? = RouteRequestID.make
+    var routeCancelIntent: ProviderRequest?
+    private(set) var routeAdoptionGeneration = 0
     /// Provider requests whose outcome is being asked for right now, and those whose own `apply` is still running here
     /// (Beta B design §5.1, H11); a count of changes sent or settled, so that only a list read after them is fresh.
     var providerAsking: Set<String> = []
@@ -2108,7 +2697,7 @@ public final class AppModel: ObservableObject {
             if question == nil { question = Questions.leaveNotFinished(l) }
             return false
         }
-        guard removeLeaveFile() else {
+        guard AppLeaveRecord.finish(at: leaveFile) else {
             leaveNotSaved = true
             if question == nil { question = Questions.leaveNotFinished(l) }
             return false
@@ -2136,13 +2725,11 @@ public final class AppModel: ObservableObject {
         if background == .enabled || background == .requiresApproval { rememberRegistration() }
     }
 
-    /// A nil answer is the secondary button, including [Later] and [Quit].
+    /// A nil answer is the secondary button, including [Quit].
     public func answer(_ action: Action?) {
         let asked = question
         question = nil
         guard let action else {
-            // [Later] on the update notice hides it until a later check.
-            if case .installUpdate(_, let serial)? = asked?.action { updateLater(serial: serial) }
             if asked?.action == .openAgain { quitApp() }
             return
         }
@@ -2184,7 +2771,7 @@ public final class AppModel: ObservableObject {
 
     /// Everything the app opens outside itself: System Settings, the browser, Terminal, Finder.
     @discardableResult
-    func open(_ opening: Opening, launched: ((Bool) -> Void)? = nil) -> Bool {
+    func open(_ opening: Opening, arguments: [String] = [], launched: ((Bool) -> Void)? = nil) -> Bool {
         #if DRIVER
         if CommandLine.arguments.contains("--lab-script") {
             if case .application = opening { VMRun.handoff() }
@@ -2193,14 +2780,26 @@ public final class AppModel: ObservableObject {
         }
         #endif
         if refuses(opening) { return false }
+        let configuration: NSWorkspace.OpenConfiguration?
+        if case .application = opening {
+            let launch = NSWorkspace.OpenConfiguration()
+            launch.createsNewApplicationInstance = true
+            launch.arguments = arguments
+            configuration = launch
+        } else { configuration = nil }
         if let made = outside.workspace {
             let opened = made(opening)
-            if opened, let launched, let reply = outside.applicationReply { reply(launched) }
-            else { launched?(opened) }
+            if opened, let launched, let reply = outside.applicationReply, let configuration {
+                let successor = outside.successor
+                reply { success in
+                    if success && configuration.createsNewApplicationInstance { successor?(configuration.arguments) }
+                    launched(success)
+                }
+            } else { launched?(opened) }
             return opened
         }
         reached.insert("workspace")
-        return Outside.bySystem(opening, launched: launched)
+        return Outside.bySystem(opening, configuration: configuration, launched: launched)
     }
 
     private func quitApp() {
@@ -2268,7 +2867,7 @@ public final class AppModel: ObservableObject {
     /// instruction, and only when that image is the adopted file itself) is learned, or must be the pinned one; a process
     /// of other code is ended unrun and never sees the request: the answer is then `notThatCLI` (B3a round 3, finding 4;
     /// round 4, finding 2).
-    func apply(_ body: [String: Any], operation: String = "apply", limit: Double = 60, pin: CodePin? = nil,
+    func apply(_ body: [String: Any], operation: String = "apply", limit: Double = 60, pin: CodePin? = nil, selector: Bool = false,
                then: @escaping ([String: Any]?) -> Void) {
         // A launcher can pass the image check and hand the request on. Check the answer too when the learning
         // read promised it. A save may already have taken effect, so it cannot be called a refusal.
@@ -2288,6 +2887,7 @@ public final class AppModel: ObservableObject {
         reached.insert("cli")
         guard let executable = snapshot?.adoption?.executable, Finder.pathProblem(executable, home: home) == nil,
               let input = try? JSONSerialization.data(withJSONObject: body) else { return then(nil) }
+        let strictReply = selector || body["route_picker"] != nil
         let env = cliEnvironment()
         DispatchQueue.global().async {
             var refused = false
@@ -2304,7 +2904,7 @@ public final class AppModel: ObservableObject {
                 result = Spawn.capture(executable: executable, arguments: ["setup-api", operation], environment: env, input: input, limit: limit)
             }
             if refused { return DispatchQueue.main.async { then(Self.notThatCLI) } }
-            let object = result.flatMap { (try? JSONSerialization.jsonObject(with: $0.output)) as? [String: Any] }
+            let object = result.flatMap { RoutePicker.decodeReply($0.output, selector: strictReply) }
             DispatchQueue.main.async { answered(object) }
         }
     }
@@ -2385,14 +2985,25 @@ public final class AppModel: ObservableObject {
         settings.updateInstalling = installing
         settings.updateReopening = reopening
         settings.updateCouldNotCheck = updateCheckFailed
+        settings.updateUpToDate = updateUpToDate
+        settings.updateEngineOnly = engineOnlyAction
         let offered = updateOffered()
         settings.updateOffered = offered?.version
         settings.updateDigest = offered?.digest
+        settings.updateSelection = updateSelection
+        settings.updateMessage = updateMessage
+        settings.unified = unifiedUpdate
+        let updates = updateRoute.asksEngine ? snapshot?.updates : nil
+        settings.engineCheckedAt = updates?.cli?.checkedAt.map { Date(timeIntervalSince1970: Double($0)) }
+        let settled = updates?.explicitlyIdle == true ? snapshot?.settledUpdate : nil
+        settings.needsNewerHost = UnifiedUpdate.needsNewerHost(updates, sequence: snapshot?.owner?.sequence,
+                                                              settled: settled?.settledRecently(at: unifiedUpdate.now) == true ? settled : nil)
+        let installed = snapshot?.ownerIsOwnChild == true ? snapshot?.owner?.version : nil
+        settings.version = [installed, snapshot?.adoption?.cliVersion].compactMap { $0 }.first(where: UpdateProducts.isVersion)
         settings.leaving = leaveNotKnown ? "not_known" : leave?.phase.rawValue
         settings.canLeave = leave == nil && !leaveNotKnown && snapshot?.adoption != nil
         guard let s = snapshot else { return }
         let owner = s.owner
-        settings.version = s.adoption?.cliVersion
         settings.laptop = laptop
         if keepAwakeSaving {
             // The switch shows the choice being saved until the CLI has answered.
@@ -2425,10 +3036,11 @@ public final class AppModel: ObservableObject {
         guard !placing else { return }
         switch event {
         case .checkForUpdates:
-            checkForUpdates()
-        case .installUpdate(let digest):
-            // The release Settings showed, if it is still the one offered.
-            if updateOffered()?.digest == digest { installUpdate(digest) }
+            checkForUpdates(explicit: true)
+        case .cancelUpdate(let id):
+            cancelUpdate(id: id)
+        case .installUpdate(let digest, let selection):
+            installUpdate(digest, displayed: selection)
         case .pane(let pane):
             if pane != .keys { leaveAgentMailEdit() }
             settings.pane = pane
@@ -2516,7 +3128,7 @@ public final class AppModel: ObservableObject {
     }
 
     /// The save itself runs (or a removal): it can no longer be withdrawn, and nothing else is begun meanwhile.
-    private var mailBusy: Bool { settings.agentMail.status == "saving" || settings.agentMail.status == "removing" }
+    var mailBusy: Bool { settings.agentMail.status == "saving" || settings.agentMail.status == "removing" }
 
     /// Cancel, another pane, the window closed: an unsubmitted key does not stay in the model, and a
     /// check still under way saves nothing when it returns.

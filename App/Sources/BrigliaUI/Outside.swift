@@ -79,7 +79,7 @@ public enum Outside {
     }
 
     /// The opening itself, by the system. Only `AppModel.open` calls this, after `mayOpen`.
-    @MainActor static func bySystem(_ opening: Opening, launched: ((Bool) -> Void)? = nil) -> Bool {
+    @MainActor static func bySystem(_ opening: Opening, configuration: NSWorkspace.OpenConfiguration?, launched: ((Bool) -> Void)? = nil) -> Bool {
         switch opening {
         case .link(let url), .terminal(let url):
             return NSWorkspace.shared.open(url)
@@ -87,8 +87,7 @@ public enum Outside {
             NSWorkspace.shared.activateFileViewerSelecting([file])
             return true
         case .application(let app):
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.createsNewApplicationInstance = true
+            guard let configuration else { return false }
             NSWorkspace.shared.openApplication(at: app, configuration: configuration) { running, error in
                 let opened = running != nil && error == nil
                 DispatchQueue.main.async { launched?(opened) }

@@ -68,10 +68,16 @@ final class Lab {
 
     var data: DataRoot { DataRoot(dataHome.appendingPathComponent("briglia").path) }
 
+    static var receiverContract: URL {
+        Bundle.module.url(forResource: "c2_receiver_contract", withExtension: "json", subdirectory: "Resources")
+            ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Resources/c2_receiver_contract.json")
+    }
+
     func temper(_ change: [String: Any?]) {
         let file = data.url.appendingPathComponent("fake.json")
         var t = ((try? JSONSerialization.jsonObject(with: Data(contentsOf: file))) as? [String: Any]) ?? [:]
         for (k, v) in change { t[k] = v }
+        if change.keys.contains("unified_updates") { t["receiver_contract"] = Lab.receiverContract.path }
         JSONFile.writeData(try! JSONSerialization.data(withJSONObject: t), to: file)
     }
 

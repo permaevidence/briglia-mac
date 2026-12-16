@@ -1,0 +1,10 @@
+wait 240 transaction=complete
+wait 40 version=1.0.2
+wait 180 row=6
+wait 240 updateRow=v9-installed
+wait 90 updateCheck=ready
+vm checkForUpdates
+wait 90 updateCheck=ready
+wait 120 updateRow=v9-done
+shot v9-done
+quit

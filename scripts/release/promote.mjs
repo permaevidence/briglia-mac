@@ -8,9 +8,13 @@ import { parseRecord, readRecord } from "./prepromote.mjs";
 import { repo, productForTag, selection } from "./config.mjs";
 import { checkHistoryWorkflow } from "./check_workflows.mjs";
 
+const receiverContractPath = "App/Tests/HostKitTests/Resources/c2_receiver_contract.json";
+const receiverContractBlob = "4c1c58e2f842444b2258a8963db39334340fdcf8";
+
 export function allowed(path) {
   if (workflows.includes(path)) return true;
   if (!/^[\w.+/-]+$/.test(path) || /(?:private|\.claude|\.codex|node_modules|agents\.md|\.\.)/i.test(path)) return false;
+  if (path === receiverContractPath) return true;
   return [
     /^(LICENSE|README\.md|\.gitignore)$/,
     /^(App|StarterCore)\/(Package\.swift|(Sources|Tests)\/[\w+/-]+\.swift)$/,
@@ -60,6 +64,9 @@ function inspectHistory(git, sha) {
       assert(match && allowed(match[2]), "off-list tree entry in " + commit);
       const [, id, path] = match;
       inspect(path, commit);
+      if (path === receiverContractPath) {
+        assert(id === receiverContractBlob, "unexpected receiver contract blob in " + commit);
+      }
       if (workflows.includes(path) && !checkedWorkflows.has(path + id)) {
         checkHistoryWorkflow(path, git("cat-file", "blob", id), commit === sha, id);
         checkedWorkflows.add(path + id);

@@ -99,6 +99,9 @@ public struct OwnerActivity: Codable, Equatable, Sendable {
 
 /// The reply to `host_status` (design §4.2).
 public struct OwnerStatus: Codable, Equatable, Sendable {
+    public var sequence: Int?
+    public var dataRoot: String? = nil
+    public var updates: OwnerUpdates? = nil
     public var instanceID: String
     public var pid: Int32
     public var startTime: Int
@@ -139,6 +142,7 @@ public struct OwnerStatus: Codable, Equatable, Sendable {
         let awake = o["keep_awake"] as? [String: Any] ?? [:]
         let assistants = o["assistants"] as? [String: Any] ?? [:]
         return OwnerStatus(
+            sequence: OwnerActivity.count(o["sequence"]), dataRoot: o["data_root"] as? String, updates: OwnerUpdates.parse(o["updates"]),
             instanceID: instance, pid: Int32(pid), startTime: start, ownerKind: kind, tty: Tri.bool(owner["tty"]) ?? false,
             hostAPI: Tri.int(o["host_api"]) ?? 0, version: o["version"] as? String ?? "", mode: o["mode"] as? String ?? "full",
             taskActive: Tri.bool((o["task"] as? [String: Any])?["active"]) ?? false,
@@ -223,5 +227,164 @@ public enum QuitWire {
             }
         default: return nil
         }
+    }
+}
+
+/// Schema 1 only. Parse members independently at the socket boundary. XPC carries
+/// these closed values, never command output, explanations or unrecognised codes.
+public struct OwnerUpdates: Codable, Equatable, Sendable {
+    public enum Security: String, Codable, Sendable { case critical, fixes, none, unknown }
+    public enum Check: String, Codable, Sendable { case ok, failed, off, none }
+    public enum State: String, Codable, Sendable, CaseIterable {
+        case pendingCheck = "pending_check", waiting, checking, accepted, deciding, installing
+        case wanted, claimed, authorized
+        case restartPending = "restart_pending", done, failed, cancelled, revoked, superseded, unknown
+    }
+    public enum Outcome: String, Codable, Sendable, CaseIterable {
+        case upToDate = "up_to_date", done, busyReturn = "busy_return", offline, olderFeed = "older_feed"
+        case trustRefused = "trust_refused", manifestInvalid = "manifest_invalid", noBuild = "no_build", unwritable
+        case needsNewerHost = "needs_newer_host", revoked, cancelledUser = "cancelled_user", cancelledStop = "cancelled_stop"
+        case wiped, stuckRecovery = "stuck_recovery", unknownOutcome = "unknown_outcome", terminalOwner = "terminal_owner"
+        case superseded, prerequisiteFailed = "prerequisite_failed", notStarted = "not_started", hostGone = "host_gone", expired
+        case failed, partial, cancelled
+
+        static func parse(_ raw: Any?) -> Self? {
+            guard let raw, !(raw is NSNull) else { return nil }
+            return Self(rawValue: raw as? String ?? "") ?? .failed
+        }
+    }
+    public struct Step: Codable, Equatable, Sendable {
+        public enum Kind: String, Codable, Sendable { case app, cli }
+        public var kind: Kind?
+        public var state: State
+        public var outcome: Outcome?
+        public var stepGen: Int?
+
+        init(_ value: Any) {
+            let item = value as? [String: Any]
+            kind = (item?["kind"] as? String).flatMap(Kind.init(rawValue:))
+            state = State(rawValue: item?["state"] as? String ?? "") ?? .unknown
+            outcome = Outcome.parse(item?["outcome"])
+            // Partial and cancelled are aggregate intent results only.
+            if outcome == .partial || outcome == .cancelled { outcome = .failed }
+            stepGen = OwnerActivity.count(item?["step_gen"])
+        }
+    }
+    public struct Intent: Codable, Equatable, Sendable {
+        public enum Origin: String, Codable, Sendable { case terminal, telegram, phone, app }
+        public enum Wait: String, Codable, Sendable { case free, brigliaOn = "briglia_on", host }
+        public var id: String
+        public var aliases: [String]?
+        public var steps: [Step]
+        public var outcome: Outcome?
+        public var waitingFor: Wait?
+        public var origin: Origin?
+        public var created: Int?
+        public var updated: Int?
+        public var recipients: Int?
+        public var appStepNotIncluded: Bool?
+        public var cliStepNotIncluded: Bool?
+        public var canCancel: Bool {
+            guard outcome == nil else { return false }
+            // Only surviving work participates. A decision, authorization
+            // or unrecognized live step vetoes cancellation of the intent.
+            let remaining = steps.filter { !$0.terminal }
+            return !remaining.isEmpty && remaining.allSatisfy { step in
+                switch step.state {
+                case .pendingCheck, .waiting, .checking, .accepted: return step.kind == .cli
+                case .wanted, .claimed: return step.kind == .app
+                default: return false
+                }
+            }
+        }
+
+        public static func parse(_ raw: Any?) -> Self? {
+            guard let item = raw as? [String: Any], let id = OwnerUpdates.bounded(item["id"]) else { return nil }
+            let steps = (item["steps"] as? [Any] ?? []).map(Step.init)
+            var wait = (item["waiting_for"] as? String).flatMap(Wait.init(rawValue:))
+            if wait == .free && !steps.contains(where: { $0.state == .waiting }) { wait = nil }
+            let aliases = (item["aliases"] as? [Any])?.compactMap { OwnerUpdates.bounded($0) }
+            return Self(id: id, aliases: aliases, steps: steps, outcome: Outcome.parse(item["outcome"]), waitingFor: wait,
+                        origin: (item["origin"] as? String).flatMap(Origin.init(rawValue:)),
+                        created: OwnerActivity.count(item["created"]), updated: OwnerActivity.count(item["updated"]),
+                        recipients: OwnerActivity.count(item["recipients"]),
+                        appStepNotIncluded: (item["app_step"] as? String).map { $0 == "not_included" })
+        }
+    }
+    public struct Latest: Codable, Equatable, Sendable {
+        public var version: String
+        public var sequence: Int
+        public var security: Security
+    }
+    public struct CLI: Codable, Equatable, Sendable {
+        public var latest: Latest?
+        public var check: Check?
+        public var checkedAt: Int?
+        public var eligible: Bool?
+        public var latestUnreadable: Bool?
+    }
+    public struct Wanted: Codable, Equatable, Sendable {
+        public var id: String
+        public var stepGen: Int
+        public var offerID: String
+    }
+    public struct Notice: Codable, Equatable, Sendable {
+        public var id: String
+        public var version: String
+        public var security: Security
+    }
+
+    public let schema: Int
+    public var managed: Bool?
+    public var generation: Int?
+    public var token: String?
+    public var upgradeToken: String?
+    public var checkEnabled: Bool?
+    public var executable: String?
+    public var cli: CLI?
+    public var active: Intent?
+    public var activeUnreadable: Bool?
+    public var appStepWanted: Wanted?
+    // A missing or malformed member never acknowledges a retained receipt.
+    public internal(set) var explicitlyIdle: Bool?
+    public var notices: [Notice]
+    public var hostReportAt: Int?
+
+    static func bounded(_ raw: Any?) -> String? {
+        guard let s = raw as? String, !s.isEmpty, s.utf8.count <= 128, s != "not_known" else { return nil }
+        return s
+    }
+
+    public static func parse(_ raw: Any?) -> Self? {
+        guard let o = raw as? [String: Any], OwnerActivity.count(o["schema"]) == 1 else { return nil }
+        func security(_ item: [String: Any]) -> Security {
+            Security(rawValue: item["security"] as? String ?? "") ?? .unknown
+        }
+        var result = Self(schema: 1, managed: Tri.bool(o["managed"]), generation: OwnerActivity.count(o["generation"]),
+                          token: bounded(o["token"]), upgradeToken: bounded(o["upgrade_token"]),
+                          checkEnabled: Tri.bool(o["check_enabled"]), executable: o["executable"] as? String,
+                          active: Intent.parse(o["active"]), notices: [], hostReportAt: OwnerActivity.count(o["host_report_at"]))
+        if o["active"] is NSNull { result.explicitlyIdle = true }
+        if let active = o["active"], !(active is NSNull), result.active == nil { result.activeUnreadable = true }
+        if let info = o["cli"] as? [String: Any] {
+            var cli = CLI(check: (info["check"] as? String).flatMap(Check.init(rawValue:)),
+                          checkedAt: OwnerActivity.count(info["checked_at"]), eligible: Tri.bool(info["eligible"]))
+            if let latest = info["latest"] as? [String: Any], let version = bounded(latest["version"]),
+               let sequence = OwnerActivity.count(latest["sequence"]) {
+                cli.latest = Latest(version: version, sequence: sequence, security: security(latest))
+            }
+            if cli.latest == nil, !(info["latest"] is NSNull) { cli.latestUnreadable = true }
+            result.cli = cli
+        }
+        if let step = o["app_step_wanted"] as? [String: Any], let id = bounded(step["id"]),
+           let gen = OwnerActivity.count(step["step_gen"]), let offer = bounded(step["offer_id"]) {
+            result.appStepWanted = Wanted(id: id, stepGen: gen, offerID: offer)
+        }
+        for case let item as [String: Any] in o["notices"] as? [Any] ?? [] {
+            guard let id = bounded(item["id"]), let version = bounded(item["version"]),
+                  let code = item["security"] as? String, let level = Security(rawValue: code) else { continue }
+            result.notices.append(Notice(id: id, version: version, security: level))
+        }
+        return result
     }
 }

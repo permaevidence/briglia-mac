@@ -2,7 +2,7 @@ import XCTest
 @testable import BrigliaUI
 @testable import HostKit
 
-/// Beta B design §8.3 "Recorded notices" and §8.5, in the window: the quiet footer, the notice and its question, [Later]
+/// Beta B design §8.3 "Recorded notices" and §8.5, in the window: the update row, the stored notice, [Later]
 /// on the notice it was about, [Update] bound to its release, results published in the order checks began, the floor,
 /// and Settings' Updates card. The records are the real ones in a private folder; the checks are made up. Nothing here
 /// reaches the network, and none of the update work may run on the main thread.
@@ -166,8 +166,13 @@ final class UpdateWindowTests: XCTestCase {
     func publishElsewhere(_ w: World, _ report: UpdateCheckReport) -> UpdateNotice {
         let serial = UpdateNoticeStore.ticket(w.records)!
         let n = UpdateNotice(report, serial: serial)
-        if case .published(let v) = UpdateNoticeStore.publish(n, w.records) { XCTAssertEqual(v.notice, n) } else { XCTFail("not published") }
-        return n
+        var expected = n
+        // Preserve the full-value assertion when this check confirms an earlier digest.
+        if n.kind == .offer, let old = w.stored, n.digest == old.digest, let existing = old.offerID {
+            expected.offerID = existing
+        }
+        if case .published(let v) = UpdateNoticeStore.publish(n, w.records) { XCTAssertEqual(v.notice, expected) } else { XCTFail("not published") }
+        return expected
     }
 
     /// A window whose launch check has offered release 1.0.2.
@@ -175,87 +180,113 @@ final class UpdateWindowTests: XCTestCase {
         w.checks.answer = { _ in Self.offer() }
         let m = w.model
         m.startUpdates()
-        try await settle { m.face.footerAction != nil }
-        XCTAssertEqual(m.face.footerAction, .showUpdate)
+        try await settle { m.face.updateAction != nil }
+        XCTAssertEqual(m.face.updateAction, .update(.install(digest: Self.digest, selection: m.updateSelection)))
         return m
     }
 
     // MARK: the face
 
-    func testTheFooterSaysUpdateAvailableOnlyForAReleaseOfferedNow() {
+    func testTheRowOffersOnlyACurrentRelease() {
         let s = Screenshots.snap(view: "running", owner: Screenshots.owner(), own: true)
-        let shown = WindowModel.face(WindowInput(snapshot: s, updateVersion: "1.0.2"), lang: .en)
-        XCTAssertEqual(shown.footer, "Update available")
-        XCTAssertEqual(shown.footerAction, .showUpdate)
+        let selection = UpdateSelection(snapshot: s, enabled: false, offerID: "1.0.2")
+        var input = WindowInput(snapshot: s)
+        input.update = UnifiedUpdate(selection: selection, digest: Self.digest, now: s.at)
+        let shown = WindowModel.face(input, lang: .en)
+        XCTAssertEqual(shown.update?.line, "A new version of Briglia is ready.")
+        XCTAssertEqual(shown.updateAction, .update(.install(digest: Self.digest, selection: selection)))
         let none = WindowModel.face(WindowInput(snapshot: s), lang: .en)
-        XCTAssertNil(none.footer)
-        XCTAssertNil(none.footerAction)
-        let leaving = WindowModel.face(WindowInput(snapshot: s, leave: LeaveFace(phase: .stopping), updateVersion: "1.0.2"), lang: .en)
-        XCTAssertNil(leaving.footerAction, "not while the app is being left")
-        XCTAssertEqual(WindowModel.face(WindowInput(snapshot: s, updateVersion: "1.0.2"), lang: .it).footer, "Aggiornamento disponibile")
+        XCTAssertNil(none.update)
+        XCTAssertNil(none.updateAction)
+        XCTAssertEqual(WindowModel.face(input, lang: .it).update?.line, "È pronta una nuova versione di Briglia.")
+        input.leave = LeaveFace(phase: .stopping)
+        let leaving = WindowModel.face(input, lang: .en)
+        XCTAssertNil(leaving.updateAction, "not while the app is being left")
+        XCTAssertNil(leaving.update)
+        var card = SettingsState(pane: .general, name: "Bree")
+        card.unified = input.update
+        XCTAssertEqual(card.updateRow(L(.en)), shown.update)
+        card.leaving = "stopping"
+        XCTAssertNil(card.updateRow(L(.en))?.line)
+        XCTAssertNil(card.updateRow(L(.en))?.button?.command)
     }
 
-    // MARK: the launch check, the notice and its question
+    // MARK: the launch check and the row
 
-    /// Round 1, finding 1: the question follows what is offered, and goes when the offer expires. Finding 6: nothing of
-    /// it on the main thread.
-    func testTheLaunchCheckIsPublishedAndItsQuestionGoesWhenTheOfferExpires() async throws {
+    /// A day after the check both buttons expire. No check work runs on the main thread.
+    func testTheLaunchCheckIsPublishedAndBothButtonsExpire() async throws {
         let w = world()
         let m = try await offering(w)
         XCTAssertEqual(w.checks.bound, [nil], "one plain check at launch")
         XCTAssertEqual(w.stored?.digest, Self.digest, "published for the starter to see")
-        m.perform(.showUpdate)
-        XCTAssertEqual(m.question?.action, .installUpdate(digest: Self.digest, serial: m.updateNotice!.serial))
-        // A day after the check decided: the footer and the open question both go at once; the day's check then runs.
+        let displayed = try XCTUnwrap(m.face.updateAction)
+        XCTAssertEqual(displayed, .update(.install(digest: Self.digest, selection: m.updateSelection)))
+        XCTAssertNil(m.question)
         let later = Self.t0.addingTimeInterval(UpdateNotice.offerLifetime)
         w.checks.answer = { _ in Self.upToDate(at: later) }
         w.clock.now = later
         m.poll()
-        XCTAssertNil(m.face.footerAction)
-        XCTAssertNil(m.question, "an open question never outlives its offer")
+        XCTAssertNil(m.face.updateAction)
+        XCTAssertNil(m.settings.unified?.row(m.l)?.button, "neither button outlives its offer")
+        m.perform(displayed)
+        XCTAssertFalse(m.updateInstalling)
+        XCTAssertNil(m.question)
         try await settle { w.checks.bound.count == 2 && m.updateNotice?.kind == .upToDate }
         XCTAssertEqual(m.updateNotice?.kind, .upToDate)
         XCTAssertTrue(w.checks.allOffMain, "every check and every records access runs off the main thread")
     }
 
-    /// Round 1, finding 1: a later check that withdraws the offer (here the starter's) closes the open question.
-    func testALaterCheckThatNoLongerOffersClosesTheQuestion() async throws {
+    /// A later check by the starter withdraws both buttons.
+    func testALaterCheckThatNoLongerOffersRemovesBothButtons() async throws {
         let w = world()
         let m = try await offering(w)
-        m.perform(.showUpdate)
-        XCTAssertNotNil(m.question)
+        XCTAssertNotNil(m.face.updateAction)
+        XCTAssertNotNil(m.settings.unified?.row(m.l)?.button)
         publishElsewhere(w, UpdateCheckReport(outcome: .couldNotCheck(.notEligible("withdrawn")), clockBehind: false, checkedAt: Self.t0))
         m.poll()
         try await settle { m.updateNotice?.kind == .couldNotCheck }
         XCTAssertNil(m.question)
-        XCTAssertNil(m.face.footerAction)
+        XCTAssertNil(m.settings.unified?.row(m.l)?.button)
+        XCTAssertNil(m.face.updateAction)
     }
 
-    /// Round 1, finding 3, and round 2, finding 1: [Later] hides the release everywhere (the footer and Settings) until a
+    func checkCardOffer(_ m: AppModel, visible: Bool, file: StaticString = #filePath, line: UInt = #line) {
+        let card = m.settings.updateRow(m.l)
+        let ready = m.l("A new version of Briglia is ready.", "È pronta una nuova versione di Briglia.")
+        XCTAssertEqual(card?.line, visible ? ready : nil, file: file, line: line)
+        XCTAssertEqual(card?.button?.command, visible ? .install(digest: Self.digest, selection: m.updateSelection) : nil,
+                       file: file, line: line)
+    }
+
+    /// Round 1, finding 3, and round 2, finding 1: [Later] hides the release everywhere (the row and Settings) until a
     /// later check, and applies to the notice it was about only.
     func testLaterHidesThatNoticeEverywhereUntilALaterCheckAndNoOther() async throws {
         let w = world()
         let m = try await offering(w)
         let first = m.updateNotice!.serial
-        m.perform(.showUpdate)
-        m.answer(nil)                                   // [Later]
-        XCTAssertNil(m.face.footerAction)
+        m.updateLater(serial: first)
+        XCTAssertNil(m.face.updateAction)
         XCTAssertNil(m.settings.updateOffered, "Settings offers it no more than the footer does")
+        checkCardOffer(m, visible: false)
         try await settle { w.stored?.later == true && m.updateNotice?.later == true }
         XCTAssertEqual(w.stored?.later, true)
         XCTAssertEqual(m.updateNotice?.later, true)
         XCTAssertNil(m.settings.updateOffered)
         XCTAssertEqual(m.settings.update?.kind, .offer, "Settings still says what the last check found")
+        checkCardOffer(m, visible: false)
         // A later check offers it again.
         m.checkForUpdates()
-        try await settle { m.face.footerAction != nil }
+        try await settle { m.face.updateAction != nil }
         XCTAssertNotEqual(m.updateNotice?.serial, first)
         XCTAssertEqual(m.settings.updateOffered, "1.0.2")
+        checkCardOffer(m, visible: true)
         // A [Later] about the first notice, arriving once the later one is shown: the later one stays offered.
         m.updateLater(serial: first)
-        XCTAssertEqual(m.face.footerAction, .showUpdate)
+        XCTAssertEqual(m.face.updateAction, .update(.install(digest: Self.digest, selection: m.updateSelection)))
+        checkCardOffer(m, visible: true)
         try await Task.sleep(nanoseconds: 100_000_000)
-        XCTAssertEqual(m.face.footerAction, .showUpdate)
+        XCTAssertEqual(m.face.updateAction, .update(.install(digest: Self.digest, selection: m.updateSelection)))
+        checkCardOffer(m, visible: true)
         XCTAssertEqual(w.stored?.later, false)
         XCTAssertTrue(w.checks.allOffMain)
     }
@@ -269,20 +300,22 @@ final class UpdateWindowTests: XCTestCase {
             u.later = { s in saving.on ? later(s) : .failed }
         }
         let m = try await offering(w)
-        m.perform(.showUpdate)
-        m.answer(nil)
-        XCTAssertNil(m.face.footerAction)
+        m.updateLater(serial: try XCTUnwrap(m.updateNotice?.serial))
+        XCTAssertNil(m.face.updateAction)
+        checkCardOffer(m, visible: false)
         for _ in 0 ..< 5 {
             m.poll()
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         XCTAssertEqual(w.stored?.later, false, "not saved yet")
-        XCTAssertNil(m.face.footerAction, "the stored copy, without the Later, does not bring it back")
+        XCTAssertNil(m.face.updateAction, "the stored copy, without the Later, does not bring it back")
         XCTAssertNil(m.settings.updateOffered)
+        checkCardOffer(m, visible: false)
         saving.on = true
         try await settle { m.poll(); return w.stored?.later == true }
         XCTAssertEqual(w.stored?.later, true, "saved again from the poll")
-        XCTAssertNil(m.face.footerAction)
+        XCTAssertNil(m.face.updateAction)
+        checkCardOffer(m, visible: false)
         XCTAssertTrue(w.checks.allOffMain)
     }
 
@@ -293,12 +326,11 @@ final class UpdateWindowTests: XCTestCase {
         let m = try await offering(w)
         w.checks.answer = { b in b == nil ? Self.upToDate() : UpdateCheckReport(outcome: .couldNotCheck(.notCurrent), clockBehind: false, checkedAt: Self.t0) }
         w.checks.hold = true                             // the plain check that follows waits
-        m.perform(.showUpdate)
-        m.answer(.installUpdate(digest: Self.digest, serial: m.updateNotice!.serial))
+        m.perform(try XCTUnwrap(m.face.updateAction))
         try await settle { w.checks.waiting == 1 }
         XCTAssertEqual(w.checks.bound, [nil, Self.digest, nil])
         XCTAssertEqual(m.updateNotice?.kind, .couldNotCheck)
-        XCTAssertNil(m.face.footerAction)
+        XCTAssertNil(m.face.updateAction)
         XCTAssertNotEqual(w.stored?.kind, .offer, "withdrawn in the records too")
         w.checks.release()
         try await settle { m.updateNotice?.kind == .upToDate }
@@ -308,8 +340,7 @@ final class UpdateWindowTests: XCTestCase {
     func testUpdateStagesTheReleaseItWasBoundTo() async throws {
         let w = world()
         let m = try await offering(w)
-        m.perform(.showUpdate)
-        m.answer(.installUpdate(digest: Self.digest, serial: m.updateNotice!.serial))
+        m.perform(try XCTUnwrap(m.face.updateAction))
         try await settle { m.question != nil }
         XCTAssertEqual(w.checks.bound.last, Self.digest)
         XCTAssertEqual(w.stages.staged.map(\.digest), [Self.digest])
@@ -324,12 +355,11 @@ final class UpdateWindowTests: XCTestCase {
         let w = world()
         let m = try await offering(w)
         w.stages.failure = UpdateStageFailure(why: .download("sha256"), leftover: nil)
-        m.perform(.showUpdate)
-        m.answer(.installUpdate(digest: Self.digest, serial: m.updateNotice!.serial))
+        m.perform(try XCTUnwrap(m.face.updateAction))
         try await settle { m.question != nil }
         XCTAssertEqual(m.question?.title, Questions.updateFailed(m.l).title)
         XCTAssertEqual(m.updateFailure, "download:sha256")
-        XCTAssertEqual(m.face.footerAction, .showUpdate, "the release is still offered")
+        XCTAssertEqual(m.face.updateAction, .update(.install(digest: Self.digest, selection: m.updateSelection)), "the release is still offered")
     }
 
     /// Staging folders left over from an earlier [Update] are cleaned up when the window starts (round 1, finding 1):
@@ -339,15 +369,13 @@ final class UpdateWindowTests: XCTestCase {
         let m = try await offering(w)
         XCTAssertEqual(w.stages.cleanUps, 1, "at launch")
         w.stages.failure = UpdateStageFailure(why: .staged("codesign"), leftover: w.stages.folder)
-        m.perform(.showUpdate)
-        m.answer(.installUpdate(digest: Self.digest, serial: m.updateNotice!.serial))
+        m.perform(try XCTUnwrap(m.face.updateAction))
         try await settle { m.question != nil }
         XCTAssertEqual(m.question?.title, Questions.updateFailed(m.l).title)
         // A failed exchange whose copy cannot be removed now says the same as any other failed exchange.
         let v = world { $0.discard = { _ in false } }
         let n = try await offering(v)
-        n.perform(.showUpdate)
-        n.answer(.installUpdate(digest: Self.digest, serial: n.updateNotice!.serial))
+        n.perform(try XCTUnwrap(n.face.updateAction))
         try await settle { n.question != nil }
         XCTAssertEqual(n.question?.title, Questions.updateFailed(n.l).title)
         XCTAssertTrue(FileManager.default.fileExists(atPath: v.stages.folder.path))
@@ -380,8 +408,7 @@ final class UpdateWindowTests: XCTestCase {
         let w = world()
         let m = try await offering(w)
         w.checks.answer = { b in b == nil ? Self.upToDate() : Self.offer("1.0.3", sequence: 3, digest: String(repeating: "e", count: 64)) }
-        m.perform(.showUpdate)
-        m.answer(.installUpdate(digest: Self.digest, serial: m.updateNotice!.serial))
+        m.perform(try XCTUnwrap(m.face.updateAction))
         try await settle { w.checks.bound.count == 3 && !m.updateChecking }
         XCTAssertEqual(w.stages.staged, [])
     }
@@ -391,8 +418,7 @@ final class UpdateWindowTests: XCTestCase {
         let w = world()
         let m = try await offering(w)
         w.checks.answer = { b in b == nil ? Self.upToDate() : UpdateCheckReport(outcome: .couldNotCheck(.notCurrent), clockBehind: false, checkedAt: Self.t0) }
-        m.perform(.showUpdate)
-        m.answer(.installUpdate(digest: Self.digest, serial: m.updateNotice!.serial))
+        m.perform(try XCTUnwrap(m.face.updateAction))
         try await settle { m.updateNotice?.kind == .upToDate }
         XCTAssertEqual(w.stages.staged, [])
         XCTAssertNil(m.question)
@@ -414,7 +440,7 @@ final class UpdateWindowTests: XCTestCase {
         try await settle { m.updateNotice != nil && !m.updateChecking }
         XCTAssertEqual(m.updateNotice?.serial, starters.serial)
         XCTAssertEqual(m.updateNotice?.kind, .upToDate)
-        XCTAssertNil(m.face.footerAction)
+        XCTAssertNil(m.face.updateAction)
         XCTAssertEqual(w.stored?.kind, .upToDate)
     }
 
@@ -434,13 +460,13 @@ final class UpdateWindowTests: XCTestCase {
         let starters = publishElsewhere(w, Self.upToDate())  // not yet seen by the window
         w.checks.release()
         try await settle { !m.updateChecking }
-        XCTAssertNil(m.face.footerAction, "an offer whose order is not known is not shown")
+        XCTAssertNil(m.face.updateAction, "an offer whose order is not known is not shown")
         XCTAssertNil(m.settings.updateOffered)
         XCTAssertTrue(m.settings.updateCouldNotCheck)
         saving.on = true
         try await settle { m.poll(); return m.updateNotice?.serial == starters.serial && !m.settings.updateCouldNotCheck }
         XCTAssertEqual(m.updateNotice?.kind, .upToDate)
-        XCTAssertNil(m.face.footerAction)
+        XCTAssertNil(m.face.updateAction)
         XCTAssertEqual(w.stored?.serial, starters.serial)
     }
 
@@ -464,8 +490,8 @@ final class UpdateWindowTests: XCTestCase {
         XCTAssertNil(m.settings.update, "neither the old result nor its Last checked time")
         XCTAssertNil(m.settings.updateOffered)
         XCTAssertNil(m.settings.updateDigest)
-        XCTAssertNil(m.face.footer)
-        XCTAssertNil(m.face.footerAction)
+        XCTAssertNil(m.face.update)
+        XCTAssertNil(m.face.updateAction)
 
         gate.open()
         try await settle { m.settings.update?.kind == .upToDate }
@@ -490,19 +516,19 @@ final class UpdateWindowTests: XCTestCase {
         m.startUpdates()
         try await settle { m.updateNotice != nil }
         XCTAssertEqual(m.updateNotice?.kind, .offer, "the stored notice is known")
-        XCTAssertNil(m.face.footerAction, "but offers nothing before this session's first check has even begun")
+        XCTAssertNil(m.face.updateAction, "but offers nothing before this session's first check has even begun")
         XCTAssertNil(m.settings.updateOffered)
         gate.open()
         try await settle { w.checks.waiting == 1 }
-        XCTAssertNil(m.face.footerAction)
+        XCTAssertNil(m.face.updateAction)
         w.checks.release()
         try await settle { m.updateNotice?.kind == .upToDate }
-        XCTAssertNil(m.face.footerAction)
+        XCTAssertNil(m.face.updateAction)
         // A check of this session that offers it: shown.
         w.checks.answer = { _ in Self.offer() }
         m.checkForUpdates()
-        try await settle { m.face.footerAction != nil }
-        XCTAssertEqual(m.face.footerAction, .showUpdate)
+        try await settle { m.face.updateAction != nil }
+        XCTAssertEqual(m.face.updateAction, .update(.install(digest: Self.digest, selection: m.updateSelection)))
     }
 
     /// Round 1, finding 5: an offer for a release at or below a build that ran here is not shown, and nothing is shown
@@ -515,7 +541,7 @@ final class UpdateWindowTests: XCTestCase {
         m.startUpdates()
         try await settle { m.updateNotice != nil && !m.updateChecking }
         XCTAssertEqual(m.updateNotice?.kind, .offer)
-        XCTAssertNil(m.face.footerAction, "a build at that sequence ran here")
+        XCTAssertNil(m.face.updateAction, "a build at that sequence ran here")
         // Not noted: nothing offered; noted on a later try, it is.
         let tries = Tries()
         let records = Box<UpdateRecordsFile>()
@@ -528,11 +554,11 @@ final class UpdateWindowTests: XCTestCase {
         let n = v.model
         n.startUpdates()
         try await settle { n.updateNotice != nil && !n.updateChecking }
-        XCTAssertNil(n.face.footerAction, "not shown before this build is noted as run")
+        XCTAssertNil(n.face.updateAction, "not shown before this build is noted as run")
         v.clock.now = Self.t0.addingTimeInterval(UpdateSchedule.noteRetry)
         n.poll()
-        try await settle { n.face.footerAction != nil }
-        XCTAssertEqual(n.face.footerAction, .showUpdate)
+        try await settle { n.face.updateAction != nil }
+        XCTAssertEqual(n.face.updateAction, .update(.install(digest: Self.digest, selection: n.updateSelection)))
     }
 
     /// Round 4: noting the build on a later try enables offers only with the records as that same change left them, so
@@ -549,16 +575,16 @@ final class UpdateWindowTests: XCTestCase {
         let m = w.model
         m.startUpdates()
         try await settle { m.updateNotice != nil && !m.updateChecking }
-        XCTAssertNil(m.face.footerAction, "not noted yet")
+        XCTAssertNil(m.face.updateAction, "not noted yet")
         _ = w.records.update { $0.releaseFloor = 3 }      // a newer build ran meanwhile
         await m.noteRunningAgain().value                    // its answer applied
-        XCTAssertNil(m.face.footerAction, "at the floor the note itself found")
+        XCTAssertNil(m.face.updateAction, "at the floor the note itself found")
         XCTAssertNil(m.settings.updateOffered)
         // Noted all the same: a later check's newer release is offered.
         publishElsewhere(w, Self.offer("1.0.4", sequence: 4))
         m.poll()
-        try await settle { m.face.footerAction != nil }
-        XCTAssertEqual(m.face.footerAction, .showUpdate)
+        try await settle { m.face.updateAction != nil }
+        XCTAssertEqual(m.face.updateAction, .update(.install(digest: Self.digest, selection: m.updateSelection)))
     }
 
     final class Box<T: AnyObject>: @unchecked Sendable {
@@ -573,8 +599,8 @@ final class UpdateWindowTests: XCTestCase {
         let m = try await offering(w)
         _ = w.records.update { $0.releaseFloor = 2 }
         m.poll()
-        try await settle { m.face.footerAction == nil }
-        XCTAssertNil(m.face.footerAction)
+        try await settle { m.face.updateAction == nil }
+        XCTAssertNil(m.face.updateAction)
         XCTAssertNil(m.settings.updateOffered)
     }
 
@@ -589,12 +615,12 @@ final class UpdateWindowTests: XCTestCase {
         let m = try await offering(w)
         looking.on = false
         m.poll()
-        try await settle { m.face.footerAction == nil }
-        XCTAssertNil(m.face.footerAction)
+        try await settle { m.face.updateAction == nil }
+        XCTAssertNil(m.face.updateAction)
         looking.on = true
         m.poll()
-        try await settle { m.face.footerAction != nil }
-        XCTAssertEqual(m.face.footerAction, .showUpdate)
+        try await settle { m.face.updateAction != nil }
+        XCTAssertEqual(m.face.updateAction, .update(.install(digest: Self.digest, selection: m.updateSelection)))
     }
 
     /// Holds looks at the records while armed: the desk waits, the window's main thread does not.
@@ -629,7 +655,7 @@ final class UpdateWindowTests: XCTestCase {
         publishElsewhere(w, Self.offer("1.0.3", sequence: 3))
         m.poll()
         try await settle { m.updateNotice?.version == "1.0.3" }
-        XCTAssertEqual(m.face.footerAction, .showUpdate)
+        XCTAssertEqual(m.face.updateAction, .update(.install(digest: Self.digest, selection: m.updateSelection)))
         XCTAssertEqual(w.checks.bound.count, 1)
         w.clock.now = Self.t0.addingTimeInterval(UpdateSchedule.interval)
         m.poll()
@@ -652,19 +678,19 @@ final class UpdateWindowTests: XCTestCase {
         try await settle { m.updateNotice != nil && m.settings.updateCouldNotCheck }
         XCTAssertEqual(m.updateNotice?.kind, .offer, "the stored notice is still known")
         XCTAssertTrue(m.settings.updateCouldNotCheck)
-        XCTAssertNil(m.face.footerAction, "nothing offered while checks cannot begin")
+        XCTAssertNil(m.face.updateAction, "nothing offered while checks cannot begin")
         XCTAssertNil(m.settings.updateOffered)
         tickets.on = true
         w.clock.now = Self.t0.addingTimeInterval(UpdateSchedule.noteRetry)
         m.poll()
-        try await settle { m.face.footerAction != nil }
-        XCTAssertEqual(m.face.footerAction, .showUpdate)
+        try await settle { m.face.updateAction != nil }
+        XCTAssertEqual(m.face.updateAction, .update(.install(digest: Self.digest, selection: m.updateSelection)))
         XCTAssertFalse(m.settings.updateCouldNotCheck)
         // Shown, then a check that cannot begin: hidden again, and Settings says so.
         tickets.on = false
         m.checkForUpdates()
         try await settle { m.settings.updateCouldNotCheck }
-        XCTAssertNil(m.face.footerAction)
+        XCTAssertNil(m.face.updateAction)
         XCTAssertNil(m.settings.updateOffered)
     }
 
@@ -691,7 +717,7 @@ final class UpdateWindowTests: XCTestCase {
         m.checkForUpdates()
         try await settle { !m.updateChecking }
         XCTAssertEqual(m.updateNotice?.version, "1.0.3")
-        XCTAssertNil(m.face.footerAction, "at the floor stored with it")
+        XCTAssertNil(m.face.updateAction, "at the floor stored with it")
         XCTAssertNil(m.settings.updateOffered)
     }
 
@@ -702,15 +728,17 @@ final class UpdateWindowTests: XCTestCase {
         let m = try await offering(w)
         _ = UpdateNoticeStore.ticket(w.records)
         m.poll()
-        try await settle { m.face.footerAction == nil }
-        XCTAssertNil(m.face.footerAction)
+        try await settle { m.face.updateAction == nil }
+        XCTAssertNil(m.face.updateAction)
         XCTAssertNil(m.settings.updateOffered)
+        checkCardOffer(m, visible: false)
         // Its result, saved at last: what it found decides.
         let n = UpdateNotice(Self.offer(), serial: UpdateNoticeStore.view(w.records)!.checkSerial)
         _ = UpdateNoticeStore.publish(n, w.records)
         m.poll()
-        try await settle { m.face.footerAction != nil }
-        XCTAssertEqual(m.face.footerAction, .showUpdate)
+        try await settle { m.face.updateAction != nil }
+        XCTAssertEqual(m.face.updateAction, .update(.install(digest: Self.digest, selection: m.updateSelection)))
+        checkCardOffer(m, visible: true)
     }
 
     // MARK: Settings
@@ -732,16 +760,20 @@ final class UpdateWindowTests: XCTestCase {
         XCTAssertEqual(m.settings.update?.kind, .couldNotCheck)
         XCTAssertEqual(m.settings.update?.clockBehind, true)
         XCTAssertNil(m.settings.updateOffered)
+        XCTAssertEqual(m.settings.updateRow(m.l)?.line, m.l.checkFailed)
+        XCTAssertNil(m.settings.updateRow(m.l)?.button?.command)
         w.checks.answer = { _ in Self.offer() }
         m.settings(.checkForUpdates)
         try await settle { m.settings.updateOffered != nil }
         XCTAssertEqual(m.settings.updateOffered, "1.0.2")
         XCTAssertEqual(m.settings.updateDigest, Self.digest)
+        checkCardOffer(m, visible: true)
         // While a check runs, nothing is offered, so Settings' [Update] runs nothing.
         w.checks.hold = true
         m.settings(.checkForUpdates)
         try await settle { w.checks.waiting == 1 }
         XCTAssertNil(m.settings.updateOffered)
+        checkCardOffer(m, visible: false)
         let during = w.checks.bound.count
         m.settings(.installUpdate(digest: Self.digest))
         XCTAssertFalse(m.updateInstalling, "nothing is offered, so no check runs")
@@ -749,6 +781,7 @@ final class UpdateWindowTests: XCTestCase {
         XCTAssertEqual(w.checks.bound.count, during)
         w.checks.release()
         try await settle { m.settings.updateOffered != nil }
+        checkCardOffer(m, visible: true)
         // [Update] runs a check bound to the release Settings showed; a digest it did not show runs nothing.
         m.settings(.installUpdate(digest: Self.digest))
         try await settle { w.checks.bound.last == Self.digest && !m.updateInstalling }

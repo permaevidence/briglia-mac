@@ -1,4 +1,5 @@
 import SwiftUI
+import HostKit
 
 /// The big button: the largest thing in the window and the only filled colour.
 public struct PowerButton: View {

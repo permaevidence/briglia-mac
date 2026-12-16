@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parse, check, source, checkHistoryWorkflow } from "../check_workflows.mjs";
-import { nodeVersion, read } from "../config.mjs";
+import { nodeVersion, read, sha256 } from "../config.mjs";
 import { github } from "../github.mjs";
 import { guard, plan, allowed, promote, promotionMode } from "../promote.mjs";
 import { fastRows } from "../prepromote.mjs";
@@ -118,6 +120,13 @@ test("testNoSecretIsReachableOutsideItsEnvironment", () => {
   assert.throws(() => check("release", w));
 });
 
+test("testAssemblyCopiesBothBreeStillsAndAllSixVideosIntoAppResources", () => {
+  const lines = read("../assemble_app.sh").split("\n");
+  const app = lines.indexOf("cd $REPO/App");
+  const copy = 'cp Resources/bree-{start,typing,return}{,-dark}.mp4 Resources/bree-still{,-dark}.png "$APP/Contents/Resources/"';
+  assert(app >= 0 && lines.indexOf(copy) > app);
+});
+
 test("testAssemblyIsTheBytesTheLocalSigningSigns", () => {
   const local = read("../build_app.sh"), assembly = read("../assemble_app.sh");
   assert.match(assembly, /shasum -a 256/);
@@ -213,6 +222,52 @@ test("testThePromotionRefusesAnUnreviewedShaAPathOffTheListOrRedCI", async t => 
     await assert.rejects(verify({ path }), /off-list/);
   }
   await assert.rejects(verify({ mode: "120000" }), /off-list/);
+});
+
+const contractPath = "App/Tests/HostKitTests/Resources/c2_receiver_contract.json";
+const contractBlob = "4c1c58e2f842444b2258a8963db39334340fdcf8";
+const contractBytes = () => readFileSync(new URL("../../../" + contractPath, import.meta.url));
+
+function verifyContract({ path = contractPath, mode = "100644", id = contractBlob, tipId = contractBlob } = {}) {
+  const original = history();
+  const git = (cmd, option, object, tip) => {
+    if (cmd === "cat-file" && option === "blob" && object === contractBlob) return contractBytes().toString();
+    const result = original(cmd, option, object, tip);
+    if (cmd !== "ls-tree") return result;
+    if (tip === sha) return result + "100644 blob " + tipId + "\t" + contractPath + "\0";
+    return result + mode + " blob " + id + "\t" + path + "\0";
+  };
+  return guard({ ...candidate, git, api: { call: () => promotion } });
+}
+
+test("promotion accepts the pinned receiver contract from the checkout", async () => {
+  const bytes = contractBytes();
+  assert.equal(sha256(bytes), "275d485cc8895237992849410c24265b53f2c5102a1f69906e9500ec7c887bc7");
+  assert.equal(createHash("sha1").update("blob " + bytes.length + "\0").update(bytes).digest("hex"), contractBlob);
+  assert(allowed(contractPath));
+  assert.deepEqual(await verifyContract(), plan(sha, tag));
+});
+
+test("promotion checks the receiver contract blob at the tip and before deduplicating history", async () => {
+  const wrong = "f".repeat(40);
+  await assert.rejects(verifyContract({ tipId: wrong }), /unexpected receiver contract blob/);
+  await assert.rejects(verifyContract({ id: wrong }), /unexpected receiver contract blob/);
+  // The tip already scanned this blob under App/Package.swift.
+  await assert.rejects(verifyContract({ id: "e".repeat(40) }), /unexpected receiver contract blob/);
+});
+
+test("promotion rejects receiver contract path variants and symlinks even with the pinned blob", async () => {
+  for (const path of [
+    contractPath.replace("c2_receiver_contract", "other"),
+    contractPath.replace(".json", "_copy.json"), contractPath + ".bak",
+    contractPath.replace(".json", ".JSON"), contractPath.replace("c2_", "C2_"),
+    contractPath.replace(".json", "xjson"), contractPath.replace("Resources/", "Resources/sub/"),
+    contractPath.replace("HostKitTests", "OtherTests"), "App/Resources/c2_receiver_contract.json",
+  ]) {
+    assert(!allowed(path));
+    await assert.rejects(verifyContract({ path }), /off-list/);
+  }
+  await assert.rejects(verifyContract({ mode: "120000" }), /off-list/);
 });
 
 test("testNoWorkflowPathPublishesStaging", async t => {

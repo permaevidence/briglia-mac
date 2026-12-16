@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct BrigliaApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var model = AppModel()
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
         Window(Flavor.appName, id: "main") {
@@ -18,6 +19,11 @@ struct BrigliaApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
+        // Keep the action alive even while there is no visible Root.
+        .onChange(of: ObjectIdentifier(model), initial: true) { _, _ in
+            model.connectUpdateWindow(open: { [openWindow] in openWindow(id: $0) },
+                                      activate: { NSApp.activate(ignoringOtherApps: true) })
+        }
 
         Window(Flavor.appName + " Settings", id: "settings") {
             if model.placing {

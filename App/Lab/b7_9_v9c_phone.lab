@@ -1,0 +1,31 @@
+wait 60 row=15
+vm pair
+wait 45 pairing=choose
+vm iphone
+wait 45 pairing=consent
+shot pairing-consent
+vm iphoneContinue
+wait 120 pairing=code
+vm simulateScan
+wait 180 pairing=paired
+wait 120 row=6
+wait 90 updateRow=v9-managed
+vm pairedDone
+wait 120 row=6
+wait 90 updateCheck=ready
+vm checkForUpdates
+wait 90 updateCheck=ready
+wait 90 updateRow=v9-both
+shot v9-phone
+assert updateRow=v9-both
+vm v9SubmitPhoneRequest
+wait 60 updateRow=v9-waiting
+shot v9-waiting
+assert updateRow=v9-waiting
+vm v9WaitingObserved
+wait 210 guest=v9-resumed
+wait 90 updateRow=v9-managed
+shot v9-resumed
+wait 720 transaction=verified
+sleep 10
+quit

@@ -71,7 +71,7 @@ public enum ProviderEvent: Equatable, Sendable {
     case serverName(String), serverAddress(String), quickFill(String), lookForModels, responses(Bool), saveServer
     /// Rows of the pane.
     case use(String), remove(String), replaceKey(String)
-    case cancelChange(String)
+    case cancelChange(String, request: ProviderRequest? = nil)
     case restart, openFullSettings
     /// Sign in with ChatGPT (plan §21.5.2) and the optional OpenRouter key after it (§21.5.2a).
     case signIn, cancelSignIn, signInLate, signInPaste(String), sendPaste, startAgain
@@ -111,6 +111,28 @@ public struct ProvidersPane: Equatable, Sendable {
     }
     /// Tickets whose cancellation is under way.
     public var cancelling: Set<String> = []
+    var routeRequest: ProviderRequest?
+    var routeStatusCurrent = false
+
+    func concernsRoute(_ ticket: String) -> Bool {
+        guard let routeRequest else { return false }
+        if routeRequest.ticket == ticket { return true }
+        guard case .list(let rows)? = status?.pending else { return false }
+        return rows.contains { $0.ticket == ticket && $0.requestID == routeRequest.id }
+    }
+
+    func canCancel(_ ticket: String) -> Bool {
+        guard !cancelling.contains(ticket), !journalUnreadable else { return false }
+        guard concernsRoute(ticket), let request = routeRequest else { return true }
+        guard routeStatusCurrent, !stale, !readFailed, request.ticket == ticket,
+              let rows = status?.routePending else { return false }
+        let matches = rows.filter { $0.requestID == request.id }
+        return matches.count == 1 && matches[0].ticket == ticket && !matches[0].applying
+    }
+
+    func cancelEvent(_ ticket: String) -> ProviderEvent {
+        .cancelChange(ticket, request: concernsRoute(ticket) ? routeRequest : nil)
+    }
     /// Said once: `not_confirmed`, `restart_needed`, `applying_now`, `already_applied`, or `refused:<code>`. Any new
     /// notice forgets which change the previous one was about.
     public var notice: String? { didSet { noticeRequest = nil } }
@@ -648,8 +670,8 @@ struct ProvidersPaneView: View {
                                     .font(Theme.body(12)).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
                                 Spacer()
                                 if !w.applying {
-                                    Button(l("Cancel the change", "Annulla la modifica")) { send(.cancelChange(w.ticket)) }.buttonStyle(Pill(filled: false, small: true))
-                                        .disabled(pane.cancelling.contains(w.ticket))
+                                    Button(l("Cancel the change", "Annulla la modifica")) { send(pane.cancelEvent(w.ticket)) }.buttonStyle(Pill(filled: false, small: true))
+                                        .disabled(!pane.canCancel(w.ticket))
                                 }
                             }
                         }
@@ -749,6 +771,8 @@ struct ProvidersPaneView: View {
 
     @ViewBuilder private func noticeText(_ notice: String) -> some View {
         switch notice {
+        case "route_warning":
+            Text(l.routeWarning).font(Theme.body(11.5)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
         case "not_confirmed":
             Text(l("Briglia could not confirm whether the change was saved. The settings below are as they are now.",
                    "Briglia non è riuscito a confermare se la modifica è stata salvata. Le impostazioni qui sotto sono quelle di adesso."))

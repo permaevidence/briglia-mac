@@ -1,0 +1,10 @@
+wait 60 row=6
+wait 60 offer=1.0.2
+wait 60 updateRow=legacy-offer
+vm showUpdateNotice
+shot legacy-offer
+assert updateRow=legacy-offer
+answer yes installUpdate
+wait 180 transaction=verified
+sleep 10
+quit

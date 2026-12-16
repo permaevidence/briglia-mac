@@ -1,4 +1,5 @@
 import Darwin
+import StarterCore
 import XCTest
 @testable import HostKit
 
@@ -28,6 +29,20 @@ extension UpdateInstallTests {
         let lock = try XCTUnwrap(UpdateLockHold.take(paths, limit: 1))
         defer { lock.release() }
         return swapper.swap(staged, installed: installed, runningVersion: "1.0.1", runningSequence: 1, holding: lock)
+    }
+
+    func testVerifiedAppSwapPreservesAdoptionIDForNewStarter() async throws {
+        let host = HostUpdates(paths: paths, configured: { true })
+        var adoption = Adoption(executable: scratch.appendingPathComponent("briglia").path, dataRoot: scratch.path)
+        adoption.adoptionID = UpdateNotice.freshID()
+        XCTAssertTrue(host.adoptionFile.store(adoption))
+        let (swapper, staged, installed, _, _) = try await swapWorld()
+        defer { staged.staging.release() }
+        guard case .verified = try swapHolding(swapper, staged, installed) else { return XCTFail() }
+        let successor = HostUpdates(paths: paths, configured: { true })
+        var restored = try XCTUnwrap(successor.adoptionFile.read().value)
+        XCTAssertTrue(successor.prepareAdoption(&restored, needsID: true))
+        XCTAssertEqual(restored, adoption)
     }
 
     func testASwapPutsTheNewAppInPlaceAndProvesIt() async throws {

@@ -1,0 +1,14 @@
+wait 90 transaction=rolled_back
+wait 90 row=6
+wait 120 updateRow=v9-installed
+wait 90 updateCheck=ready
+vm checkForUpdates
+wait 90 updateCheck=ready
+wait 90 updateRow=v9-partial
+vm showUpdateNotice
+shot v9-partial
+assert updateRow=v9-partial
+answer yes installUpdate
+wait 720 transaction=verified
+sleep 10
+quit

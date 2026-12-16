@@ -1,0 +1,7 @@
+wait 180 transaction=complete
+wait 40 version=1.0.2
+wait 120 row=6
+wait 60 updateCheck=ready
+wait 60 updateRow=legacy
+shot legacy-after
+quit

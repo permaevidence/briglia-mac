@@ -137,6 +137,8 @@ public struct PendingOperation: Codable, Equatable, Sendable {
     public var condition: StopCondition?
     public var attempt: Attempt?
     public var supersededOnce: Bool
+    /// An app transaction's switch or a successor recovering its hosted child.
+    public var updateHandover: Bool?
     /// The forced path of §6.5 was started for this Stop: every later pass continues it.
     public var forced: Bool?
     public var at: Int
@@ -159,7 +161,7 @@ public struct PendingOperation: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case schema, id, kind, phase, counterAtRecord = "counter_at_record", whenIdle = "when_idle"
         case cancelling, target, condition, attempt, supersededOnce = "superseded_once", forced, at
-        case acknowledged, phoneBaseline = "phone_baseline"
+        case acknowledged, phoneBaseline = "phone_baseline", updateHandover = "update_handover"
     }
 }
 
@@ -185,6 +187,8 @@ public struct ExitRecord: Codable, Equatable, Sendable {
 /// beside it and are not needed by the rules.
 public struct Adoption: Codable, Equatable, Sendable {
     public var schema: Int = 1
+    /// Absent on records written before 0.1.4.
+    public var adoptionID: String?
     public var executable: String
     public var dataRoot: String
     public var hostedConsent: Bool
@@ -201,7 +205,7 @@ public struct Adoption: Codable, Equatable, Sendable {
         self.hostedEstablished = hostedEstablished; self.permissionsPassed = permissionsPassed; self.lastSeq = lastSeq
     }
     enum CodingKeys: String, CodingKey {
-        case schema, executable, dataRoot = "data_root", hostedConsent, hostedEstablished
+        case schema, adoptionID = "adoption_id", executable, dataRoot = "data_root", hostedConsent, hostedEstablished
         case permissionsPassed, permissionsBeforeFull, lastSeq = "last_seq"
     }
 }

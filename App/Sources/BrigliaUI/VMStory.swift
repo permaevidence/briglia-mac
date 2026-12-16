@@ -19,6 +19,9 @@ public enum VMStory {
         switch command {
         case "quit": return words.count == 1
         case "assert": return words == ["assert", "updateDisplay=clean"] || words == ["assert", "provider=routerSelected"]
+            || words == ["assert", "updateRow=legacy-offer"]
+            || (words.count == 2 && ["updateRow=v9-both", "updateRow=v9-off", "updateRow=v9-partial",
+                                       "updateRow=v9-waiting"].contains(name))
         case "wait": return words.count == 3 && seconds(name) && words[2].contains("=")
         case "sleep": return words.count == 2 && seconds(name)
         case "shot": return words.count == 2 && LabPaths.plainName(name)
@@ -51,8 +54,9 @@ public enum VMStory {
             }
         }
         return args.count == 1 && [
+            "v9HoldProviderTurn", "v9SubmitPhoneRequest", "v9WaitingObserved",
             "checkForUpdates", "showUpdateNotice", "installFromSettings", "copyCommand", "checkAgain",
-            "install", "repair", "tryAgain", "details", "providerAdd", "providerClose", "openrouter",
+            "install", "repair", "tryAgain", "details", "providerAdd", "providerClose", "openrouter", "skipSetupRouterKey",
             "server", "serverModels", "serverSave", "routerSave", "chatgpt", "signIn", "cancelSignIn",
             "cancelEarlier", "pasteCallback", "voiceKey", "interruptChild", "pair", "iphone", "iphoneContinue", "simulateScan",
             "newCode", "pairedDone", "telegram", "telegramBegin", "telegramStart", "telegramAccept", "telegramReject",
@@ -108,22 +112,41 @@ public enum VMStory {
         return parts[1]
     }
 
+    /// Existing driver stories pause to photograph the offer before clicking.
+    /// No question is opened and the driver never reconstructs a selection.
+    public static func rowAction(_ model: AppModel) -> Action? {
+        guard model.question == nil, let button = model.face.update?.button, !button.disabled,
+              case .install = button.command else { return nil }
+        return .update(button.command)
+    }
+
     public static func perform(_ line: String, on model: AppModel) -> Bool {
+        perform(line, on: model, v9Write: { savePrivate("", $0) })
+    }
+
+    static func perform(_ line: String, on model: AppModel, v9Write: (String) -> Bool) -> Bool {
         guard accepts(line), line.hasPrefix("vm "), !model.placing else { return false }
         let args = line.split(separator: " ").dropFirst().map(String.init)
         let sheet = model.settings.providers.sheet
         let pairing = model.pairingScreen
         switch args[0] {
+        case "v9HoldProviderTurn", "v9SubmitPhoneRequest", "v9WaitingObserved":
+            let observed = args[0] == "v9WaitingObserved"
+            guard holds("updateRow", observed ? "v9-waiting" : "v9-both", on: model) else { return false }
+            if args[0] == "v9SubmitPhoneRequest" && model.snapshot?.owner?.phonesPaired != 1 { return false }
+            let file = observed ? "v9-observed" : (args[0] == "v9HoldProviderTurn" ? "v9-hold" : "v9-submit")
+            return v9Write(file)
         case "checkForUpdates":
             guard !model.updateChecking, !model.settings.updateInstalling else { return false }
             model.settings(.checkForUpdates)
             return model.updateChecking
         case "showUpdateNotice":
-            guard model.face.footerAction == .showUpdate, model.question == nil else { return false }
-            model.perform(.showUpdate)
+            return rowAction(model) != nil
         case "installFromSettings":
-            guard let digest = model.settings.updateDigest, model.updateOffered()?.digest == digest else { return false }
-            model.settings(.installUpdate(digest: digest))
+            guard let digest = model.settings.updateDigest, model.updateOffered()?.digest == digest,
+                  let button = model.settings.updateRow(model.l)?.button, !button.disabled,
+                  case .install(let shown, _) = button.command, digest == shown else { return false }
+            model.settings(button.command.event)
         case "copyCommand":
             guard case .reinstall(let r) = model.setup else { return false }
             model.setup(.copyCommand)
@@ -149,6 +172,10 @@ public enum VMStory {
         case "providerClose":
             guard sheet?.busy == false else { return false }
             model.provider(.close)
+        case "skipSetupRouterKey":
+            guard holds("provider", "routerKeyRendered", on: model) else { return false }
+            model.setup(.skipOpenRouter)
+            return model.setup == .provider(.skipWarning)
         case "chatgpt", "server", "openrouter":
             guard sheet?.page == .choose else { return false }
             model.provider(.choose(args[0] == "chatgpt" ? .chatgpt : args[0] == "server" ? .server : .openrouter))
@@ -262,6 +289,54 @@ public enum VMStory {
         return row.id == "server:" + binding && row.model == "vm-model"
     }
 
+    static func vmUnifiedRow(_ condition: String, on model: AppModel) -> Bool {
+        guard !model.needsSetup, model.question == nil, !model.placing, let snapshot = model.snapshot else { return false }
+        let selection = model.updateSelection
+        let row = model.face.update
+        let l = L(model.lang, name: model.face.name)
+        func offered() -> Bool {
+            guard let offer = model.updateOffered(), offer.version == "1.0.2",
+                  selection.offerID != nil, selection.request != nil else { return false }
+            return rowAction(model) == .update(.install(digest: offer.digest, selection: selection))
+        }
+        switch condition {
+        case "updateRow=v9-off":
+            return selection.route == .off && selection.installationID != nil && snapshot.engineSubmissionID == nil &&
+                row?.button?.title == l.updateBriglia && offered()
+        case "updateRow=v9-saved":
+            return selection.route == .off && snapshot.engineSubmissionID != nil &&
+                row?.line == l.offSubmission && row?.button == nil
+        default: break
+        }
+        guard selection.route == .unified, snapshot.ownerParentedHere == true,
+              let owner = snapshot.owner, owner.ownerKind == "host", let updates = owner.updates else { return false }
+        let original = owner.version == "0.2.84" && owner.sequence == 9101
+        let upgraded = owner.version == "0.2.85" && owner.sequence == 9102
+        switch condition {
+        case "updateRow=v9-managed": return original
+        case "updateRow=v9-installed": return upgraded && updates.explicitlyIdle == true
+        case "updateRow=v9-both":
+            return original && updates.explicitlyIdle == true && updates.cli?.check == .ok &&
+                updates.cli?.eligible == true && updates.cli?.latest?.version == "0.2.85" &&
+                updates.cli?.latest?.sequence == 9102 && row?.button?.title == l.updateBriglia && offered()
+        case "updateRow=v9-waiting":
+            guard original, let intent = updates.active, intent.waitingFor == .free,
+                  intent.steps.map(\.state) == [.waiting, .wanted], intent.canCancel,
+                  let button = row?.button, !button.disabled, button.command == .cancel(id: intent.id) else { return false }
+            return row?.line == l("Will finish when {name} is free.", "Si completerà quando {name} avrà finito il lavoro in corso.")
+        case "updateRow=v9-partial":
+            guard upgraded, updates.explicitlyIdle == true, let intent = snapshot.settledUpdate,
+                  intent.outcome == .partial, intent.steps.map(\.state) == [.done, .failed],
+                  row?.button?.title == l("Try again", "Riprova"), offered() else { return false }
+            return row?.line == l("Briglia's engine was updated, but Briglia for Mac couldn't be.",
+                                  "Il motore di Briglia è stato aggiornato, ma Briglia per Mac no.")
+        case "updateRow=v9-done":
+            return upgraded && updates.explicitlyIdle == true && snapshot.settledUpdate?.outcome == .done &&
+                row?.line == l.brigliaCurrent && row?.button == nil
+        default: return false
+        }
+    }
+
     public static func holds(_ field: String, _ value: String, on model: AppModel) -> Bool {
         guard !model.placing else { return false }
         let pane = model.settings.providers
@@ -303,6 +378,12 @@ public enum VMStory {
                 return !model.needsSetup && model.settings.pane == .providers && !model.providerChangeBlocked &&
                     !pane.readFailed && sheet == nil && localActive(pane.status, binding: id)
             case "routerActive": return !model.providerChangeBlocked && sheet == nil && pane.status?.openRouter?.inUse == true
+            case "setupServerActive":
+                // Server saves refresh the list directly. Only the key page sets readBack.
+                guard model.needsSetup, model.setup == .provider(.details), let sheet, sheet.page == .server,
+                      sheet.saved, !sheet.busy, sheet.pendingRequest == nil, !model.providerChangeBlocked,
+                      !pane.readFailed, let active = pane.status?.activeServer else { return false }
+                return active.name == "Guest" && active.model == "vm-model"
             case "saved": return sheet?.saved == true && sheet?.readBack == "done"
             case "router": return sheet?.saved == true && sheet?.readBack == "done" &&
                 pane.status?.rows.contains(where: { $0.id == "openrouter" && $0.inUse }) == true
@@ -321,10 +402,29 @@ public enum VMStory {
             }
         case "pairing": return pairingState(model.pairingScreen) == value
         case "guest":
+            if ["guest=v9-provider-busy", "guest=v9-resumed"].contains(field + "=" + value) {
+                return FileManager.default.fileExists(atPath: VMRun.root.appendingPathComponent(value).path)
+            }
             guard ["reinstalled", "answered", "awakeBeforeOffChecked", "awakeOffChecked"].contains(value) else { return false }
             return FileManager.default.fileExists(atPath: VMRun.root.appendingPathComponent(value).path)
         case "leave": return model.settings.leaving == value
-        case "offer": return model.updateOffered()?.version == value && model.face.footerAction == .showUpdate
+        case "offer": return model.updateOffered()?.version == value && rowAction(model) != nil
+        case "updateRow":
+            if value.hasPrefix("v9-") { return vmUnifiedRow(field + "=" + value, on: model) }
+            let selection = model.updateSelection
+            guard !model.needsSetup, model.question == nil, selection.route == .legacy,
+                  selection.request == nil, let row = model.face.update, !row.warning,
+                  let line = model.l.updateMessage(nil, route: .legacy, saved: false),
+                  !line.isEmpty, row.line == line else { return false }
+            switch field + "=" + value {
+            case "updateRow=legacy":
+                return model.updateOffered() == nil && row.button == nil
+            case "updateRow=legacy-offer":
+                guard let offer = model.updateOffered(), selection.offerID != nil,
+                      let button = row.button, button.title == model.l.updateBriglia else { return false }
+                return rowAction(model) == .update(.install(digest: offer.digest, selection: selection))
+            default: return false
+            }
         case "updateCheck":
             // Wait past launch, even if the starter now owns the latest notice.
             return value == "ready" && model.vmCheckAttempt > 0 && !model.updateChecking &&
@@ -332,18 +432,20 @@ public enum VMStory {
         case "updateDisplay":
             let settings = model.settings
             let face = model.face
+            let card = settings.updateRow(model.l)
             return value == "clean" && settings.pane == .general && model.vmRecoveryNoticeIsClean &&
                 model.updateOffered() == nil && settings.updateOffered == nil && settings.updateDigest == nil &&
-                face.footer == nil && face.footerAction == nil
+                card?.line == nil && card?.button?.command == nil &&
+                face.update == nil && face.updateAction == nil
         case "notice":
             guard let notice = model.vmCheckedNotice, notice.kind != .offer,
-                  model.updateOffered() == nil, model.settings.updateDigest == nil, model.face.footerAction != .showUpdate
+                  model.updateOffered() == nil, model.settings.updateDigest == nil, model.face.updateAction == nil
             else { return false }
             if value == "network:state" { return notice.failure?.hasPrefix("network:state_") == true }
             return notice.kind.rawValue == value || notice.failure == value
         case "failure": return model.updateFailure == value
         case "version": return Flavor.releaseVersion == value
-        case "action": return model.question?.action.kind == value
+        case "action": return (model.question?.action ?? rowAction(model))?.kind == value
         case "transaction":
             return UpdateTransactionFile.read(model.installPaths).value?.phase.rawValue == value
         default: return false

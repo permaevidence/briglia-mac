@@ -31,6 +31,27 @@ const BU = "scripts/release/bundle.mjs";
 const SG = "scripts/release/sign.mjs";
 const SCAN = "scripts/release_config_check.sh";
 
+// A failure in either named test would count as caught. Plant each shared rule
+// separately so each flavour has to catch its own omission.
+const updateMarkers = " refuses each VM-only update marker, symbol and staged signing descriptor";
+const storyIds = " refuses guest story ids in content, filenames and numbered evidence directories";
+const guestListener = " refuses the guest provider and other paths on its listener independently";
+const isolatedCommands = " refuses isolated VM commands, conditions and driver literals";
+
+function omitMark(id, flavor, mark, test = updateMarkers, array = "VM_TEXT") {
+  const anchor = 'if [[ $FLAVOR == release || $FLAVOR == tester ]]; then VM_TEXT+=("${VM_ONLY[@]}"); fi';
+  // zsh :# removes only the exact array element, leaving overlapping marks intact.
+  const filter = `${array}=("\${(@)${array}:#${mark}}")`;
+  return [id, SCAN, anchor, `${anchor}\nif [[ $FLAVOR == ${flavor} ]]; then ${filter}; fi`,
+    `the ${flavor} scan omits the ${mark} marker`, [flavor + test]];
+}
+
+function omitTesterCommand(id, name) {
+  return [id, SCAN, 'rb"vm [a-z][A-Za-z]+"',
+    `rb"vm (?!${name}\\b)[a-z][A-Za-z]+" if sys.argv[2] == "tester" else rb"vm [a-z][A-Za-z]+"`,
+    `the tester scan no longer recognises vm ${name} as a story command`, ["tester" + isolatedCommands]];
+}
+
 // [id, file, anchor (exactly once), replacement, what it breaks, the test(s) whose assertion must catch it | "control"]
 export const BREAKS = [
   ["R1", P, 'console.log("Would verify private main, owner promotion, history and prepromote record"',
@@ -103,6 +124,55 @@ export const BREAKS = [
   ["VN20", SCAN, ' "vmRouterModelFieldMounted"', "",
     "the release scan misses the setup custom model field marker in resources and symbols",
     ["release refuses VM driver names independently in resources and symbols"]],
+  // M4a: VM-only markers in release and tester bundles.
+  omitMark("VS1", "release", "updateRow"),
+  omitMark("VS2", "tester", "updateRow"),
+  omitMark("VS3", "release", "setup=openrouter-skip"),
+  omitMark("VS4", "tester", "setup=openrouter-skip"),
+  omitMark("VS5", "release", "vm-cli-socket.log"),
+  omitMark("VS6", "tester", "vm-cli-socket.log"),
+  omitMark("VS7", "release", "slash-upgrade"),
+  omitMark("VS8", "tester", "slash-upgrade"),
+  omitMark("VS9", "release", "vmSocketCategory", updateMarkers, "VM_CODE"),
+  omitMark("VS10", "tester", "vmSocketCategory", updateMarkers, "VM_CODE"),
+  omitMark("VS11", "release", "vmSocketRecord", updateMarkers, "VM_CODE"),
+  omitMark("VS12", "tester", "vmSocketRecord", updateMarkers, "VM_CODE"),
+  ["VS13", SCAN, '    rb"|updateRow=legacy(?:-offer)?"\n', "",
+    "the release scan no longer recognises standalone legacy update row conditions",
+    ["release refuses standalone VM conditions while allowing shared production words"]],
+  ["VS14", SCAN, "openrouter-key|openrouter-skip|provider-choice", "openrouter-key|provider-choice",
+    "the release scan no longer recognises setup=openrouter-skip as a story condition",
+    ["release refuses standalone VM conditions while allowing shared production words"]],
+  omitMark("VS15", "release", "b7-cli-"),
+  omitMark("VS16", "tester", "b7-cli-"),
+  ["VS17", SCAN, "or staged_key(data):", 'or (sys.argv[2] != "release" and staged_key(data)):',
+    "the release scan accepts a renamed staged public-key descriptor", ["release" + updateMarkers]],
+  ["VS18", SCAN, "or staged_key(data):", 'or (sys.argv[2] != "tester" and staged_key(data)):',
+    "the tester scan accepts a renamed staged public-key descriptor", ["tester" + updateMarkers]],
+  omitMark("VS19", "release", "5_v1_05_latest", storyIds),
+  omitMark("VS20", "tester", "5_v1_05_latest", storyIds),
+  omitMark("VS21", "release", "9_v9f_01_legacy", storyIds),
+  omitMark("VS22", "tester", "9_v9f_01_legacy", storyIds),
+  omitMark("VS23", "release", "9_v9f_02_install", storyIds),
+  omitMark("VS24", "tester", "9_v9f_02_install", storyIds),
+  omitMark("VS25", "release", "9_v9f_03_recover", storyIds),
+  omitMark("VS26", "tester", "9_v9f_03_recover", storyIds),
+  ["VS27", SCAN, "for entry in dirs + files:",
+    'for entry in [d for d in dirs if sys.argv[2] != "release" or not re.match("[0-9]+-", d)] + files:',
+    "the release scan skips numbered evidence directory names", ["release" + storyIds]],
+  ["VS28", SCAN, "for entry in dirs + files:",
+    'for entry in [d for d in dirs if sys.argv[2] != "tester" or not re.match("[0-9]+-", d)] + files:',
+    "the tester scan skips numbered evidence directory names", ["tester" + storyIds]],
+  omitMark("VS29", "release", "127.0.0.1:47393", guestListener),
+  omitMark("VS30", "tester", "127.0.0.1:47393", guestListener),
+  omitTesterCommand("VS31", "server"),
+  omitTesterCommand("VS32", "serverSave"),
+  omitTesterCommand("VS33", "providerClose"),
+  omitTesterCommand("VS34", "showUpdateNotice"),
+  omitTesterCommand("VS35", "skipSetupRouterKey"),
+  omitMark("VS36", "tester", "vm-model", isolatedCommands),
+  omitMark("VS37", "release", "vm-v9f-record-sockets"),
+  omitMark("VS38", "tester", "vm-v9f-record-sockets"),
   ["S1", PR, "  assert(MATTEO !== PROMOTER && MATTEO !== owner, \"the owner and promoter cannot review\");\n  assert.equal(PROMOTER, owner);\n  assert.equal(MATTEO, reviewer.login);\n  for (const name of [\"tap-1-apple-signing\", \"mac-publish\", \"tap-2-publish-release\"]) {\n    const path = \"/environments/\" + name;\n    const env = await call(path);\n    assert.equal(env.can_admins_bypass, false, name + \" admin bypass\");\n    assert.equal(env.deployment_branch_policy?.custom_branch_policies, true);\n    assert.equal(env.deployment_branch_policy.protected_branches, false);\n    const reviewers = env.protection_rules.filter(r => r.type === \"required_reviewers\");\n    if (name === \"mac-publish\") {\n      assert.equal(reviewers.length, 0, \"automatic publication must not require a third tap\");\n    } else {\n      assert.equal(reviewers.length, 1);\n      const list = reviewers[0].reviewers;\n      assert.equal(reviewers[0].prevent_self_review, true, name + \" self-review\");\n      assert(list.length === 1 && list[0].type === \"User\" && list[0].reviewer.id === reviewer.id &&\n        list[0].reviewer.login === MATTEO, name + \" reviewer\");", "  assert.equal(PROMOTER, owner);\n  for (const name of [\"tap-1-apple-signing\", \"mac-publish\", \"tap-2-publish-release\"]) {\n    const path = \"/environments/\" + name;\n    const env = await call(path);\n    assert.equal(env.can_admins_bypass, false, name + \" admin bypass\");\n    assert.equal(env.deployment_branch_policy?.custom_branch_policies, true);\n    assert.equal(env.deployment_branch_policy.protected_branches, false);\n    const reviewers = env.protection_rules.filter(r => r.type === \"required_reviewers\");\n    if (name === \"mac-publish\") {\n      assert.equal(reviewers.length, 0, \"automatic publication must not require a third tap\");\n    } else {\n      assert.equal(reviewers.length, 1);\n      const list = reviewers[0].reviewers;\n      assert.equal(reviewers[0].prevent_self_review, true, name + \" self-review\");\n      assert(list.length === 1 && list[0].type === \"User\" && true &&\n        list[0].reviewer.login === MATTEO, name + \" reviewer\");", "the promoter (the account on this Mac) accepted as tap reviewer", ["only Matteo's pinned phone account can review and self-review is forbidden"]],
   ["S2", PR, "      assert.equal(reviewers[0].prevent_self_review, true, name + \" self-review\");\n", "", "a tap environment without prevent self-review accepted", ["only Matteo's pinned phone account can review and self-review is forbidden"]],
   ["S3", PR, "list[0].reviewer.id === reviewer.id &&", "true &&", "the reviewer matched by login only, not by the pinned id", ["only Matteo's pinned phone account can review and self-review is forbidden"]],

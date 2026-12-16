@@ -1,0 +1,6 @@
+wait 240 transaction=complete
+wait 40 version=1.0.2
+wait 90 row=15
+wait 90 updateRow=v9-saved
+shot v9-saved
+quit

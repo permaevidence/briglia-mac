@@ -24,6 +24,16 @@ public struct UpdateNotice: Codable, Equatable, Sendable {
     public var sequence: Int?
     /// Its `manifest_sha256`: [Update] is bound to it.
     public var digest: String?
+    // Schema 1 additions. Synthesized Codable uses decodeIfPresent for each.
+    public var offerID: String?
+    public var hostAPI: Int?
+    public var appCDHash: String?
+    public var starterCDHash: String?
+
+    static func freshID() -> String {
+        var random = SystemRandomNumberGenerator()
+        return String(format: "%016llx%016llx", UInt64.random(in: .min ... .max, using: &random), UInt64.random(in: .min ... .max, using: &random))
+    }
     /// Why the check could not decide (for the log; Settings says "Couldn't check for updates").
     public var failure: String?
     /// This Mac's clock was more than a day behind the authority's: Settings says "Check this Mac's date and time".
@@ -46,6 +56,10 @@ public struct UpdateNotice: Codable, Equatable, Sendable {
         case .offer(let o):
             self.init(serial: serial, kind: .offer, checkedAt: report.checkedAt, version: o.manifest.version, sequence: o.manifest.sequence,
                       digest: o.manifest.digest, clockBehind: report.clockBehind)
+            offerID = Self.freshID()
+            hostAPI = o.manifest.hostAPI
+            appCDHash = o.manifest.appCDHash
+            starterCDHash = o.manifest.starterCDHash
         case .upToDate: self.init(serial: serial, kind: .upToDate, checkedAt: report.checkedAt, clockBehind: report.clockBehind)
         case .waiting: self.init(serial: serial, kind: .waiting, checkedAt: report.checkedAt, clockBehind: report.clockBehind)
         case .couldNotCheck(let f):
@@ -81,13 +95,17 @@ public struct UpdateView: Equatable, Sendable {
     public var notice: UpdateNotice?
     /// Every build of this app that ran here (§8.5).
     public var floor: Int
+    public var engineNotices: [UpdateRecords.EngineNotice] = []
     /// The last ticket handed to a check as it began.
     public var checkSerial: Int
     public init(notice: UpdateNotice?, floor: Int, checkSerial: Int) {
         self.notice = notice; self.floor = floor; self.checkSerial = checkSerial
     }
 
-    init(_ r: UpdateRecords) { self.init(notice: r.notice, floor: r.releaseFloor, checkSerial: r.checkSerial) }
+    init(_ r: UpdateRecords) {
+        self.init(notice: r.notice, floor: r.releaseFloor, checkSerial: r.checkSerial)
+        engineNotices = r.engineNotices
+    }
 
     /// The stored notice while it is the last word: no check that began after it is still to publish (one in flight,
     /// one whose result could not be saved, or one whose notice can no longer be read). Otherwise nothing is current,
@@ -137,6 +155,13 @@ public enum UpdateNoticeStore {
     /// retry after a failed save) keeps a [Later] made on it.
     public static func publish(_ notice: UpdateNotice, _ records: UpdateRecordsAccess) -> Published {
         records.update { r -> Published in
+            // Resolve identity inside the publication lock, including checks begun
+            // concurrently in the window and starter. A withdrawal breaks continuity.
+            var notice = notice
+            if notice.kind == .offer, notice.offerID != nil, let old = r.notice,
+               old.kind == .offer, old.digest == notice.digest, let existing = old.offerID {
+                notice.offerID = existing
+            }
             if let current = r.notice, current.serial > notice.serial { return .superseded(UpdateView(r)) }
             r.notice = UpdateNotice.later(of: r.notice, notice)
             return .published(UpdateView(r))

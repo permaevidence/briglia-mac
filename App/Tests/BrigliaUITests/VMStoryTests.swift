@@ -101,6 +101,210 @@ final class VMStoryTests: XCTestCase {
         XCTAssertTrue(SignIn.acceptsAddress(URL(string: "http://127.0.0.1:47393/api/accounts/authorize?x")!))
     }
 
+    func testLegacyRowRequiresTheMainWindowAndTheHostedOwner() {
+        let model = AppModel(outside: AppOutside())
+        model.background = .enabled
+        let hosted = Screenshots.snap(view: "running", owner: Screenshots.owner(), own: true)
+        model.snapshot = hosted
+        func legacy() -> Bool { VMStory.holds("updateRow", "legacy", on: model) }
+        XCTAssertFalse(legacy())
+        model.onboarding.termsAccepted = Onboarding.termsVersion
+        model.onboarding.warningAccepted = Onboarding.warningVersion
+        model.onboarding.setupCompleted = true
+        for language in [Lang.en, .it] {
+            model.lang = language
+            XCTAssertTrue(legacy())
+            XCTAssertFalse(VMStory.holds("updateRow", "legacy-offer", on: model))
+            XCTAssertFalse(VMStory.holds("updateRow", "unknown", on: model))
+            XCTAssertNil(VMStory.rowAction(model))
+        }
+        model.snapshot?.ownerIsOwnChild = false
+        XCTAssertFalse(legacy())
+        model.snapshot = hosted
+        model.snapshot?.owner?.capabilities = ["unified_updates"]
+        XCTAssertFalse(legacy())
+        model.snapshot = Screenshots.snap(view: "off", desired: "stopped")
+        XCTAssertFalse(legacy())
+        XCTAssertTrue(VMStory.accepts("assert updateRow=legacy-offer"))
+        XCTAssertFalse(VMStory.accepts("assert updateRow=legacy-offer extra"))
+        XCTAssertEqual(VMStory.windowTitle(forShot: "legacy", pairing: nil), Flavor.appName)
+    }
+
+    func testV9RequiresManagedParentAndWaitingCancelForThisIntent() {
+        let model = AppModel(outside: AppOutside())
+        model.background = .enabled
+        model.onboarding.termsAccepted = Onboarding.termsVersion
+        model.onboarding.warningAccepted = Onboarding.warningVersion
+        model.onboarding.setupCompleted = true
+        var child = Screenshots.owner(task: true)
+        child.version = "0.2.84"
+        child.sequence = 9101
+        child.capabilities = ["unified_updates"]
+        let active: [String: Any] = ["id": "waiting", "waiting_for": "free", "steps": [
+            ["kind": "cli", "state": "waiting"], ["kind": "app", "state": "wanted"]]]
+        child.updates = OwnerUpdates.parse(["schema": 1, "generation": 0, "managed": true, "active": active] as [String: Any])
+        model.snapshot = Screenshots.snap(view: "running", owner: child, own: true) { $0.ownerParentedHere = true }
+        func row(_ value: String) -> Bool { VMStory.holds("updateRow", "v9-" + value, on: model) }
+        for language in [Lang.en, .it] {
+            model.lang = language
+            XCTAssertTrue(row("managed"))
+            XCTAssertTrue(row("waiting"))
+            XCTAssertEqual(model.face.update?.button?.command, .cancel(id: "waiting"))
+            for other in ["both", "partial", "done", "off", "saved", "installed", "unknown"] {
+                XCTAssertFalse(row(other))
+            }
+        }
+        model.snapshot?.ownerParentedHere = false
+        XCTAssertFalse(row("waiting"))
+        model.snapshot?.ownerParentedHere = true
+        model.snapshot?.owner?.updates?.managed = false
+        XCTAssertFalse(row("managed"))
+        model.snapshot?.owner?.updates?.managed = true
+        model.snapshot?.owner?.updates?.active?.waitingFor = nil
+        XCTAssertFalse(row("waiting"))
+        model.snapshot?.owner?.sequence = 9102
+        XCTAssertFalse(row("managed"))
+        model.snapshot = Screenshots.snap(view: "off", desired: "stopped")
+        XCTAssertFalse(row("saved"))
+        model.snapshot?.engineSubmissionID = "saved"
+        XCTAssertTrue(row("saved"))
+        XCTAssertFalse(row("off"))
+    }
+
+    func testV9CommandsAreClosedAndRequireThePhotographedSelection() throws {
+        let model = AppModel(outside: AppOutside())
+        for verb in ["v9HoldProviderTurn", "v9SubmitPhoneRequest", "v9WaitingObserved"] {
+            XCTAssertTrue(VMStory.accepts("vm " + verb))
+            XCTAssertFalse(VMStory.accepts("vm " + verb + " extra"))
+            XCTAssertFalse(VMStory.perform("vm " + verb, on: model))
+        }
+        XCTAssertFalse(VMStory.accepts("assert updateRow=v9-done"))
+        XCTAssertFalse(VMStory.accepts("assert updateRow=v9-both extra"))
+        for (story, expected) in [("a_both", "both"), ("b_busy", "both"), ("d_off", "off"),
+                                  ("e_partial", "both"), ("e_retry", "partial")] {
+            let file = folder.appendingPathComponent("b7_9_v9" + story + ".lab")
+            let lines = try String(contentsOf: file, encoding: .utf8).split(separator: "\n").map(String.init)
+            let presses = lines.indices.filter { lines[$0] == "answer yes installUpdate" }
+            XCTAssertEqual(presses.count, 1)
+            let press = try XCTUnwrap(presses.first)
+            XCTAssertEqual(Array(lines[..<press].suffix(3)), ["vm showUpdateNotice", "shot v9-" + expected,
+                                                             "assert updateRow=v9-" + expected])
+        }
+    }
+
+    func testV9PhoneConsentPrecedesPairingAndOnlyThePhoneRequestsAnUpdate() throws {
+        let file = folder.appendingPathComponent("b7_9_v9c_phone.lab")
+        let lines = try String(contentsOf: file, encoding: .utf8).split(separator: "\n").map(String.init)
+        let scan = try XCTUnwrap(lines.firstIndex(of: "vm simulateScan"))
+        XCTAssertEqual(Array(lines[..<scan].suffix(4)), ["wait 45 pairing=consent", "shot pairing-consent",
+                                                         "vm iphoneContinue", "wait 120 pairing=code"])
+        let submit = try XCTUnwrap(lines.firstIndex(of: "vm v9SubmitPhoneRequest"))
+        XCTAssertTrue(lines[..<submit].contains("wait 180 pairing=paired"))
+        XCTAssertEqual(lines.filter { $0 == "vm v9SubmitPhoneRequest" }.count, 1)
+        XCTAssertFalse(lines.contains("answer yes installUpdate"))
+        XCTAssertEqual(Array(lines[submit...].prefix(6)), ["vm v9SubmitPhoneRequest", "wait 60 updateRow=v9-waiting",
+            "shot v9-waiting", "assert updateRow=v9-waiting", "vm v9WaitingObserved", "wait 210 guest=v9-resumed"])
+    }
+
+    func testV9StoriesRejectExtraInstallPathsAndOutOfOrderCommands() throws {
+        let click = "answer yes installUpdate"
+        let hold = "vm v9HoldProviderTurn", submit = "vm v9SubmitPhoneRequest", observed = "vm v9WaitingObserved"
+        func install(_ row: String) -> [String] {
+            ["vm showUpdateNotice", "shot v9-" + row, "assert updateRow=v9-" + row, click]
+        }
+        let waiting = ["wait 60 updateRow=v9-waiting", "shot v9-waiting", "assert updateRow=v9-waiting", observed]
+        let managed = "wait 90 updateRow=v9-managed", offer = "wait 90 updateRow=v9-both"
+        let busy = [managed, offer, "wait 20 updateRow=v9-both", hold, "wait 35 guest=v9-provider-busy"]
+        let phone = [managed, "vm pairedDone", offer, "shot v9-phone", "assert updateRow=v9-both", submit]
+        let expected: [String: [String]] = [
+            "a_both": [managed, offer] + install("both"),
+            "a_recover": ["wait 240 updateRow=v9-installed", "wait 120 updateRow=v9-done", "shot v9-done"],
+            "b_busy": busy + install("both") + waiting,
+            "c_phone": phone + waiting + ["wait 210 guest=v9-resumed", managed, "shot v9-resumed"],
+            "d_off": ["wait 90 updateRow=v9-off"] + install("off"),
+            "d_saved": ["wait 90 updateRow=v9-saved", "shot v9-saved"],
+            "d_start": ["wait 90 updateRow=v9-saved", "wait 600 updateRow=v9-installed", "shot v9-installed"],
+            "e_partial": [managed, offer] + install("both") + ["wait 120 updateRow=v9-partial", "shot v9-partial"],
+            "e_retry": ["wait 120 updateRow=v9-installed", "wait 90 updateRow=v9-partial"] + install("partial")
+        ]
+        for (story, order) in expected {
+            let file = folder.appendingPathComponent("b7_9_v9" + story + ".lab")
+            let lines = try String(contentsOf: file, encoding: .utf8).split(separator: "\n")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            func valid(_ input: [String]) -> Bool {
+                input.filter { line in
+                    line.hasPrefix("vm v9") || line.hasPrefix("shot v9-") || line.contains("updateRow=") ||
+                    line.contains("guest=v9-") ||
+                    line == "vm pairedDone" || line == "vm showUpdateNotice" ||
+                    line.hasSuffix(" installUpdate") || line == "vm installFromSettings" || line == "vm install"
+                } == order
+            }
+            XCTAssertTrue(valid(lines), story)
+            for extra in ["vm installFromSettings", "vm install", "press installUpdate", "banner installUpdate",
+                          click, hold, submit, observed] {
+                var changed = lines
+                changed.insert(extra, at: lines.firstIndex(of: click) ?? lines.startIndex)
+                XCTAssertFalse(valid(changed), "\(story) \(extra)")
+            }
+            for i in lines.indices where [hold, submit, observed, click].contains(lines[i]) {
+                var doubled = lines
+                doubled.insert(lines[i], at: i)
+                XCTAssertFalse(valid(doubled), story)
+                var early = lines
+                early.remove(at: i)
+                early.insert(lines[i], at: 0)
+                XCTAssertFalse(valid(early), story)
+            }
+        }
+    }
+
+    func testLatestSkipsOnlyTheEmptyRenderedKeyPage() {
+        let model = AppModel(outside: AppOutside())
+        let line = "vm skipSetupRouterKey"
+        XCTAssertFalse(VMStory.accepts(line + " extra"))
+        XCTAssertFalse(VMStory.perform(line, on: model))
+        model.setup = .provider(.key)
+        model.settings.providers.status = ProviderStatus.parse(ProvidersTests.status())
+        model.settings.providers.sheet = ProviderSheet(page: .openrouter, first: true)
+        VMStory.vmRouterKeyMounted = false
+        defer { VMStory.vmRouterKeyMounted = false }
+        XCTAssertFalse(VMStory.perform(line, on: model))
+        VMStory.vmRouterKeyMounted = true
+        XCTAssertTrue(VMStory.perform(line, on: model))
+        XCTAssertEqual(model.setup, .provider(.skipWarning))
+        XCTAssertFalse(VMStory.perform(line, on: model))
+    }
+
+    func testSocketRecordDistinguishesBothUpgradePathsWithoutKeepingPayloads() {
+        XCTAssertEqual(VMRun.vmSocketCategory(["type": "host_status"]), "host_status")
+        XCTAssertEqual(VMRun.vmSocketCategory(["type": "upgrade_request", "token": "private"]), "upgrade_request")
+        XCTAssertEqual(VMRun.vmSocketCategory(["type": "command", "line": "/upgrade check"]), "slash-upgrade")
+        XCTAssertEqual(VMRun.vmSocketCategory(["type": "send", "text": "/upgrade"]), "slash-upgrade")
+        XCTAssertEqual(VMRun.vmSocketCategory(["type": "phone", "text": "/UPGRADE"]), "slash-upgrade")
+        XCTAssertEqual(VMRun.vmSocketCategory(["type": "private"]), "other")
+    }
+
+    func testLatestWaitsForTheSavedSetupServerToBeActive() {
+        let model = AppModel(outside: AppOutside())
+        model.setup = .provider(.details)
+        model.settings.providers.sheet = ProviderSheet(page: .server, first: true)
+        func active() -> Bool { VMStory.holds("provider", "setupServerActive", on: model) }
+        func status(_ inUse: Bool) -> ProviderStatus? {
+            ProviderStatus.parse(ProvidersTests.status(servers: [
+                ["id": "srv-0123abcd", "name": "Guest", "model": "vm-model", "active": inUse]
+            ], active: "local"))
+        }
+        model.settings.providers.status = status(true)
+        XCTAssertFalse(active())
+        model.settings.providers.sheet?.saved = true
+        XCTAssertTrue(active())
+        model.settings.providers.status = status(false)
+        XCTAssertFalse(active())
+        model.settings.providers.status = status(true)
+        model.settings.providers.stale = true
+        XCTAssertFalse(active())
+    }
+
     func testInputRequiresAnOwnerOnlyRegularFile() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let link = file.appendingPathExtension("link")
@@ -281,6 +485,106 @@ final class VMStoryTests: XCTestCase {
 }
 
 extension UpdateWindowTests {
+    func testVMStoryV9OneOffClickExcludesSecondClickAndSettingsInstall() async throws {
+        var outside = AppOutside()
+        var sent = [HostRequest]()
+        outside.send = { request, reply in sent.append(request); reply(nil) }
+        let w = world(outside: outside)
+        let m = try await offering(w)
+        m.onboarding.termsAccepted = Onboarding.termsVersion
+        m.onboarding.warningAccepted = Onboarding.warningVersion
+        m.onboarding.setupCompleted = true
+        m.background = .enabled
+        var off = Screenshots.snap(view: "off", desired: "stopped")
+        off.installationID = "installation"
+        m.take(off)
+        XCTAssertTrue(VMStory.holds("updateRow", "v9-off", on: m))
+        let shown = m.updateSelection
+        let request = try XCTUnwrap(shown.request)
+        XCTAssertEqual(VMStory.rowAction(m), .update(.install(digest: Self.digest, selection: shown)))
+        XCTAssertEqual(m.settings.updateRow(m.l)?.button?.command, .install(digest: Self.digest, selection: shown))
+        let first = m.installUpdate(Self.digest, displayed: shown)
+        XCTAssertNil(VMStory.rowAction(m))
+        XCTAssertFalse(VMStory.perform("vm installFromSettings", on: m))
+        let repeated = await m.installUpdate(Self.digest, displayed: shown).value
+        XCTAssertEqual(repeated, .busy)
+        _ = await first.value
+        XCTAssertEqual(sent.filter { $0 == request }.count, 1)
+        XCTAssertTrue(w.stages.staged.isEmpty)
+    }
+
+    func testVMStoryV9RejectsWrongPhaseOnValidOfferAndWaitingRows() async throws {
+        let w = world()
+        let m = try await offering(w)
+        m.onboarding.termsAccepted = Onboarding.termsVersion
+        m.onboarding.warningAccepted = Onboarding.warningVersion
+        m.onboarding.setupCompleted = true
+        m.background = .enabled
+        var child = Screenshots.owner(phones: [])
+        child.version = "0.2.84"
+        child.sequence = 9101
+        child.capabilities = ["unified_updates"]
+        let cli: [String: Any] = ["check": "ok", "eligible": true, "checked_at": 1_796_650_000,
+                                  "latest": ["version": "0.2.85", "sequence": 9102] as [String: Any]]
+        child.updates = OwnerUpdates.parse(["schema": 1, "managed": true, "generation": 0, "active": NSNull(),
+                                             "token": "selection", "cli": cli] as [String: Any])
+        m.take(Screenshots.snap(view: "running", owner: child, own: true) { $0.ownerParentedHere = true })
+        XCTAssertTrue(VMStory.holds("updateRow", "v9-both", on: m))
+        XCTAssertEqual(m.settings.updateRow(m.l)?.button?.command, m.face.update?.button?.command)
+        var writes = [String]()
+        func perform(_ line: String) -> Bool {
+            VMStory.perform(line, on: m, v9Write: { writes.append($0); return true })
+        }
+        XCTAssertFalse(perform("vm v9WaitingObserved"))
+        XCTAssertFalse(perform("vm v9SubmitPhoneRequest"))
+        XCTAssertTrue(perform("vm v9HoldProviderTurn"))
+        m.snapshot?.owner?.phonesPaired = 1
+        XCTAssertTrue(perform("vm v9SubmitPhoneRequest"))
+        XCTAssertEqual(writes, ["v9-hold", "v9-submit"])
+        let displayed = try XCTUnwrap(VMStory.rowAction(m))
+        let active: [String: Any] = ["id": "request", "waiting_for": "free", "steps": [
+            ["kind": "cli", "state": "waiting"], ["kind": "app", "state": "wanted"]]]
+        child.phonesPaired = 1
+        child.updates = OwnerUpdates.parse(["schema": 1, "generation": 0, "managed": true, "active": active] as [String: Any])
+        m.take(Screenshots.snap(view: "running", owner: child, own: true) { $0.ownerParentedHere = true })
+        XCTAssertTrue(VMStory.holds("updateRow", "v9-waiting", on: m))
+        XCTAssertEqual(m.settings.updateRow(m.l)?.button?.command, .cancel(id: "request"))
+        XCTAssertNotEqual(VMStory.rowAction(m), displayed)
+        XCTAssertNil(VMStory.rowAction(m))
+        for line in ["vm v9HoldProviderTurn", "vm v9SubmitPhoneRequest", "vm showUpdateNotice", "vm installFromSettings"] {
+            XCTAssertFalse(perform(line), line)
+        }
+        XCTAssertTrue(perform("vm v9WaitingObserved"))
+        XCTAssertEqual(writes, ["v9-hold", "v9-submit", "v9-observed"])
+    }
+
+    func testVMStoryLegacyOfferNeedsTheCurrentAppOnlyButton() async throws {
+        var outside = AppOutside()
+        outside.background = { .enabled }
+        let w = world(outside: outside)
+        let m = w.model
+        m.background = .enabled
+        m.onboarding.termsAccepted = Onboarding.termsVersion
+        m.onboarding.warningAccepted = Onboarding.warningVersion
+        m.onboarding.setupCompleted = true
+        m.snapshot = Screenshots.snap(view: "running", owner: Screenshots.owner(), own: true)
+        _ = try await offering(w)
+        func offered() -> Bool { VMStory.holds("updateRow", "legacy-offer", on: m) }
+        XCTAssertTrue(offered())
+        XCTAssertFalse(VMStory.holds("updateRow", "legacy", on: m))
+        XCTAssertNil(m.updateSelection.request)
+        m.snapshot?.ownerIsOwnChild = false
+        XCTAssertNotNil(VMStory.rowAction(m))
+        XCTAssertFalse(offered())
+        m.snapshot?.ownerIsOwnChild = true
+        m.question = Questions.updateFailed(m.l)
+        XCTAssertFalse(offered())
+        m.question = nil
+        XCTAssertTrue(offered())
+        m.updateLater(serial: try XCTUnwrap(m.updateNotice?.serial))
+        XCTAssertFalse(offered())
+    }
+
     func testVMStoryCachedOffCannotProveTheRestoredStarterAnswers() async throws {
         @MainActor final class Peer {
             var reply: HostReply?
@@ -404,6 +708,17 @@ extension UpdateWindowTests {
         XCTAssertFalse(VMStory.holds("updateDisplay", "clean", on: m))
         m.settings.updateDigest = nil
 
+        checkCardOffer(m, visible: false)
+        m.settings.unified?.digest = Self.digest
+        checkCardOffer(m, visible: true)
+        XCTAssertNil(m.face.update)
+        XCTAssertNil(m.settings.updateOffered)
+        XCTAssertNil(m.settings.updateDigest)
+        XCTAssertFalse(VMStory.holds("updateDisplay", "clean", on: m), "stale card action alone")
+        m.settings.unified?.digest = nil
+        checkCardOffer(m, visible: false)
+        XCTAssertTrue(VMStory.holds("updateDisplay", "clean", on: m))
+
         let before = Self.t0.addingTimeInterval(-60)
         let old = publishElsewhere(w, Self.upToDate(at: before))
         m.poll()
@@ -415,7 +730,7 @@ extension UpdateWindowTests {
             m.poll()
             try await settle { m.updateNotice == installed }
             XCTAssertEqual(m.updateNotice, installed)
-            XCTAssertNil(m.face.footerAction)
+            XCTAssertNil(m.face.updateAction)
             XCTAssertNil(m.settings.update)
             XCTAssertTrue(VMStory.holds("updateDisplay", "clean", on: m))
             m.settings.update = installed
@@ -521,14 +836,75 @@ extension UpdateWindowTests {
         XCTAssertFalse(VMStory.perform("vm installFromSettings", on: m))
     }
 
+    func testVMStoryV9OffersAndSettlementFollowTheSameInstallation() async throws {
+        let w = world()
+        let m = try await offering(w)
+        m.onboarding.termsAccepted = Onboarding.termsVersion
+        m.onboarding.warningAccepted = Onboarding.warningVersion
+        m.onboarding.setupCompleted = true
+        m.background = .enabled
+        func row(_ value: String) -> Bool { VMStory.holds("updateRow", "v9-" + value, on: m) }
+        m.snapshot = Screenshots.snap(view: "off", desired: "stopped")
+        XCTAssertFalse(row("off"))
+        m.snapshot?.installationID = "installation"
+        XCTAssertTrue(row("off"))
+        XCTAssertFalse(row("both"))
+        var child = Screenshots.owner()
+        child.version = "0.2.84"
+        child.sequence = 9101
+        child.capabilities = ["unified_updates"]
+        let latest: [String: Any] = ["version": "0.2.85", "sequence": 9102]
+        let cli: [String: Any] = ["check": "ok", "eligible": true, "latest": latest, "checked_at": 1_796_650_000]
+        child.updates = OwnerUpdates.parse(["schema": 1, "managed": true, "generation": 0, "active": NSNull(),
+                                             "token": "selection", "cli": cli] as [String: Any])
+        m.snapshot = Screenshots.snap(view: "running", owner: child, own: true) { $0.ownerParentedHere = true }
+        XCTAssertTrue(row("both"))
+        m.snapshot?.owner?.updates?.cli?.eligible = false
+        XCTAssertFalse(row("both"))
+        m.snapshot?.owner?.updates?.cli?.eligible = true
+        m.snapshot?.owner?.version = "0.2.85"
+        m.snapshot?.owner?.sequence = 9102
+        XCTAssertTrue(row("installed"))
+        XCTAssertFalse(row("both"))
+        XCTAssertFalse(row("partial"))
+        let a = try XCTUnwrap(m.snapshot?.adoption)
+        func settleIntent(_ failed: Bool) throws {
+            let steps = [["kind": "cli", "state": "done", "outcome": "done"],
+                         ["kind": "app", "state": failed ? "failed" : "done", "outcome": failed ? "rolled_back" : "done"]]
+            let body: [String: Any] = ["id": "request", "steps": steps, "updated": 1_796_650_000,
+                                       "outcome": failed ? "partial" : "done"]
+            let intent = try XCTUnwrap(OwnerUpdates.Intent.parse(body))
+            m.snapshot?.updateSettlement = UpdateSettlement(executable: a.executable, dataRoot: a.dataRoot,
+                                                           generation: 0, intent: intent)
+        }
+        try settleIntent(true)
+        XCTAssertTrue(row("partial"))
+        XCTAssertFalse(row("done"))
+        m.snapshot?.owner?.updates?.generation = 1
+        XCTAssertFalse(row("partial"))
+        m.snapshot?.owner?.updates?.generation = 0
+        try settleIntent(false)
+        XCTAssertFalse(row("done"))
+        w.checks.answer = { _ in Self.upToDate() }
+        m.checkForUpdates()
+        try await settle { !m.updateChecking }
+        XCTAssertTrue(row("done"))
+        XCTAssertFalse(row("partial"))
+    }
+
     func testVMStoryNoticeUsesCurrentOfferAndLaterHidesIt() async throws {
         let w = world()
         let m = try await offering(w)
         XCTAssertTrue(VMStory.holds("offer", "1.0.2", on: m))
         XCTAssertFalse(VMStory.holds("updateDisplay", "clean", on: m))
         XCTAssertTrue(VMStory.perform("vm showUpdateNotice", on: m))
-        XCTAssertEqual(m.question?.action, .installUpdate(digest: Self.digest, serial: try XCTUnwrap(m.updateNotice?.serial)))
-        m.answer(nil)
+        XCTAssertNil(m.question)
+        XCTAssertTrue(VMStory.holds("action", "installUpdate", on: m))
+        XCTAssertEqual(VMStory.rowAction(m), .update(.install(digest: Self.digest, selection: m.updateSelection)))
+        checkCardOffer(m, visible: true)
+        m.updateLater(serial: try XCTUnwrap(m.updateNotice?.serial))
+        XCTAssertNil(VMStory.rowAction(m))
+        checkCardOffer(m, visible: false)
         XCTAssertFalse(VMStory.perform("vm installFromSettings", on: m))
     }
 }

@@ -1,0 +1,19 @@
+wait 60 row=15
+press start
+wait 20 action=start
+answer yes start
+wait 120 row=6
+wait 90 updateRow=v9-managed
+wait 90 updateCheck=ready
+vm checkForUpdates
+wait 90 updateCheck=ready
+wait 90 updateRow=v9-both
+vm showUpdateNotice
+shot v9-both
+assert updateRow=v9-both
+answer yes installUpdate
+wait 720 transaction=rolled_back
+wait 60 failure=proof_b
+wait 120 updateRow=v9-partial
+shot v9-partial
+quit

@@ -34,12 +34,12 @@ extension UpdateWindowTests {
         try await settle { entered.on }
         XCTAssertTrue(entered.on)
         XCTAssertFalse(swapped.on)
-        XCTAssertEqual(m.face.footer, "Installing the update…")
-        XCTAssertNil(m.face.footerAction)
+        XCTAssertEqual(m.face.update?.line, "Installing the update…")
+        XCTAssertNil(m.face.updateAction)
         XCTAssertTrue(m.settings.updateInstalling)
         XCTAssertNil(m.settings.updateDigest)
         m.lang = .it
-        XCTAssertEqual(m.face.footer, "Installazione dell'aggiornamento…")
+        XCTAssertEqual(m.face.update?.line, "Installazione dell'aggiornamento…")
         m.installUpdate(Self.digest)
         m.settings(.installUpdate(digest: Self.digest))
         gate.open()
@@ -83,7 +83,7 @@ extension UpdateWindowTests {
         XCTAssertEqual(w.stages.staged.count, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: w.stages.folder.path))
         XCTAssertEqual(w.stored?.failure, "not_eligible:withdrawn")
-        XCTAssertNil(m.face.footerAction)
+        XCTAssertNil(m.face.updateAction)
         XCTAssertNil(m.question)
         w.checks.release()
         try await settle { m.updateNotice?.kind == .upToDate }
@@ -125,11 +125,11 @@ extension UpdateWindowTests {
         XCTAssertEqual(question.confirm, "Open again")
         XCTAssertEqual(question.cancel, "Quit")
         XCTAssertEqual(question.action, .openAgain)
-        XCTAssertNil(m.face.footerAction)
+        XCTAssertNil(m.face.updateAction)
         XCTAssertNil(m.settings.updateDigest)
         XCTAssertNil(m.settings.updateOffered)
         XCTAssertTrue(m.settings.updateReopening)
-        m.perform(.showUpdate)
+        m.perform(.update(.install(digest: Self.digest, selection: m.updateSelection)))
         m.settings(.checkForUpdates)
         m.settings(.installUpdate(digest: Self.digest))
         m.installUpdate(Self.digest)
@@ -218,7 +218,7 @@ extension UpdateWindowTests {
         XCTAssertEqual(m.updateFailure, "proof_b")
         XCTAssertEqual(m.question?.title, "The update could not be installed.")
         XCTAssertEqual(m.question?.text, "Your current version keeps working.")
-        XCTAssertEqual(m.face.footerAction, .showUpdate)
+        XCTAssertEqual(m.face.updateAction, .update(.install(digest: Self.digest, selection: m.updateSelection)))
     }
 
     func testADamagedTransactionIsSaidWithTheDownloadAdvice() async throws {
@@ -230,7 +230,7 @@ extension UpdateWindowTests {
         XCTAssertEqual(m.question?.title, "The app's update was interrupted and could not be finished.")
         XCTAssertEqual(m.question?.text, "Download Briglia for Mac again from briglia.dev.")
         XCTAssertEqual(m.question?.action, Action.none)
-        XCTAssertNil(m.face.footerAction)
+        XCTAssertNil(m.face.updateAction)
 
         let checked = Checks()
         let other = world(change: { u in

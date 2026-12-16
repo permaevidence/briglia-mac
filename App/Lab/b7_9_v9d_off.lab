@@ -1,0 +1,9 @@
+wait 60 row=15
+wait 90 updateRow=v9-off
+vm showUpdateNotice
+shot v9-off
+assert updateRow=v9-off
+answer yes installUpdate
+wait 720 transaction=verified
+sleep 10
+quit

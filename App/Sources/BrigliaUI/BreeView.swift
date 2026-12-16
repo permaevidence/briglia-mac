@@ -5,20 +5,18 @@ import SwiftUI
 /// The live tile and the offscreen still/frame share their geometry.
 struct BreeTile: View {
     static let defaultSide: CGFloat = 128
-    private static let lightSource = load(dark: false)
-    private static let darkSource = load(dark: true)
+    @MainActor private static var sources: [Bool: (folder: URL, source: BreeSource)] = [:]
 
-    private static func load(dark: Bool) -> BreeSource? {
-        Resources.folder.map { folder in
-            BreeSource(folder: folder, dark: dark, fallback: {
-                Resources.image(dark ? "bree-still-dark" : "bree-still")?
-                    .cgImage(forProposedRect: nil, context: nil, hints: nil)
-            })
-        }
-    }
-
+    @MainActor
     static func sharedSource(dark: Bool) -> BreeSource? {
-        dark ? darkSource : lightSource
+        guard let folder = Resources.folder else { return nil }
+        if let hit = sources[dark], hit.folder == folder { return hit.source }
+        let source = BreeSource(folder: folder, dark: dark, fallback: {
+            Resources.image(dark ? "bree-still-dark" : "bree-still")?
+                .cgImage(forProposedRect: nil, context: nil, hints: nil)
+        })
+        sources[dark] = (folder, source)
+        return source
     }
 
     @Environment(\.colorScheme) private var colorScheme

@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import HostKit
 import ServiceManagement
 
@@ -56,12 +57,29 @@ if arguments.count > 1, arguments[1] == "__probe" {
     exit(0)
 }
 
+#if DRIVER && B7_GUEST && V9_GUEST
+if arguments.count == 1 { V9Interruption.waitBeforeRecovery() }
+#endif
 
 let executable = Bundle.main.executablePath ?? arguments[0]
-let config = DriverConfig.standard(starterExecutable: executable)
+let updatePolicy = UpdatePolicy.current
+var config = DriverConfig.standard(starterExecutable: executable, updatePolicy: updatePolicy)
+let enclosing = URL(fileURLWithPath: executable).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+config.openForUpdate = { reply in
+    DispatchQueue.main.async {
+        guard !Flavor.isLab, enclosing.pathExtension == "app",
+              enclosing.appendingPathComponent(UpdateStagedCheck.starterPath).path == executable,
+              Bundle(url: enclosing)?.bundleIdentifier == Flavor.bundleID,
+              SMAppService.agent(plistName: Flavor.agentPlistName).status == .enabled else { return reply(false) }
+        // A hint only. Reuse an existing instance and never pass arguments.
+        NSWorkspace.shared.openApplication(at: enclosing, configuration: NSWorkspace.OpenConfiguration()) { running, error in
+            reply(running != nil && error == nil)
+        }
+    }
+}
 // Recovery may itself start both verification children. Neither enters this path. If recovery put the previous
 // bundle back, let launchd start its starter before any normal pass.
-let swapper = UpdateSwapper(paths: config.paths, policy: .current, proofs: .system())
+let swapper = UpdateSwapper(paths: config.paths, policy: updatePolicy, proofs: .system())
 let starterURL = URL(fileURLWithPath: executable)
 let recovery = swapper.starterStart(executable: starterURL)
 if recovery == .rolledBack { exit(0) }
@@ -99,7 +117,7 @@ driver.start()
 
 // Update checks (Beta B design §8.5): at launch and once a day, on their own task; the window shows what they find.
 let updates = UpdateSchedule(
-    makeChecker: { UpdateChecker(policy: .current, transport: URLSessionUpdateTransport(allowLoopbackHTTP: Flavor.allowsLoopbackUpdates),
+    makeChecker: { UpdateChecker(policy: updatePolicy, transport: URLSessionUpdateTransport(allowLoopbackHTTP: Flavor.allowsLoopbackUpdates),
                                  records: UpdateRecordsFile(paths: config.paths)) },
     cleanUp: { UpdateStaging.cleanUp(config.paths) },
     log: { logger.write($0) })

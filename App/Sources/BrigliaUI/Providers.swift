@@ -72,6 +72,11 @@ public struct ProviderStatus: Equatable, Sendable {
     public var mediaSupported: Bool = false
     public var chatgptRoute: String?
     public var chatgptPlanState: String?
+    // A broken optional extension must leave the ordinary Settings pane usable.
+    var routePicker: RoutePicker?
+    // The ordinary list is tolerant of partial rows. Selector recovery needs
+    // every ticket and state intact, independently of the optional picker.
+    var routePending: [Waiting]?
 
     /// What each screen needs from the CLI (H11; a screen whose capability is missing is not shown).
     public static let savingCapabilities: Set<String> = ["request_id", "settings_result", "settings_cancel", "settings_pending"]
@@ -149,13 +154,28 @@ public struct ProviderStatus: Equatable, Sendable {
             let fields = d["apply_fields"] as? [String: Any] ?? [:]
             setupDefault = SetupDefault(model: model, hostName: d["host_name"] as? String, presetHostPin: fields["preset_host_pin"] as? Bool == true)
         }
-        return ProviderStatus(rows: rows, active: active, capabilities: Set(json["capabilities"] as? [String] ?? []),
+        var status = ProviderStatus(rows: rows, active: active, capabilities: Set(json["capabilities"] as? [String] ?? []),
                               responderCDHash: CodePin.responder(in: json), pending: pending,
                               setupDefault: setupDefault, serversDamaged: damaged,
                               mediaVia: (json["media"] as? [String: Any])?["via"] as? String,
                               mediaOptional: (json["media"] as? [String: Any])?["openai_key_optional"] as? Bool == true,
                               mediaSupported: (json["media"] as? [String: Any])?["openai_key_optional"] is Bool,
                               chatgptRoute: json["chatgpt_route"] as? String, chatgptPlanState: json["chatgpt_plan_state"] as? String)
+        if JSONValue.bool(json["ok"]) == true, status.canSave,
+           let items = json["settings_pending"] as? [[String: Any]],
+           case .list(let rows) = pending, items.count == rows.count,
+           Set(rows.map(\.ticket)).count == rows.count,
+           rows.allSatisfy({ ProviderRequest.validTicket($0.ticket) }),
+           items.allSatisfy({ item in
+               ["waiting", "applying"].contains(item["state"] as? String ?? "") &&
+                   (item["request_id"] == nil || (item["request_id"] as? String).map(ProviderRequest.validTicket) == true)
+           }) {
+            status.routePending = rows
+        }
+        if status.capabilities.contains("route_picker_v1") {
+            status.routePicker = RoutePicker.parse(json, status: status)
+        }
+        return status
     }
 }
 
@@ -173,6 +193,11 @@ public struct ProviderRequest: Codable, Equatable, Sendable {
     public var ticket: String?
     /// Keep setup's outcome with its request across a relaunch. Older records lack this field.
     public var fromSetup: Bool?
+    // Older entries have no receipt. They can still be queried, but cannot
+    // establish a matching readback after relaunch.
+    var route: RouteReceipt?
+
+    var isRoute: Bool { what == "route_picker" }
 
     public static func newID() -> String {
         "mac-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(16)
@@ -183,7 +208,11 @@ public struct ProviderRequest: Codable, Equatable, Sendable {
 public enum ProviderRequestsFile {
     public static func read(_ url: URL) -> [ProviderRequest]? {
         switch JSONFile.read([ProviderRequest].self, at: url) {
-        case .value(let list): return list
+        case .value(let list):
+            if list.contains(where: { $0.isRoute || $0.route != nil || $0.id.hasPrefix("mac-r3-") }) {
+                guard list.count == 1, list[0].validRouteRecord else { return nil }
+            }
+            return list
         case .absent: return []
         case .notKnown: return nil
         }

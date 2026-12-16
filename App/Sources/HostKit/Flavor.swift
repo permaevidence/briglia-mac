@@ -49,6 +49,7 @@ public enum Flavor {
     public static let teamID = "D3NH2BPWCU"
     /// The starter contract version given to the child in `BRIGLIA_HOST`.
     public static let hostContract = "mac-app/1"
+    public static let hostAPIMax = 1
     /// The lowest `host_api` this app can manage.
     public static let minimumHostAPI = 1
     public static let build = "0.1.0-beta-a.1"

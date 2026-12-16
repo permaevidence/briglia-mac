@@ -433,6 +433,58 @@ final class BreeFramesTests: XCTestCase {
 
     #if !TESTER
     @MainActor
+    func testMainWindowResolvesAndRendersBreeFromAppResources() throws {
+        let prior = Resources.folder
+        defer { Resources.folder = prior }
+        Resources.folder = folder
+        let shot = try XCTUnwrap(Screenshots.all.first { $0.name == "main-01-on" })
+        for dark in [false, true] {
+            let still = try XCTUnwrap(BreeTile.sharedSource(dark: dark)?.still)
+            XCTAssertGreaterThan(still.width, 0)
+            XCTAssertGreaterThan(still.height, 0)
+            let (left, top, side) = try breeBounds(dark: dark)
+            let view = Screenshots.framed(shot.view(.en), size: shot.size, dark: dark)
+            let window = NSBitmapImageRep(cgImage: try Screenshots.renderWindow(view, dark: dark))
+            let paper = try rgb(window, left + 1, top + 1)
+            var contrast = 0
+            for y in stride(from: 4, to: side, by: 8) {
+                for x in stride(from: 4, to: side, by: 8) {
+                    let pixel = try rgb(window, left + x, top + y)
+                    for (a, b) in zip(pixel, paper) { contrast = max(contrast, abs(a - b)) }
+                }
+            }
+            XCTAssertGreaterThan(contrast, 32, "Blank Bree tile, dark=\(dark)")
+        }
+    }
+
+    @MainActor
+    func testScreenshotsRequireBothStillsBeforeRendering() throws {
+        let prior = Resources.folder
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
+        defer {
+            Resources.folder = prior
+            try? FileManager.default.removeItem(at: scratch)
+        }
+        let out = scratch.appendingPathComponent("shots")
+        for name in ["bree-still", "bree-still-dark"] {
+            Resources.folder = scratch
+            XCTAssertThrowsError(try Screenshots.writeAll(to: out, only: "main-01-on")) { error in
+                XCTAssertEqual((error as? Screenshots.MissingStill)?.name, name)
+                let message = String(describing: error)
+                XCTAssertTrue(message.contains(name + ".png"))
+                XCTAssertTrue(message.contains("BRIGLIA_UI_RESOURCES"))
+                XCTAssertFalse(message.contains("\n"))
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: out.path))
+            try FileManager.default.copyItem(at: folder.appendingPathComponent(name + ".png"),
+                                             to: scratch.appendingPathComponent(name + ".png"))
+        }
+        Resources.folder = folder
+        XCTAssertEqual(try Screenshots.writeAll(to: out, only: "main-01-on"), Lang.allCases.count * 2)
+    }
+
+    @MainActor
     private func rgb(_ bitmap: NSBitmapImageRep, _ x: Int, _ y: Int) throws -> [Int] {
         let color = try XCTUnwrap(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
         return [color.redComponent, color.greenComponent, color.blueComponent].map { Int(($0 * 255).rounded()) }

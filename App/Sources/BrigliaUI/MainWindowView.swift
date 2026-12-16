@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The main window (plan §21.4): the assistant, the button, the state in
-/// words, at most one banner, two rows. Nothing else.
+/// words, an optional update, at most one banner and the two settings rows.
 public struct MainWindowView: View {
     var face: MainFace
     var lang: Lang
@@ -19,74 +19,82 @@ public struct MainWindowView: View {
         self.face = face; self.lang = lang; self.question = question; self.perform = perform; self.answer = answer; self.openSettings = openSettings
     }
 
-    public var body: some View {
+    /// The intrinsic stack is also measured by the layout tests at the window width.
+    var contents: some View {
         let l = L(lang, name: face.name)
-        let compact = face.banner != nil
-        MainWindowFit {
-            VStack(spacing: 0) {
-                HStack {
-                    Spacer()
-                    Button(action: openSettings) {
-                        Image(systemName: "gearshape").font(.system(size: 14)).foregroundStyle(Theme.soft)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(l("Settings", "Impostazioni"))
+        let compact = face.banner != nil || face.update != nil
+        return VStack(spacing: 0) {
+            HStack {
+                Spacer()
+                Button(action: openSettings) {
+                    Image(systemName: "gearshape").font(.system(size: 14)).foregroundStyle(Theme.soft)
                 }
-                .padding(.horizontal, 16).padding(.top, 12)
-
-                BreeTile(side: breeSide, model: model, image: previewFrame)
-                    .padding(.top, compact ? -14 : 2)
-                Text(face.name).font(Theme.title(19)).foregroundStyle(Theme.ink).padding(.top, compact ? 4 : 8)
-
-                PowerButton(look: face.button, label: face.buttonLabel) { perform(face.press) }
-                    .padding(.top, compact ? 4 : 12)
-
-                Text(face.title).font(Theme.title(21)).foregroundStyle(Theme.ink).multilineTextAlignment(.center)
-                    .padding(.top, compact ? 5 : 14).padding(.horizontal, 24)
-                    .accessibilityAddTraits(.isHeader)
-                if !face.line.isEmpty || face.lineAction != nil {
-                    HStack(spacing: 4) {
-                        Text(face.line).font(Theme.body(12.5)).foregroundStyle(Theme.soft).multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if let action = face.lineAction {
-                            Text("·").foregroundStyle(Theme.faint)
-                            Button(action.label) { perform(action.action) }.buttonStyle(LinkStyle())
-                        }
-                    }
-                    .padding(.top, 8).padding(.horizontal, 30)
-                }
-
-                Spacer(minLength: 10)
-
-                VStack(spacing: 12) {
-                    if let banner = face.banner { BannerView(banner, perform: perform) }
-                    Card(padding: 0) {
-                        VStack(spacing: 0) {
-                            row(l("Provider", "Fornitore"), face.provider) { perform(.addProvider) }
-                            Rectangle().fill(Theme.line).frame(height: 1).padding(.horizontal, 14)
-                            row(l("Talk to it from", "Gli parli da"), face.talk) { perform(.pair) }
-                        }
-                    }
-                    if let footer = face.footer {
-                        if let action = face.footerAction {
-                            Button { perform(action) } label: {
-                                Label(footer, systemImage: "arrow.up.circle").font(Theme.body(12, weight: .medium)).foregroundStyle(Theme.chestnut)
-                            }
-                            .buttonStyle(.plain)
-                        } else {
-                            Label(footer, systemImage: "arrow.up.circle").font(Theme.body(12, weight: .medium)).foregroundStyle(Theme.chestnut)
-                        }
-                    }
-                }
-                .padding(.horizontal, 22).padding(.bottom, 22)
+                .buttonStyle(.plain)
+                .accessibilityLabel(l("Settings", "Impostazioni"))
             }
+            .padding(.horizontal, 16).padding(.top, 12)
+
+            BreeTile(side: breeSide, model: model, image: previewFrame)
+                .padding(.top, compact ? -14 : 2)
+            Text(face.name).font(Theme.title(19)).foregroundStyle(Theme.ink).padding(.top, compact ? 4 : 8)
+
+            PowerButton(look: face.button, label: face.buttonLabel) { perform(face.press) }
+                .padding(.top, compact ? 4 : 12)
+
+            Text(face.title).font(Theme.title(21)).foregroundStyle(Theme.ink).multilineTextAlignment(.center)
+                .padding(.top, compact ? 5 : 14).padding(.horizontal, 24)
+                .accessibilityAddTraits(.isHeader)
+            if !face.line.isEmpty || face.lineAction != nil {
+                HStack(spacing: 4) {
+                    Text(face.line).font(Theme.body(12.5)).foregroundStyle(Theme.soft).multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let action = face.lineAction {
+                        Text("·").foregroundStyle(Theme.faint)
+                        Button(action.label) { perform(action.action) }.buttonStyle(LinkStyle())
+                    }
+                }
+                .padding(.top, 8).padding(.horizontal, 30)
+            }
+
+            if let update = face.update {
+                UpdateRowView(row: update) { perform(.update($0)) }
+                    .padding(.horizontal, 12).padding(.vertical, 9)
+                    .background(Theme.cream, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .padding(.horizontal, 22).padding(.top, 12)
+            }
+
+            Spacer(minLength: 10)
+
+            VStack(spacing: 12) {
+                if let banner = face.banner { BannerView(banner, perform: perform) }
+                Card(padding: 0) {
+                    VStack(spacing: 0) {
+                        row(l("Provider", "Fornitore"), face.provider, action: providerPressed)
+                        Rectangle().fill(Theme.line).frame(height: 1).padding(.horizontal, 14)
+                        row(l("Talk to it from", "Gli parli da"), face.talk) { perform(.pair) }
+                    }
+                }
+            }
+            .padding(.horizontal, 22).padding(.bottom, 22)
         }
+    }
+
+    func providerPressed() { perform(face.providerAction) }
+
+    public var body: some View {
+        let session = model?.routeSession?.id
+        MainWindowFit { contents }
         .background(Theme.paper)
         .overlay {
             if let question {
                 Theme.dim
                 QuestionSheet(question, answer: answer)
             }
+        }
+        .sheet(isPresented: Binding(get: { session != nil }, set: { presented in
+            if !presented, let model, model.routeSession?.id == session { model.routeSession = nil }
+        })) {
+            if let model { RouteSheet(model: model) }
         }
     }
 
@@ -106,7 +114,7 @@ public struct MainWindowView: View {
 }
 
 /// Keep the usual size and the rows pinned to the bottom. If translated copy,
-/// a banner and an update footer need more room, add just the measured excess.
+/// a banner and an update row need more room, add just the measured excess.
 private struct MainWindowFit: Layout {
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let base = Theme.mainSize
@@ -119,15 +127,40 @@ private struct MainWindowFit: Layout {
     }
 }
 
-public enum Questions {
-    /// The update notice (Beta B design §8.5): [Update] is bound to this release; [Later] hides it until a later check.
-    public static func update(_ l: L, version: String, digest: String, serial: Int) -> Question {
-        Question(title: l("Briglia for Mac \(version) is available.", "Briglia per Mac \(version) è disponibile."),
-                 text: l("It replaces this app. Your settings and {name} stay as they are.",
-                         "Sostituisce questa app. Le impostazioni e {name} restano come sono."),
-                 confirm: l("Update", "Aggiorna"), cancel: l("Later", "Più tardi"), action: .installUpdate(digest: digest, serial: serial))
+/// The same compact control in both windows. VoiceOver gets one element,
+/// with the status as its label and the button title as its value.
+struct UpdateRowView: View {
+    let row: UpdateRow
+    let send: (UpdateCommand) -> Void
+
+    private var line: some View {
+        Text(row.line).font(Theme.body(12.5)).foregroundStyle(row.warning ? Theme.warn : Theme.ink)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    var body: some View {
+        if let button = row.button {
+            HStack(spacing: 10) {
+                line
+                Button(button.title) { send(button.command) }
+                    .buttonStyle(Pill(small: true))
+                    .keyboardShortcut(nil)
+            }
+            .accessibilityRepresentation {
+                Button(button.title) { send(button.command) }
+                    .accessibilityLabel(row.line)
+                    .accessibilityValue(button.title)
+                    .disabled(button.disabled)
+            }
+            .disabled(button.disabled)
+        } else {
+            line
+        }
+    }
+}
+
+public enum Questions {
     /// The exchange is finished. Only opening the installed copy needs another try.
     public static func openAgain(_ l: L, restored: Bool) -> Question {
         let title = restored

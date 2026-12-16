@@ -10,10 +10,20 @@ public enum AppSocket {
         case noSocket, refused, wrongPeer, timeout, closed, tooLong
         /// The peer answered this very request with a refusal (`nack`): it does not know the request, or could not do it.
         case unsupported
+        case unsupportedCondition
+    }
+
+    static func peer(_ fd: Int32) -> Proc.Info? {
+        var pid: pid_t = 0
+        var size = socklen_t(MemoryLayout<pid_t>.size)
+        guard getsockopt(fd, 0 /* SOL_LOCAL */, LOCAL_PEERPID, &pid, &size) == 0,
+              size == MemoryLayout<pid_t>.size, pid > 1, case .found(let info) = Proc.info(pid),
+              !info.zombie, info.uid == getuid() else { return nil }
+        return info
     }
 
     public static func request(_ object: [String: Any], on socket: URL, expecting type: String, ref: String,
-                               limit seconds: Double) -> Result<[String: Any], Failure> {
+                               limit seconds: Double, verifyPeer: ((Int32) -> Bool)? = nil) -> Result<[String: Any], Failure> {
         let path = socket.path
         guard path.utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path) else { return .failure(.tooLong) }
         // Only a real socket file: connecting through a link (a leftover one) would reach another Briglia's socket.
@@ -63,6 +73,16 @@ public enum AppSocket {
         body["ref"] = ref
         guard var line = try? JSONSerialization.data(withJSONObject: body) else { return .failure(.refused) }
         line.append(0x0A)
+        // No request bytes have been written yet. Check this connection,
+        // even if another socket at the same path was verified a moment ago.
+        if let verifyPeer, !verifyPeer(fd) { return .failure(.wrongPeer) }
+        #if DRIVER && B7_GUEST
+        // All app and starter requests share this write boundary, including
+        // unsupported verbs. Never send an unrecorded frame during V9f.
+        if VMRun.vmSocketEnabled {
+            guard VMRun.vmSocketRecord(body) else { return .failure(.refused) }
+        }
+        #endif
         var timedOut = false
         let sent = line.withUnsafeBytes { raw -> Bool in
             var offset = 0
@@ -99,7 +119,18 @@ public enum AppSocket {
                 guard let reply = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any] else { continue }
                 guard "\(reply["ref"] ?? "")" == ref else { continue }
                 if reply["type"] as? String == type { return .success(reply) }
+                if type == "quit_result", object["type"] as? String == "quit",
+                   object["condition"] as? String == "update_ready",
+                   reply["ref"] as? String == ref, reply["type"] as? String == "error" {
+                    if reply["attempt"] == nil, reply["message"] as? String == "quit: condition must be idle or confirmed" {
+                        return .failure(.unsupportedCondition)
+                    }
+                    return .failure(.refused)
+                }
                 if reply["type"] as? String == "nack" { return .failure(.unsupported) }
+                if type.hasPrefix("upgrade_") || type == "host_updates_report_result" || type == "command_result" {
+                    return .failure(.unsupported)
+                }
             }
         }
     }

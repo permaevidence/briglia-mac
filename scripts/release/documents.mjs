@@ -8,6 +8,15 @@ import { sha256, expectedFiles, publicURL, production, staging, repo, releaseTag
 export const iso = (ms = Date.now()) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
 const bytes = value => Buffer.from(JSON.stringify(value));
 
+function hostAPIMax() {
+  const source = readFileSync(new URL("../../App/Sources/HostKit/Flavor.swift", import.meta.url), "utf8");
+  const matches = [...source.matchAll(/^\s*public static let hostAPIMax = ([1-9]\d*)\s*$/gm)];
+  assert.equal(matches.length, 1, "expected one Flavor.hostAPIMax");
+  const value = Number(matches[0][1]);
+  assert(Number.isSafeInteger(value));
+  return value;
+}
+
 // The protected step receives just the selected PKCS#8 PEM. Derive and
 // compare its public half before signing anything, including a first state.
 export function releaseKey({ keys: [pin], product }, env = process.env) {
@@ -44,7 +53,7 @@ export async function signedManifest(ctx, signer, evidence, published = iso()) {
   }
   const manifest = { schema: 1, channel: production, sequence, version, published,
     expires: iso(Date.parse(published) + 365 * 86400000), platforms, team_id: team, bundle_id: bundle,
-    starter_id: starter, app_cdhash, starter_cdhash, min_macos: "15.0", host_api: 1 };
+    starter_id: starter, app_cdhash, starter_cdhash, min_macos: "15.0", host_api: hostAPIMax() };
   const payload = bytes(manifest);
   const envelope = await signEnvelope(production, signer.id, signer.key, payload);
   return { envelope, manifest, digest: sha256(payload) };

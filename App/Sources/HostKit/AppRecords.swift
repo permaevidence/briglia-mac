@@ -79,6 +79,16 @@ package final class PendingRegistration {
 /// 3. verifying: launchd no longer knows the label, no starter of this bundle runs, no Briglia it started runs.
 /// 4. done (the result sheet: how to use Briglia in Terminal) or failed (the sheet names what is left).
 public struct AppLeaveRecord: Codable, Equatable, Sendable {
+    /// Keep a completed leave until the starter has reconciled any deferred
+    /// request, even if it wasn't running when the window finished setup.
+    package static func finish(at file: URL) -> Bool {
+        let completed = file.appendingPathExtension("completed")
+        if rename(file.path, completed.path) != 0 {
+            guard errno == ENOENT, JSONFile.read(Self.self, at: completed).value != nil else { return false }
+        }
+        return JSONFile.syncFolder(file.deletingLastPathComponent())
+    }
+
     public enum Phase: String, Codable, Sendable { case stopping, unregistering, verifying, done, failed }
     public var phase: Phase
     public var started: Date

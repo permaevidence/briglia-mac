@@ -1,0 +1,8 @@
+wait 90 updateRow=v9-saved
+press start
+wait 20 action=start
+answer yes start
+wait 120 row=6
+wait 600 updateRow=v9-installed
+shot v9-installed
+quit

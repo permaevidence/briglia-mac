@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 import Darwin
 import HostKit
 import StarterCore
@@ -371,10 +372,461 @@ func hostStatus(ref: Any?) -> [String: Any] {
             "assistants": ["registry": flag("registry"), "supervisor": t["supervisor"] ?? false] as [String: Any],
             "display": display(), "email": email(), "landing": t["landing"] ?? "available"]
     status["capabilities"] = t["capabilities"]
+    if flag("unified_updates") {
+        var capabilities = t["capabilities"] as? [String] ?? []
+        if !capabilities.contains("unified_updates") { capabilities.append("unified_updates") }
+        status["capabilities"] = capabilities
+    }
+    if (status["capabilities"] as? [String])?.contains("unified_updates") == true || t["updates"] != nil {
+        status["updates"] = fakeUpdates(t)
+        status["data_root"] = t["update_data_root"] ?? root.url.path
+    }
     // Change these in fake.json between polls, independently of task_active.
     status["activity"] = t["activity"]
     status["image"] = t["image"] ?? 1
     return status
+}
+
+// fake.json: unified_updates toggles capability independently of the schema
+// block. "updates" overrides any fields, including a complete active intent.
+// <verb>_refused and <verb>_silent control each answer independently.
+let updateRecordLock = NSLock()
+
+func fakeIntent(_ t: [String: Any], id: String) -> [String: Any] {
+    let step: [String: Any] = ["kind": t["step_kind"] ?? "cli", "step_gen": t["step_gen"] ?? 1,
+                               "state": t["step_state"] ?? "waiting", "outcome": t["step_outcome"] ?? NSNull()]
+    return ["id": id, "aliases": [String](), "steps": [step], "origin": "app", "created": wall(), "updated": wall(), "recipients": 1,
+            "waiting_for": (step["state"] as? String == "waiting") ? "free" as Any : NSNull(),
+            "outcome": t["intent_outcome"] ?? NSNull()]
+}
+
+func fakeUpdates(_ t: [String: Any]) -> [String: Any] {
+    let id = String(format: "%016llx%016llx", UInt64.random(in: .min ... .max), UInt64.random(in: .min ... .max))
+    let cli: [String: Any] = ["latest": NSNull(), "eligible": false, "check": t["engine_check"] ?? "none",
+                              "checked_at": t["engine_checked_at"] ?? NSNull()]
+    let overrides = t["updates"] as? [String: Any] ?? [:]
+    let generation = fakeGeneration(overrides)
+    let selection = FakeSelection(t, generation: generation)
+    // Like C2, identify the installed executable even when a Terminal launch
+    // uses a different spelling of the path in argv[0].
+    let executable = Proc.executable(of: getpid()) ?? CommandLine.arguments[0]
+    var block: [String: Any] = ["schema": 1, "generation": generation,
+                                "upgrade_token": id, "check_enabled": true,
+                                "executable": executable, "cli": cli, "active": NSNull(),
+                                "app_step_wanted": t["app_step_wanted"] ?? NSNull(), "notices": t["notices"] ?? [[String: Any]](),
+                                "host_report_at": NSNull()]
+    if t["step_state"] != nil { block["active"] = fakeIntent(t, id: text("intent_id", String(repeating: "a", count: 32))) }
+    if let step = FakeAppStep(t) {
+        block["active"] = step.active
+        block["app_step_wanted"] = step.wanted
+    }
+    for (key, value) in overrides { block[key] = value }
+    block["managed"] = selection.managed
+    block["token"] = selection.token
+    if let issued = block["upgrade_token"] as? String, let generation = updateInteger(block["generation"]) {
+        updateRecordLock.withLock { issuedIDs[issued] = generation }
+    }
+    return block
+}
+
+private var issuedIDs = [String: Int]()
+private var admittedIDs = [String: Int]()
+private var currentGeneration = 0
+
+// Changing just the observation does not reset the installation's epoch.
+private func fakeGeneration(_ overrides: [String: Any]) -> Int {
+    updateRecordLock.withLock {
+        if let epoch = updateInteger(overrides["generation"]), epoch != currentGeneration {
+            currentGeneration = epoch
+            issuedIDs.removeAll()
+            admittedIDs.removeAll()
+        }
+        return currentGeneration
+    }
+}
+
+private func updateInteger(_ raw: Any?) -> Int? {
+    guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+          let value = Int(n.stringValue), value >= 0 else { return nil }
+    return value
+}
+
+// Typed wire fields and presence facts. The contract supplies value grammars,
+// refusal precedence and mutations, including the per-receipt predicates.
+private struct FakeReport: Decodable {
+    struct Launch: Decodable { let instance_id: String; let image: Int }
+    struct Offer: Codable, Equatable { let offer_id, version: String; let sequence, host_api: Int }
+    struct App: Decodable {
+        let version, check: String
+        let sequence: Int
+        let checked_at: Int?
+        let offer: Offer?
+    }
+    struct Receipt: Decodable {
+        let id, state: String
+        let step_gen: Int
+        let txn, outcome, claim: String?
+        var code: String { outcome ?? state }
+
+        func facts(_ grammar: ReceiverRule.Grammar, missingTxn: Bool, rawOutcome: Any?) -> Set<String> {
+            var facts: Set<String> = ["state:" + state]
+            if missingTxn { facts.insert("missingTxn") }
+            // outcome must be present and non-null (coordinator 2026-12-14, C2 receipt grammar).
+            if rawOutcome == nil { facts.insert("missingOutcome") } else if rawOutcome is NSNull { facts.insert("nullOutcome") }
+            if let claim, !grammar.matches(claim, grammar.identifier) { facts.insert("badClaim") }
+            if let outcome {
+                if outcome != state { facts.insert("outcomeDiffers") }
+                if !grammar.matches(outcome, grammar.failureCode) { facts.insert("badFailureCode") }
+            }
+            return facts
+        }
+    }
+    let launch: Launch
+    let generation, host_api_max: Int
+    let updater: String
+    let app: App
+    let steps: [Receipt]
+    let notices_acked: [String]
+}
+
+// The configured wanted object seeds an app-only intent. Persist the
+// receiver's state separately so a lost socket reply changes no decision.
+private struct FakeAppStep {
+    let id: String
+    let offer: String
+    let seed: Int
+    let generation: Int
+    let reportedAdoptionID: String?
+    var gen: Int
+    var state = "wanted"
+    var adoptionID: String?
+    var claim: String?
+    var txn: String?
+    var outcome: String?
+    var offerFields: FakeReport.Offer?
+
+    init?(_ t: [String: Any]) {
+        guard let input = t["app_step_wanted"] as? [String: Any],
+              let id = input["id"] as? String, let offer = input["offer_id"] as? String,
+              let seed = updateInteger(input["step_gen"]) else { return nil }
+        self.id = id
+        self.offer = offer
+        self.seed = seed
+        gen = seed
+        generation = fakeGeneration(t["updates"] as? [String: Any] ?? [:])
+        reportedAdoptionID = updateInteger(t["reported_generation"]) == generation ? t["reported_adoption_id"] as? String : nil
+        // A step can appear after the report that established management.
+        if t["reported_managed"] as? Bool == true { adoptionID = reportedAdoptionID }
+        if let saved = t["received_step"] as? [String: Any],
+           saved["id"] as? String == id, saved["offer_id"] as? String == offer,
+           updateInteger(saved["seed"]) == seed, updateInteger(saved["generation"]) == generation,
+           let gen = updateInteger(saved["step_gen"]), let state = saved["state"] as? String {
+            self.gen = gen
+            self.state = state
+            adoptionID = saved["adoption_id"] as? String ?? adoptionID
+            txn = saved["txn"] as? String
+            claim = saved["claim"] as? String
+            outcome = saved["outcome"] as? String
+            aggregate = saved["aggregate"] as? String
+            if let fields = saved["offer"], let data = try? JSONSerialization.data(withJSONObject: fields) {
+                offerFields = try? JSONDecoder().decode(FakeReport.Offer.self, from: data)
+            }
+        }
+    }
+
+    var intent: [String: Any] {
+        let step: [String: Any] = ["kind": "app", "state": state, "step_gen": gen, "outcome": outcome as Any? ?? NSNull()]
+        return ["id": id, "steps": [step], "outcome": aggregate as Any? ?? NSNull(),
+                "waiting_for": outcome == nil ? "host" as Any : NSNull()]
+    }
+
+    var aggregate: String?
+    var active: Any { outcome == nil ? intent as Any : NSNull() }
+
+    var wanted: Any {
+        guard state == "wanted" else { return NSNull() }
+        return ["id": id, "step_gen": gen, "offer_id": offer] as [String: Any]
+    }
+
+    func save(_ t: inout [String: Any]) {
+        var saved: [String: Any] = ["id": id, "offer_id": offer, "seed": seed, "generation": generation,
+                                    "step_gen": gen, "state": state]
+        saved["adoption_id"] = adoptionID
+        saved["txn"] = txn
+        saved["claim"] = claim
+        saved["outcome"] = outcome
+        saved["aggregate"] = aggregate
+        if let offerFields, let data = try? JSONEncoder().encode(offerFields) {
+            saved["offer"] = try? JSONSerialization.jsonObject(with: data)
+        }
+        t["received_step"] = saved
+    }
+
+    var facts: Set<String> {
+        var facts: Set<String> = [outcome == nil ? "open" : "settled", txn == nil ? "unbound" : "bound"]
+        if gen < Int.max - 1 { facts.insert("canAdvance") }
+        if claim == nil { facts.insert("noClaim") }
+        return facts
+    }
+
+    mutating func apply(_ change: ReceiverRule.Change, claim: String? = nil, txn: String? = nil, code: String? = nil) {
+        state = change.state
+        if change.advance == true {
+            gen += 1
+            self.claim = nil
+            self.txn = nil
+        }
+        if change.bindClaim == true, let claim { self.claim = claim }
+        if change.bindTxn == true { self.txn = txn }
+        outcome = change.outcome == "$code" ? code : change.outcome
+        aggregate = change.aggregate
+    }
+
+    mutating func receive(_ report: FakeReport, adoption: String?) {
+        var identity = facts
+        identity.insert(report.updater)
+        if let adoptionID, adoptionID != adoption { identity.insert("changedAdoption") }
+        if let reportedAdoptionID, reportedAdoptionID == adoption { identity.insert("sameReportedAdoption") }
+        if let rule = receiverRules.first(where: { $0.phase == "adoption" && $0.matches(identity) }) {
+            if let change = rule.change { apply(change) }
+            if rule.bindAdoption == true { adoptionID = adoption }
+            if rule.skipReceipts == true { return }
+        }
+        let offered = report.app.offer
+        if offerFields == nil, offered?.offer_id == offer { offerFields = offered }
+        for row in report.steps {
+            var input = facts
+            input.insert(report.updater)
+            input.insert("state:" + row.state)
+            input.insert("code:" + row.code)
+            if row.id == id && row.step_gen == gen { input.insert("sameStep") }
+            if row.txn == txn { input.insert("sameTxn") }
+            if row.claim == nil || row.claim == claim { input.insert("matchingClaim") }
+            if claim == nil || input.contains("matchingClaim") { input.insert("compatibleClaim") }
+            if let change = ReceiverRule.transition("receipt", input) {
+                apply(change, claim: row.claim, txn: row.txn, code: row.code)
+            }
+        }
+        var input = facts
+        input.insert(report.updater)
+        if offered?.offer_id != offer || offered != offerFields { input.insert("changedOffer") }
+        if let change = ReceiverRule.transition("after", input) { apply(change) }
+    }
+}
+
+// First matching row wins in each phase. "validate" rows participate in
+// request order for every receipt before any mutation. "adoption" runs
+// once before processing an accepted batch. "receipt" rows read
+// the previous receipt's result, then "after" considers the final state.
+private struct ReceiverRule: Decodable {
+    struct Request: Decodable { let type: String }
+    struct Grammar: Decodable {
+        let updaters, checks: [String]
+        let version, identifier, failureCode, admissionID: String
+        func matches(_ text: String, _ pattern: String) -> Bool {
+            text.range(of: pattern, options: .regularExpression) != nil
+        }
+    }
+    struct Change: Decodable {
+        let state: String
+        let bindClaim, bindTxn, advance: Bool?
+        let outcome, aggregate: String?
+    }
+    let request: Request
+    let when: [String]
+    let unless: [String]?
+    let phase: String?
+    let bindAdoption, skipReceipts: Bool?
+    let grammar: Grammar?
+    let change: Change?
+    let result: String
+    let managed: Bool
+
+    var refusal: String? {
+        result == "ok" ? nil : String(result.dropFirst("refused: ".count))
+    }
+
+    func matches(_ facts: Set<String>) -> Bool {
+        facts.isSuperset(of: when) && facts.isDisjoint(with: unless ?? [])
+    }
+
+    static func transition(_ phase: String, _ facts: Set<String>) -> Change? {
+        receiverRules.first { $0.phase == phase && $0.matches(facts) }?.change
+    }
+}
+
+private let receiverRules: [ReceiverRule] = {
+    guard let path = temper()["receiver_contract"] as? String,
+          let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+          let rows = try? JSONDecoder().decode([ReceiverRule].self, from: data) else { return [] }
+    return rows
+}()
+
+private struct FakeSelection {
+    let managed: Bool
+    let offer: String?
+    let token: String
+
+    init(_ t: [String: Any], generation: Int) {
+        let block = t["updates"] as? [String: Any] ?? [:]
+        if let reported = t["reported_managed"] as? Bool {
+            managed = reported && t["reported_instance"] as? String == instanceID &&
+                updateInteger(t["reported_image"]) == updateInteger(t["image"] ?? 1) &&
+                updateInteger(t["reported_generation"]) == generation
+        } else {
+            managed = (block["managed"] ?? t["managed"]) as? Bool == true
+        }
+        offer = managed ? t["reported_offer"] as? String : nil
+        let base = block["token"] as? String ?? "1234567890abcdef"
+        token = offer.map { AdoptionDigest.of(base + "\0" + $0) } ?? base
+    }
+}
+
+private func updateRule(_ verb: String, _ o: [String: Any], _ t: [String: Any],
+                        step: FakeAppStep?, report decoded: inout FakeReport?) -> ReceiverRule? {
+    guard let grammar = receiverRules.compactMap(\.grammar).first else { return nil }
+    var receipts = [Set<String>]()
+    let block = t["updates"] as? [String: Any] ?? [:]
+    let current = fakeGeneration(block)
+    let selection = FakeSelection(t, generation: current)
+    var facts = Set<String>()
+    let app = o["origin"] as? String == "app"
+    let none = verb == "upgrade_request" && app && o["generation"] as? String == "none"
+    let epoch = none ? 0 : updateInteger(o["generation"])
+    if none { facts.insert("none") }
+    if epoch == nil || (block["generation"] != nil && updateInteger(block["generation"]) == nil) { facts.insert("badEpoch") }
+    if epoch != current { facts.insert("stale") }
+    if !selection.managed { facts.insert("unmanaged") }
+    let id = o["id"] as? String
+    if id == nil { facts.insert("missingID") }
+
+    switch verb {
+    case "host_updates_report":
+        if o["adoption_id"] == nil {
+            facts.insert("missingAdoptionID")
+        } else if (o["adoption_id"] as? String).map({ JSONValue.matches($0, grammar.admissionID) }) != true {
+            facts.insert("badAdoptionID")
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: o),
+           let report = try? JSONDecoder().decode(FakeReport.self, from: data),
+           let info = o["app"] as? [String: Any], info["offer"] != nil, let date = info["checked_at"],
+           let steps = o["steps"] as? [[String: Any]], let ref = o["ref"] as? String, !ref.isEmpty {
+            let app = report.app
+            if !grammar.updaters.contains(report.updater) { facts.insert("badReportValue") }
+            if !grammar.checks.contains(app.check) { facts.insert("unknownCheck") }
+            if !grammar.matches(app.version, grammar.version) { facts.insert("badAppVersion") }
+            if app.sequence < 0 { facts.insert("negativeSequence") }
+            if report.host_api_max <= 0 { facts.insert("nonpositiveMaximum") }
+            if let offer = app.offer {
+                if !grammar.matches(offer.offer_id, grammar.identifier) { facts.insert("badOfferID") }
+                if !grammar.matches(offer.version, grammar.version) { facts.insert("badOfferVersion") }
+                if offer.sequence <= 0 { facts.insert("nonpositiveOfferSequence") }
+                if offer.host_api <= 0 { facts.insert("nonpositiveOfferAPI") }
+            }
+            facts.insert("check:" + app.check)
+            if app.check != "none" { facts.insert("datedCheck") }
+            if date is NSNull { facts.insert("nullDate") }
+            else if let n = date as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+                    !["d", "f"].contains(String(cString: n.objCType)) {
+                facts.insert("integerDate")
+                if n.intValue < 0 { facts.insert("negativeDate") }
+            } else { facts.insert("nonIntegerDate") }
+            if report.launch.instance_id != instanceID || report.launch.image != updateInteger(t["image"] ?? 1) {
+                facts.insert("wrongImage")
+            }
+            receipts = zip(report.steps, steps).map { $0.facts(grammar, missingTxn: $1["txn"] == nil, rawOutcome: $1["outcome"]) }
+            if grammar.updaters.contains(report.updater) { facts.insert(report.updater) }
+            decoded = report
+        } else { facts.insert("badReportShape") }
+    case "upgrade_request":
+        if !app { facts.insert("notApp") }
+        let token = o["token"] as? String
+        let offer = o["offer_id"] as? String
+        if !(o["token"] is NSNull) {
+            facts.insert("tokenNotNull")
+            facts.insert(token == nil ? "badTokenField" : "tokenPresent")
+        }
+        if !(o["offer_id"] is NSNull) {
+            facts.insert("offerNotNull")
+            facts.insert(offer == nil ? "badOfferField" : "offerPresent")
+        }
+        if token == nil && offer == nil { facts.insert("bare") }
+        if offer != selection.offer { facts.insert("offerDiffers") }
+        if token != selection.token { facts.insert("tokenDiffers") }
+        if let id {
+            updateRecordLock.withLock {
+                if !grammar.matches(id, grammar.admissionID) || issuedIDs[id] != current {
+                    facts.insert("unissued")
+                }
+                if admittedIDs[id] == current { facts.insert("replay") }
+            }
+        }
+    case "upgrade_authorize":
+        let gen = (o["step_gen"] as? NSNumber).flatMap {
+            CFGetTypeID($0) == CFBooleanGetTypeID() ? nil : Int($0.stringValue)
+        }
+        if id == nil || gen == nil || !(o["offer_id"] is String)
+            || !(o["claim"] is String) || !(o["txn"] is String) { facts.insert("badAuthorization") }
+        facts.insert(step != nil && step?.id == id ? "knownID" : "unknownID")
+        if let step {
+            facts.formUnion(step.facts)
+            if let bound = step.adoptionID, let reported = step.reportedAdoptionID, bound != reported {
+                facts.insert("changedAdoption")
+            }
+            if step.gen != gen || step.offer != o["offer_id"] as? String { facts.insert("wrongStep") }
+            if step.offer != selection.offer { facts.insert("changedOffer") }
+            if let claim = o["claim"] as? String {
+                if !grammar.matches(claim, grammar.identifier) { facts.insert("badClaim") }
+                if let bound = step.claim, claim != bound { facts.insert("wrongClaim") }
+            }
+            if let txn = o["txn"] as? String {
+                if !grammar.matches(txn, grammar.identifier) { facts.insert("badTxn") }
+                facts.insert(step.txn == txn ? "sameTxn" : "differentTxn")
+            }
+        }
+    case "upgrade_get", "upgrade_cancel":
+        if let id {
+            let active = block["active"] as? [String: Any]
+            if let step, step.id == id { facts.formUnion(step.facts) }
+            let known = step?.id == id || id == active?["id"] as? String ||
+                (active?["aliases"] as? [String])?.contains(id) == true ||
+                (t["step_state"] != nil && id == text("intent_id", String(repeating: "a", count: 32))) ||
+                updateRecordLock.withLock { admittedIDs[id] == current }
+            facts.insert(known ? "knownID" : "unknownID")
+        }
+    default: return nil
+    }
+    return receiverRules.first { rule in
+        guard rule.request.type == verb else { return false }
+        if rule.phase == "validate" { return receipts.contains(where: rule.matches) }
+        return rule.phase == nil && rule.matches(facts)
+    }
+}
+
+func recordUpdate(_ o: [String: Any]) {
+    updateRecordLock.lock()
+    defer { updateRecordLock.unlock() }
+    setTemper { t in
+        var requests = t["update_requests"] as? [[String: Any]] ?? []
+        requests.append(o)
+        t["update_requests"] = Array(requests.suffix(128))
+    }
+}
+
+// Fault injection is separate from the receiver. A configured refusal for
+// a new claim can survive a lost reply. It cannot change a bound replay.
+private func injectedAuthorizationRefusal(_ o: [String: Any], _ t: [String: Any], step: FakeAppStep?) -> String? {
+    guard let step, let claim = o["claim"] as? String, let txn = o["txn"] as? String,
+          step.claim != claim || step.txn == nil else { return nil }
+    let key = "\(step.generation):\(step.id):\(step.gen):\(claim):\(txn)"
+    var refusals = t["authorization_decisions"] as? [String: String] ?? [:]
+    if let code = refusals[key] { return code }
+    guard let code = t["upgrade_authorize_refused"] as? String else { return nil }
+    if !["not_known", "busy", "unavailable", "unknown_authority", "not_managed"].contains(code) {
+        refusals[key] = code
+        setTemper { $0["authorization_decisions"] = refusals }
+    }
+    return code
 }
 
 func handle(_ o: [String: Any]) -> [String: Any]? {
@@ -385,6 +837,87 @@ func handle(_ o: [String: Any]) -> [String: Any]? {
         // An older Briglia does not know the request and says so.
         if flag("outdated") { return nack("unknown request type \"host_status\"") }
         return hostStatus(ref: ref)
+    case "host_updates_report", "upgrade_request", "upgrade_cancel", "upgrade_get", "upgrade_authorize", "command":
+        guard let verb = o["type"] as? String,
+              verb != "command" || o["line"] as? String == "/upgrade check" else { return nack("unknown command") }
+        recordUpdate(o)
+        let t = temper()
+        if flag(verb + "_silent") { return nil }
+        guard flag("unified_updates") || (t["capabilities"] as? [String])?.contains("unified_updates") == true
+        else { return nack("unsupported") }
+        var result: [String: Any] = ["type": verb + "_result", "ref": ref ?? NSNull()]
+        // Like the CLI's socket layer, below the contract table: every new verb needs a non-empty string ref.
+        // A missing or mistyped ref is refused first, as request_unreadable, and changes no state.
+        if verb != "command", (ref as? String)?.isEmpty != false {
+            result["ok"] = false
+            result["refused"] = "request_unreadable"
+            return result
+        }
+        guard ref is String else { return nack("missing ref") }
+        var step = FakeAppStep(t)
+        var report: FakeReport?
+        let rule = updateRule(verb, o, t, step: step, report: &report)
+        guard verb == "command" || rule != nil else { return nack("missing receiver rule") }
+        var refusal = rule?.refusal
+        if verb == "upgrade_authorize" {
+            if flag("upgrade_authorize_nack") { return nack("unsupported") }
+            if flag("upgrade_authorize_unknown") { result["ok"] = false; return result }
+            refusal = injectedAuthorizationRefusal(o, t, step: step) ?? refusal
+        } else if refusal == nil { refusal = t[verb + "_refused"] as? String }
+        if let refusal {
+            result["ok"] = false
+            result["refused"] = refusal
+            return result
+        }
+        let id = o["id"] as? String
+        if let change = rule?.change, step?.id == id {
+            step?.apply(change, claim: o["claim"] as? String, txn: o["txn"] as? String)
+            setTemper { step?.save(&$0) }
+        }
+        if verb == "upgrade_authorize" {
+            result["ok"] = true
+            return flag("upgrade_authorize_drop_reply") ? nil : result
+        }
+        if verb == "command" {
+            // The freshness regression exercises a CLI that finishes immediately.
+            if t["immediate_engine_check"] as? Bool != true {
+                let began = wall()
+                while wall() == began { usleep(10_000) }
+            }
+            setTemper { values in
+                values["engine_checked_at"] = wall()
+                values["engine_check"] = t["check_result"] ?? "ok"
+            }
+            result["handled"] = true
+            result["lines"] = [String]()
+        } else if verb == "host_updates_report" {
+            guard let report else { return nack("missing report") }
+            let adoption = o["adoption_id"] as? String
+            step?.receive(report, adoption: adoption)
+            result["ok"] = true
+            setTemper { values in
+                step?.save(&values)
+                let app = o["app"] as? [String: Any]
+                values["reported_offer"] = (app?["offer"] as? [String: Any])?["offer_id"]
+                values["reported_adoption_id"] = adoption
+                values["reported_managed"] = rule?.managed
+                values["reported_generation"] = o["generation"]
+                values["reported_instance"] = instanceID
+                values["reported_image"] = t["image"] ?? 1
+            }
+        } else {
+            if verb == "upgrade_request", let id = o["id"] as? String {
+                updateRecordLock.withLock { admittedIDs[id] = issuedIDs[id] }
+                result["cli_step"] = t["cli_step"]
+                result["app_step"] = t["app_step"]
+            }
+            if verb != "upgrade_get" { result["ok"] = true }
+            var intent = fakeIntent(t, id: id ?? "")
+            if let step, step.id == id { intent = step.intent }
+            else if let change = rule?.change { intent["outcome"] = change.aggregate }
+            result["intent"] = t[verb + "_intent"] ?? intent
+        }
+        return result
     case "phone":
         // As the CLI's `phone` request (stage S6): `status` lists the paired phones with their ids (from the temper's
         // "phone_ids", or made from "phones"; "phones_unreadable" makes the list "not known"); `pair` makes a
@@ -423,13 +956,19 @@ func handle(_ o: [String: Any]) -> [String: Any]? {
         if flag("menu_fails") { return nack("Could not open the menu") }
         return ["type": "ack", "ref": ref ?? NSNull(), "url": text("menu_url", "http://127.0.0.1:49999/menu?token=standin")]
     case "quit":
+        let capable = flag("unified_updates") || (temper()["capabilities"] as? [String])?.contains("unified_updates") == true
+        let update = o["condition"] as? String == "update_ready"
+        if capable || update || flag("record_quit") { recordUpdate(o) }
+        if update && (!capable || flag("unknown_condition")) {
+            return ["type": "error", "ref": ref ?? NSNull(), "message": "quit: condition must be idle or confirmed"]
+        }
         guard let attempt = o["attempt"] as? String, let seq = (o["seq"] as? NSNumber)?.intValue, let instance = o["instance_id"] as? String,
-              let intent = o["intent"] as? String, let condition = StopCondition(rawValue: o["condition"] as? String ?? "") else {
+              let intent = o["intent"] as? String, let condition = StopCondition(rawValue: update ? "idle" : (o["condition"] as? String ?? "")) else {
             return ["type": "error", "ref": ref ?? NSNull(), "message": "bad quit"]
         }
         let stop = intent == "stop"
         state.lock()
-        model.taskActive = flag("task_active")
+        model.taskActive = flag("task_active") || (update && flag("update_busy"))
         model.restartRefused = flag("restart_refused")
         // The comparison, the decision and the intent write are one step under the intent's lock.
         let lock = FileLock(root.intentLock, exclusive: true, createFolder: true)

@@ -13,6 +13,8 @@ public struct DriverConfig: Sendable {
     /// This starter's own executable, for the access probe's fresh child.
     public var starterExecutable: String
     public var socketLimit: Double = 2
+    public var updaterConfigured = false
+    public var openForUpdate: (@Sendable (@escaping (Bool) -> Void) -> Void)?
     public var forcedKillAfter: Double = 20
     /// How long one pass of the sweep waits for what it ended to be gone before it looks again.
     public var sweepSettle: Double = 2
@@ -34,7 +36,7 @@ public struct DriverConfig: Sendable {
     }
 
     /// The configuration of the real starter (and, in a lab build, of the lab's).
-    public static func standard(starterExecutable: String) -> DriverConfig {
+    public static func standard(starterExecutable: String, updatePolicy: UpdatePolicy? = nil) -> DriverConfig {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let extra = Flavor.privateRoots(home: home)
         var config = DriverConfig(paths: .standard(home: home), home: home, places: Finder.fixedPlaces(home: home),
@@ -42,6 +44,9 @@ public struct DriverConfig: Sendable {
         config.expectedDataRoot = Flavor.expectedDataRoot(home: home)
         config.standardFolders = Flavor.addsStandardFolders
         config.readsShell = Flavor.readsShell
+        if let policy = updatePolicy {
+            config.updaterConfigured = !policy.releaseKeys.isEmpty && policy.bundleID == Flavor.bundleID && policy.starterID == Flavor.hostLabel
+        }
         if Flavor.isLab { config.rootCheck = { Flavor.rootProblem(home: home) } }
         return config
     }
@@ -55,6 +60,8 @@ public final class Driver: @unchecked Sendable {
     public let config: DriverConfig
     public let queue = DispatchQueue(label: "briglia.host.driver")
 
+    let updates: HostUpdates
+    let engineChecks: EngineChecks
     private var timers = Timers()
     private var spawnedHere = Set<Int32>()
     private var forcedSince: [Int32: Date] = [:]
@@ -122,12 +129,18 @@ public final class Driver: @unchecked Sendable {
 
     public init(config: DriverConfig, log: @escaping (String) -> Void = { _ in }) {
         self.config = config
+        updates = HostUpdates(paths: config.paths, configured: { config.updaterConfigured })
+        engineChecks = EngineChecks(paths: config.paths)
         self.log = log
         // Withdrawals stored by an earlier starter process are still withdrawals (sticky across a crash).
         switch JSONFile.read([String].self, at: config.paths.withdrawn) {
         case .absent: withdrawnOps = []
         case .value(let ids): withdrawnOps = Set(ids); withdrawnOrder = Array(ids.suffix(64))
         case .notKnown: withdrawalsUnreadable = true
+        }
+        guard let open = config.openForUpdate else { return }
+        updates.steps.wake = { [weak self] answer in
+            open { [weak self] opened in self?.queue.async { answer(opened) } }
         }
     }
 
@@ -212,13 +225,15 @@ public final class Driver: @unchecked Sendable {
         var env = baseEnvironment()
         env["PATH"] = (folders ?? toolFolders()).assemble(executable: adoption.executable, home: config.home.path, standard: config.standardFolders)
         env["BRIGLIA_HOST"] = Flavor.hostContract
+        env["BRIGLIA_HOST_FEATURES"] = "unified_updates,host_api_max=\(Flavor.hostAPIMax)"
         if let nonce { env["BRIGLIA_HOST_NONCE"] = nonce }
         return env
     }
 
-    func hostStatus(_ root: DataRoot) -> OwnerStatus? {
+    func hostStatus(_ root: DataRoot, connected: ((Int32) -> Bool)? = nil) -> OwnerStatus? {
         let ref = "hs-\(UInt32.random(in: 0 ..< .max))"
-        switch AppSocket.request(["type": "host_status"], on: root.socket, expecting: "host_status_result", ref: ref, limit: config.socketLimit) {
+        switch AppSocket.request(["type": "host_status"], on: root.socket, expecting: "host_status_result", ref: ref,
+                                 limit: config.socketLimit, verifyPeer: connected) {
         case .success(let reply):
             ownerOutdated = false
             return OwnerStatus.decode(reply)
@@ -274,6 +289,9 @@ public final class Driver: @unchecked Sendable {
         var records: Records
         var obs: Observations
         var owner: OwnerStatus?
+        var peerImage: Proc.Image?
+        var verifiedInstallation = false
+        var reportAdoptionID: String?
         var ownerObservedAt: Double?
         var stored: Discovered?
         var storedAt: Date?
@@ -289,9 +307,9 @@ public final class Driver: @unchecked Sendable {
 
     func observe(forRequest: Bool = false) -> Seen {
         let pass = beginPass()
-        let records = readRecords()
+        var records = readRecords()
         var obs = Observations(now: now(), shuttingDown: shuttingDown, boot: Proc.boot)
-        guard let adoption = records.adoption.value else { return Seen(pass: pass, records: records, obs: obs, owner: nil, stored: nil) }
+        guard var adoption = records.adoption.value else { return Seen(pass: pass, records: records, obs: obs, owner: nil, stored: nil) }
         let root = DataRoot(adoption.dataRoot)
         obs.intent = IntentFile.read(root)
         obs.exit = JSONFile.read(ExitRecord.self, at: root.exit)
@@ -310,7 +328,30 @@ public final class Driver: @unchecked Sendable {
         }
         let ownAlive = records.launch.value?.phase == .running && obs.recorded?.isAlive == true
         let ownerObservedAt = Driver.monotonicSeconds()
-        let owner = hostStatus(root)
+        var peer: Proc.Info?
+        var image: Proc.Image?
+        let owner = hostStatus(root) { fd in
+            peer = AppSocket.peer(fd)
+            if let peer { image = Proc.image(of: peer.pid) }
+            return true // Ordinary lifecycle observations retain their existing contract.
+        }
+        var sameInstall = false
+        var needsID = false
+        if !terminating, let peer, let owner, peer.pid == owner.pid, peer.startTime == owner.startTime,
+           Proc.executable(of: peer.pid) == Driver.resolved(adoption.executable),
+           image == nil || Proc.image(of: peer.pid) == image {
+            sameInstall = true
+            let ownChild = records.launch.value?.process.map { owner.core.isProcess($0) } == true
+            needsID = ownChild && owner.capabilities?.contains("unified_updates") == true
+            updates.observeGeneration(adoption, owner: owner, ownChild: ownChild)
+        }
+        var reportAdoptionID: String?
+        if !terminating {
+            if updates.prepareAdoption(&adoption, needsID: needsID), needsID {
+                reportAdoptionID = adoption.adoptionID
+            }
+            records.adoption = .value(adoption)
+        }
         obs.answering = owner?.core
         // A pairing start with its child ready needs the child's phone ids (the baseline, then a new phone): read
         // from the child's own `phone` status. A list it cannot read stays "not known".
@@ -357,7 +398,8 @@ public final class Driver: @unchecked Sendable {
         }
         let storedAt = stored == nil ? nil : discovered?.at
         afterLook?()
-        return Seen(pass: pass, records: records, obs: obs, owner: owner, ownerObservedAt: ownerObservedAt,
+        return Seen(pass: pass, records: records, obs: obs, owner: owner, peerImage: sameInstall ? image : nil,
+                    verifiedInstallation: sameInstall, reportAdoptionID: reportAdoptionID, ownerObservedAt: ownerObservedAt,
                     stored: stored, storedAt: storedAt)
     }
 
@@ -395,11 +437,40 @@ public final class Driver: @unchecked Sendable {
         if lastError == "root" { lastError = nil; log("acting again: the root is plain") }
         if terminating { return }
         settleWithdrawals()
-        let seen = observe()
+        completePass(observe())
+    }
+
+    private func completePass(_ seen: Seen) {
         let result = Starter.pass(seen.records, seen.obs, timers: &timers, fresh: makeFresh(seen.records.adoption.value))
+        // The window already records a leave before asking for Stop. Observe
+        // that record here, before any quit or signal, including after a crash.
+        var updateFacts = updateSnapshot(seen, view: result.view.code.name)
+        if !terminating {
+            let leave = JSONFile.read(AppLeaveRecord.self, at: config.paths.leave)
+            if let adoption = seen.records.adoption.value, updateFacts.observed == true, !leave.isNotKnown {
+                let matching = leave.value.flatMap { $0.executable == adoption.executable && $0.dataRoot == adoption.dataRoot ? $0.started : nil }
+                updates.poll(&updateFacts, adoption: adoption, leave: matching, limit: config.socketLimit,
+                             verifiedInstallation: seen.verifiedInstallation)
+                if matching == nil, !shuttingDown, !terminating {
+                    if config.updaterConfigured, seen.verifiedInstallation {
+                        updates.steps.dispatch(updateFacts, connected: Date().timeIntervalSince(lastAppContact) < 5,
+                                               now: Self.monotonicSeconds())
+                    }
+                    if result.effects.isEmpty { recoverParentage(seen, snapshot: updateFacts) }
+                }
+            } else if updateFacts.adoptionAbsent == true || leave.value != nil {
+                updates.invalidate()
+            }
+        }
         var failed = false
         for effect in result.effects {
             if !execute(effect) { failed = true; break }
+            #if DRIVER && B7_GUEST && V9_GUEST
+            if case .writeLaunch(let ended) = effect, ended.phase == .ended,
+               seen.records.launch.value?.phase == .running, seen.obs.recorded == .gone {
+                V9Interruption.ended(ended, seen: seen)
+            }
+            #endif
         }
         if !failed, result.effects.contains(where: { if case .sweep = $0 { return true } else { return false } }) { sweepFailedAt = nil }
         // An operation this pass ended is remembered with the state it ended in: the window's
@@ -410,7 +481,7 @@ public final class Driver: @unchecked Sendable {
                                            targetOwned: before.target?.owned, targetInstance: before.target?.instanceID,
                                            condition: before.condition?.rawValue, view: code.name, detail: code.detail, at: now())
         }
-        publish(view: result.view, seen: seen)
+        publish(view: result.view, seen: seen, updateFacts: updateFacts)
         reschedule(busy: !result.effects.isEmpty)
     }
 
@@ -424,7 +495,7 @@ public final class Driver: @unchecked Sendable {
         return promotionFlush?.succeeded == true ? nil : previous
     }
 
-    private func publish(view: WindowState, seen: Seen) {
+    private func publish(view: WindowState, seen: Seen, updateFacts: Snapshot) {
         // What is shown is what is stored now, after the pass's effects.
         let records = readRecords()
         var s = Snapshot.empty(at: now())
@@ -446,6 +517,8 @@ public final class Driver: @unchecked Sendable {
         s.recordsReadable = !(records.adoption.isNotKnown || records.launch.isNotKnown || records.pending.isNotKnown) && intentReadable
         // The owner and lease fields are this installation's only when the pass looked at it, and it is still the one
         // adopted: a pass without an adoption looks at nothing and leaves them at their defaults.
+        s.adoptionAbsent = seen.records.adoption == .absent && records.adoption == .absent
+        if seen.records.adoption.isNotKnown { s.recordsReadable = false }
         if let looked = seen.records.adoption.value, let a = records.adoption.value {
             s.observed = looked.executable == a.executable && looked.dataRoot == a.dataRoot
         } else {
@@ -462,8 +535,18 @@ public final class Driver: @unchecked Sendable {
                               decision: p.attempt?.decision?.rawValue, unanswered: unanswered, targetOwned: p.target?.owned,
                               acknowledged: p.acknowledged == true, baselineTaken: p.phoneBaseline != nil)
         }
+        if s.observed == true {
+            s.ownerParentedHere = updateFacts.ownerParentedHere
+            s.lastGeneration = updateFacts.lastGeneration
+            s.engineSubmissionID = updateFacts.engineSubmissionID
+            s.installationID = updateFacts.installationID
+            s.engineSubmissionRefused = updateFacts.engineSubmissionRefused
+            s.updateSettlement = updateFacts.updateSettlement
+            s.appStepInProgress = updateFacts.appStepInProgress
+        }
         s.owner = seen.owner
         s.ownerObservedAt = seen.ownerObservedAt
+        engineChecks.observe(&s, verified: seen.verifiedInstallation)
         s.leaseHeld = seen.obs.leaseHeld
         s.leaseLabel = seen.obs.leaseLabel
         s.stored = seen.stored
@@ -788,9 +871,11 @@ public final class Driver: @unchecked Sendable {
                 guard let op = records.pending.value, op.attempt?.id == attempt.id else { return false }
                 if op.kind == .pairing, op.phase == .handover { pairing = op.id }
             }
+            let update = !stop && target.owned && records.pending.value?.attempt?.id == attempt.id &&
+                records.pending.value?.updateHandover == true
             send(["type": "quit", "attempt": attempt.id, "seq": attempt.seq, "instance_id": target.instanceID,
                   "intent": stop ? "stop" : "handover", "condition": condition.rawValue],
-                 expecting: "quit_result", attempt: attempt, target: target, toCancel: false, pairing: pairing)
+                 expecting: "quit_result", attempt: attempt, target: target, toCancel: false, pairing: pairing, update: update)
             return true
         case .sendQuitCancel(let attempt, let target):
             send(["type": "quit_cancel", "attempt": attempt.id, "seq": attempt.seq],
@@ -887,6 +972,9 @@ public final class Driver: @unchecked Sendable {
             guard resumed else { return fail("resume") }
             record.phase = .running
             guard JSONFile.write(record, to: config.paths.launch) else { return fail("could_not_save") }
+            #if DRIVER && B7_GUEST && V9_GUEST
+            V9Interruption.launched(record)
+            #endif
             if lastError?.hasPrefix("executable") == true || lastError?.hasPrefix("spawn") == true { lastError = nil }
             log("launched pid \(identity.pid) purpose \(purpose.rawValue)")
             return true
@@ -971,7 +1059,7 @@ public final class Driver: @unchecked Sendable {
     /// check through the request: a withdrawal that arrives meanwhile is ordered after it, and the hand-over step then
     /// cancels what was asked (`quit_cancel`).
     private func send(_ body: [String: Any], expecting type: String, attempt: Attempt, target: Target, toCancel: Bool,
-                      pairing: String? = nil) {
+                      pairing: String? = nil, update: Bool = false) {
         guard let adoption = readRecords().adoption.value, Proc.state(of: target.process).isAlive else { return }
         // Design §11 at the decision itself: a quit goes to a Briglia the starter did not launch only when it is
         // known, now, that no supervisor runs the assistants. Whoever answers says it; otherwise it is asked afresh.
@@ -987,9 +1075,20 @@ public final class Driver: @unchecked Sendable {
             guard !isWithdrawn(pairing), pairingAlive(pairing) else { return }
             afterLastCheck?()
         }
-        let ref = "q-\(UInt32.random(in: 0 ..< .max))"
-        guard case .success(let reply) = AppSocket.request(body, on: DataRoot(adoption.dataRoot).socket, expecting: type, ref: ref,
-                                                           limit: config.socketLimit),
+        let root = DataRoot(adoption.dataRoot)
+        func ask(_ object: UpdateWire.Object) -> Result<UpdateWire.Object, AppSocket.Failure> {
+            AppSocket.request(object, on: root.socket, expecting: type,
+                              ref: "q-\(UInt32.random(in: 0 ..< .max))", limit: config.socketLimit)
+        }
+        let answer: Result<UpdateWire.Object, AppSocket.Failure>
+        if update {
+            guard let owner = hostStatus(root), owner.instanceID == target.instanceID, owner.core.isProcess(target.process),
+                  owner.updates?.executable.map({ $0 == adoption.executable }) ?? true,
+                  owner.dataRoot.map({ $0 == adoption.dataRoot }) ?? true,
+                  readRecords().launch.value?.process == target.process, isThisLaunch(target.process) else { return }
+            answer = Self.updateQuit(body, capable: owner.capabilities?.contains("unified_updates") == true, ask: ask)
+        } else { answer = ask(body) }
+        guard case .success(let reply) = answer,
               reply["attempt"] as? String == attempt.id, let decision = QuitWire.decision(reply) else { return }
         // The answer is stored against the operation as it is now.
         guard let op = readRecords().pending.value else { return }
@@ -1061,7 +1160,9 @@ public final class Driver: @unchecked Sendable {
 
     // MARK: requests (design §12)
 
-    public func handle(_ request: HostRequest) -> HostReply {
+    public func handle(_ request: HostRequest) -> HostReply { handle(request, claimant: nil) }
+
+    func handle(_ request: HostRequest, claimant: AppClaimant?) -> HostReply {
         dispatchPrecondition(condition: .onQueue(queue))
         lastAppContact = Date()
         if shuttingDown || terminating { return HostReply(code: "refused", refusal: "shutting_down", snapshot: snapshot()) }
@@ -1092,6 +1193,14 @@ public final class Driver: @unchecked Sendable {
         switch request {
         case .snapshot:
             return HostReply(code: "ok", snapshot: snapshot())
+        case .claimAppStep, .authorizeAppStep:
+            return handleStep(request, claimant: claimant)
+        case .unifiedUpdate, .deferEngine, .confirmLocalUpdate, .cancelUpdate, .checkBoth:
+            let answer = updateRequest(request)
+            if answer == .saved || answer == .cancelled || answer == .offerChanged { tick() }
+            var reply = HostReply(code: answer.replyCode, snapshot: snapshot())
+            reply.update = answer
+            return reply
         case .findBriglia:
             candidates = findBriglia(in: config.places)
             return HostReply(code: "ok", snapshot: snapshot(), candidates: candidates)
@@ -1145,7 +1254,14 @@ public final class Driver: @unchecked Sendable {
             return apply(Requests.beginRestart(instance: instance, whenIdle: whenIdle, seen.records, seen.obs, fresh: makeFresh(seen.records.adoption.value)))
         case .beginSwitch:
             let seen = observe(forRequest: true)
-            return apply(Requests.beginSwitch(seen.records, seen.obs, fresh: makeFresh(seen.records.adoption.value)))
+            let proposed = Requests.beginSwitch(seen.records, seen.obs, fresh: makeFresh(seen.records.adoption.value))
+            let journal = UpdateTransactionFile.read(config.paths)
+            guard !journal.isNotKnown else { return HostReply(code: "error") }
+            if case .record(var op) = proposed, let t = journal.value, t.intent_id != nil, t.unfinished {
+                op.updateHandover = true
+                return apply(.record(op))
+            }
+            return apply(proposed)
         case .sessionEnded:
             discovered = nil
             tick()
@@ -1266,8 +1382,13 @@ public final class Driver: @unchecked Sendable {
         if records.adoption.isNotKnown || records.launch.isNotKnown || records.pending.isNotKnown {
             return HostReply(code: "refused", refusal: "needs_attention", refusalDetail: "records", snapshot: snapshot())
         }
-        if let existing = records.adoption.value {
-            if existing.executable == candidate.path { return HostReply(code: "ok", snapshot: snapshot()) }
+        if var existing = records.adoption.value {
+            if existing.executable == candidate.path {
+                guard updates.prepareAdoption(&existing, needsID: true) else {
+                    return HostReply(code: "error", refusal: "could_not_save", snapshot: snapshot())
+                }
+                return HostReply(code: "ok", snapshot: snapshot())
+            }
             // Nothing of the adopted install may be unfinished: no launch in flight, no sweep owed.
             let unfinished = records.launch.value.map { $0.phase != .ended || $0.owesSweep } ?? false
             guard replace, !unfinished, records.pending == .absent else {
@@ -1283,9 +1404,11 @@ public final class Driver: @unchecked Sendable {
             return HostReply(code: "refused", refusal: "needs_repair", refusalDetail: "data_root", snapshot: snapshot())
         }
         probe.dataRoot = root
-        guard JSONFile.write(probe, to: config.paths.adoption) else { return HostReply(code: "error", refusal: "could_not_save", snapshot: snapshot()) }
+        probe.adoptionID = UpdateNotice.freshID()
+        guard updates.adoptionFile.store(probe) else { return HostReply(code: "error", refusal: "could_not_save", snapshot: snapshot()) }
         // A record that cannot be taken in now does not stop the adoption: the launch itself takes it in, or refuses.
         _ = adoptRecordedPath(probe)
+        updates.invalidate()
         tick()
         return HostReply(code: "ok", snapshot: snapshot())
     }
@@ -1328,6 +1451,222 @@ public final class Driver: @unchecked Sendable {
             _ = Proc.waitGone(p, seconds: seconds)
         case .launching, .ended:
             break
+        }
+    }
+}
+
+extension Driver {
+    /// M2's claim path: a leave record for this installation, or one that cannot be read, refuses the claim.
+    private func leaving(_ a: Adoption) -> Date? {
+        let leave = JSONFile.read(AppLeaveRecord.self, at: config.paths.leave)
+        if leave.isNotKnown { return Date.distantPast }
+        guard let value = leave.value, value.executable == a.executable, value.dataRoot == a.dataRoot else { return nil }
+        return value.started
+    }
+
+    private func updateSnapshot(_ seen: Seen, view: String) -> Snapshot {
+        var s = Snapshot.empty(at: now())
+        updates.exchange = { _, _, _ in .failure(.wrongPeer) }
+        let records = readRecords()
+        if seen.records.adoption == .absent, records.adoption == .absent {
+            s.adoptionAbsent = true
+            s.recordsReadable = !records.launch.isNotKnown && !records.pending.isNotKnown
+            return s
+        }
+        guard let a = seen.records.adoption.value, let current = records.adoption.value,
+              current.executable == a.executable, current.dataRoot == a.dataRoot, current.adoptionID == a.adoptionID else {
+            if !terminating, !seen.records.adoption.isNotKnown, !records.adoption.isNotKnown { updates.invalidate() }
+            s.recordsReadable = false
+            return s
+        }
+        s.adoption = .init(executable: a.executable, dataRoot: a.dataRoot, hostedConsent: a.hostedConsent,
+                           hostedEstablished: a.hostedEstablished, permissionsPassed: a.permissionsPassed, cliVersion: seen.owner?.version)
+        s.adoption?.adoptionID = seen.reportAdoptionID
+        s.observed = true
+        s.owner = seen.owner
+        s.view = view
+        s.desired = seen.obs.intent.value?.desired.rawValue
+        s.recordsReadable = !seen.obs.intent.isNotKnown && !seen.records.launch.isNotKnown && !seen.records.pending.isNotKnown
+            && !records.launch.isNotKnown && !records.pending.isNotKnown
+        if let p = records.pending.value {
+            s.pending = .init(id: p.id, kind: p.kind.rawValue, phase: p.phase.rawValue)
+        }
+        s.leaseHeld = seen.obs.leaseHeld
+        s.leaseNotKnown = seen.obs.leaseNotKnown
+        s.ownerOutdated = ownerOutdated
+        s.ownerParentedHere = false
+        if let owner = seen.owner, let launch = seen.records.launch.value, launch.phase == .running,
+           let process = launch.process, owner.core.isProcess(process), seen.obs.recorded?.isAlive == true {
+            s.ownerIsOwnChild = true
+            if case .found(let info) = Proc.info(process.pid) {
+                s.ownerParentedHere = info.ppid == getpid() && info.startTime == process.startTime
+            }
+            if s.ownerParentedHere == true, seen.verifiedInstallation, let image = seen.peerImage,
+               UpdateRoute(s, enabled: true).asksEngine, owner.image != nil {
+                // Capture evidence from this pass only. A replacement socket,
+                // exec in place, or new launch must answer a new host_status.
+                updates.exchange = { [weak self] body, socket, limit in
+                    guard let self, socket == DataRoot(a.dataRoot).socket else { return .failure(.wrongPeer) }
+                    return UpdateWire.send(body, socket, limit) { fd in
+                        guard let peer = AppSocket.peer(fd), peer.pid == owner.pid, peer.startTime == owner.startTime,
+                              peer.ppid == getpid(), !self.terminating, self.config.rootCheck?() == nil else { return false }
+                        let current = self.readRecords()
+                        guard let adopted = current.adoption.value, adopted.executable == a.executable,
+                              adopted.dataRoot == a.dataRoot, let running = current.launch.value,
+                              running.phase == .running, running.nonce == launch.nonce, running.process == process,
+                              Proc.state(of: process).isAlive, self.isThisLaunch(process) else { return false }
+                        if body["type"] as? String == "host_updates_report" {
+                            guard self.updates.leaveReconciled, let id = adopted.adoptionID,
+                                  body["adoption_id"] as? String == id,
+                                  self.updates.adoptionFile.read() == .value(adopted) else { return false }
+                        }
+                        if body["type"] as? String == "upgrade_request",
+                           JSONFile.read(AppLeaveRecord.self, at: self.config.paths.leave) != .absent { return false }
+                        if body["type"] as? String == "command" {
+                            guard adopted == a, self.updates.leaveReconciled,
+                                  JSONFile.read(AppLeaveRecord.self, at: self.config.paths.leave) == .absent else { return false }
+                        }
+                        return Proc.image(of: peer.pid) == image
+                    }
+                }
+            }
+        }
+        return s
+    }
+
+    private func handleStep(_ request: HostRequest, claimant: AppClaimant?) -> HostReply {
+        var reply = HostReply(code: "refused")
+        guard let claimant, request.withinBounds, config.updaterConfigured else { return reply }
+        let seen = observe()
+        guard seen.verifiedInstallation, let adoption = seen.records.adoption.value, leaving(adoption) == nil,
+              !terminating, !shuttingDown else { return reply }
+        let s = updateSnapshot(seen, view: snapshot().view)
+        guard s.desired == "running", s.owner?.image != nil else { return reply }
+        switch request {
+        case .claimAppStep(let step):
+            guard let claim = updates.steps.claim(step, peer: claimant, snapshot: s) else { return reply }
+            // Publish claimed before the window can ask for authorization.
+            let result = updates.report(s, limit: config.socketLimit)
+            guard result == .sent || result == .skipped, updates.steps.offeredReport?.grant == claim,
+                  updates.steps.offeredReport?.state == .claimed else { return reply }
+            reply.appClaim = claim
+        case .authorizeAppStep(let step, let claim, let txn):
+            reply.authorization = updates.steps.authorize(step, claim: claim, txn: txn, peer: claimant,
+                                                          snapshot: s, limit: config.socketLimit,
+                                                          report: { updates.authorizing($0, snapshot: s, limit: config.socketLimit) },
+                                                          exchange: updates.exchange)
+        default: return reply
+        }
+        reply.code = "ok"
+        return reply
+    }
+
+    /// The successor is not the daemon's parent. Use the existing durable
+    /// restart operation and let the normal launch gate follow current intent.
+    func recoverParentage(_ seen: Seen, snapshot s: Snapshot, lookup: (Int32) -> Proc.Lookup = Proc.info) {
+        guard s.ownerIsOwnChild, s.ownerParentedHere == false, let owner = s.owner,
+              owner.capabilities?.contains("unified_updates") == true, let a = s.adoption,
+              owner.updates?.executable.map({ $0 == a.executable }) ?? true,
+              owner.dataRoot.map({ $0 == a.dataRoot }) ?? true,
+              seen.records.pending == .absent, seen.obs.intent.value?.desired == .running,
+              let process = seen.records.launch.value?.process, case .found(let info) = lookup(process.pid),
+              info.ppid == 1, info.startTime == process.startTime, isThisLaunch(process),
+              case .record(var op) = Requests.beginRestart(instance: owner.instanceID, whenIdle: true, seen.records,
+                                                          seen.obs, fresh: makeFresh(seen.records.adoption.value)),
+              readRecords().pending == .absent else { return }
+        op.updateHandover = true
+        if JSONFile.write(op, to: config.paths.pending) {
+            #if DRIVER && B7_GUEST && V9_GUEST
+            V9Interruption.persisted(op, seen: seen)
+            #endif
+        }
+    }
+
+    static func updateQuit(_ ordinary: UpdateWire.Object, capable: Bool,
+                           ask: (UpdateWire.Object) -> Result<UpdateWire.Object, AppSocket.Failure>)
+        -> Result<UpdateWire.Object, AppSocket.Failure> {
+        guard capable else { return ask(ordinary) }
+        var body = ordinary
+        body["condition"] = "update_ready"
+        let result = ask(body)
+        if case .failure(.unsupportedCondition) = result { return ask(ordinary) }
+        return result
+    }
+
+    private func updateRequest(_ request: HostRequest) -> UpdateAnswer {
+        let previous = snapshot()
+        if case .cancelUpdate = request { settleWithdrawals() }
+        let check: (request: EngineChecks.Request, adoption: Adoption)?
+        if case .checkBoth = request {
+            guard UpdateRoute(previous, enabled: true).asksEngine else { return .checkFailed }
+            // The public snapshot omits the adoption ID. Pin it across the
+            // wait, then obtain all socket and command evidence afresh.
+            guard let adoption = updates.adoptionFile.read().value,
+                  JSONFile.read(AppLeaveRecord.self, at: config.paths.leave) == .absent else { return .offerChanged }
+            check = (engineChecks.acceptRequest(), adoption)
+            guard !terminating, config.rootCheck?() == nil else { return .offerChanged }
+        } else {
+            check = nil
+        }
+        let seen = observe()
+        let s = updateSnapshot(seen, view: previous.view)
+        let route = UpdateRoute(s, enabled: true)
+        if case .confirmLocalUpdate(let displayed) = request {
+            if displayed == .off, route == .unavailable { return .failed }
+            guard !terminating, displayed.isLocal || displayed == .off, displayed == route,
+                  JSONFile.read(AppLeaveRecord.self, at: config.paths.leave) == .absent else { return .offerChanged }
+            return .localConfirmed
+        }
+        guard let a = seen.records.adoption.value, a.executable == previous.adoption?.executable,
+              a.dataRoot == previous.adoption?.dataRoot, JSONFile.read(AppLeaveRecord.self, at: config.paths.leave) == .absent,
+              !terminating, s.observed == true
+        else { return .offerChanged }
+        switch request {
+        case .deferEngine(let generation, let offerID, let identity):
+            guard route == .off, UpdateRoute(previous, enabled: true) == .off, seen.records.pending == .absent,
+                  previous.installationID == nil || identity == previous.installationID, updates.matches(offerID) else { return .offerChanged }
+            guard let identity else { return .notSaved }
+            return updates.deferEngine(a, generation: generation, installationID: identity) {
+                guard let current = self.readRecords().adoption.value else { return false }
+                return current.executable == a.executable && current.dataRoot == a.dataRoot
+                    && JSONFile.read(AppLeaveRecord.self, at: self.config.paths.leave) == .absent
+            }
+        case .unifiedUpdate(let token, let generation, let id):
+            guard seen.verifiedInstallation, seen.peerImage != nil else { return .failed }
+            return updates.request(s, adoption: a, generation: generation, token: token, offerID: id, limit: config.socketLimit)
+        case .cancelUpdate(let id):
+            let answer = updates.cancel(id, snapshot: s, limit: config.socketLimit)
+            // Publish the exact pass that displaced the displayed intent.
+            // Missing or unreadable active data does not establish absence.
+            if answer == .failed || answer == .unreadable, let u = s.updates,
+               u.explicitlyIdle == true || u.active.map({ $0.id != id }) == true {
+                completePass(seen)
+            }
+            return answer
+        case .checkBoth:
+            guard route.asksEngine, let check, check.adoption == a,
+                  let boundary = engineChecks.begin(s, request: check.request), boundary.matches(previous) else { return .checkFailed }
+            let root = DataRoot(a.dataRoot)
+            let command: UpdateWire.Object = ["type": "command", "line": "/upgrade check"]
+            // A stalled or rolled-back clock leaves a normal unresolved check.
+            let result = Int(engineChecks.wallTime()) > boundary.requestedAt
+                ? updates.exchange(command, root.socket, 20) : .failure(.timeout)
+            engineChecks.record(boundary)
+            // Even a transport failure (no refresh pass) must be visible
+            // immediately to a window reading the published snapshot.
+            snapshotLock.lock()
+            if boundary.matches(published) { published.failedEngineCheck = boundary }
+            snapshotLock.unlock()
+            // command_result only says whether the command was handled. Read
+            // the actual result from the same owner, never parse its text.
+            guard case .success(let reply) = result,
+                  Tri.bool(reply["handled"]) == true, reply["refused"] == nil else { return .checkFailed }
+            tick()
+            let refreshed = snapshot()
+            guard refreshed.engineCheckUnreadable == false, refreshed.failedEngineCheck == nil,
+                  boundary.succeeded(in: refreshed) else { return .checkFailed }
+            return .checked
+        default: return .failed
         }
     }
 }

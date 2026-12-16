@@ -45,8 +45,19 @@ public struct SettingsState: Equatable, Sendable {
     /// The release offered now (checked less than a day ago, above every build that ran here), and its digest.
     public var updateOffered: String?
     public var updateDigest: String?
+    public var updateSelection: UpdateSelection?
+    public var updateMessage: String?
     /// The last check could not begin (its order could not be had): Settings says the check failed.
     public var updateCouldNotCheck: Bool
+    public var updateUpToDate = false
+    public var updateEngineOnly = false
+    var unified: UnifiedUpdate?
+    var engineCheckedAt: Date?
+    var needsNewerHost = false
+
+    func updateRow(_ l: L) -> UpdateRow? {
+        leaving == nil ? unified?.row(l) : nil
+    }
 
     public struct AgentMail: Equatable, Sendable {
         /// The last four characters of the saved key, or nil when none is saved. Unknown: `known == false`.
@@ -98,13 +109,14 @@ public enum SettingsEvent: Equatable, Sendable {
     /// The Settings window appeared.
     case opened
     /// Settings › General › Updates (Beta B design §8.5). [Update] carries the release it showed.
-    case checkForUpdates, installUpdate(digest: String)
+    case checkForUpdates, installUpdate(digest: String?, selection: UpdateSelection? = nil), cancelUpdate(id: String)
 }
 
 public struct SettingsView: View {
     var state: SettingsState
     var lang: Lang
     var send: (SettingsEvent) -> Void
+    var checkReference: Date?
     public static let size = CGSize(width: 520, height: 430)
 
     public init(state: SettingsState, lang: Lang, send: @escaping (SettingsEvent) -> Void = { _ in }) {
@@ -189,6 +201,7 @@ public struct SettingsView: View {
     // MARK: General
 
     @ViewBuilder private var general: some View {
+        updatesCard
         Card {
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
@@ -222,47 +235,79 @@ public struct SettingsView: View {
                 }
             }
         }
-        if let version = state.version {
-            note(l("Briglia \(version) · this app \(state.appVersion)", "Briglia \(version) · questa app \(state.appVersion)"))
+    }
+
+    enum UpdateStatusLine {
+        case row(UpdateRow)
+        case note(String, warn: Bool = false)
+        case checked(String, help: String)
+
+        var text: String {
+            switch self {
+            case .row(let row): return row.line
+            case .note(let text, _), .checked(let text, _): return text
+            }
         }
-        Card {
+    }
+
+    private func checked(_ part: String, _ date: Date?) -> UpdateStatusLine {
+        let when = date.map { date in
+            let formatter = RelativeDateTimeFormatter()
+            formatter.locale = Locale(identifier: lang.rawValue)
+            return formatter.localizedString(for: date, relativeTo: checkReference ?? Date())
+        }
+        let text = when.map { l("Last checked \($0)", "Ultimo controllo \($0)") } ?? l("Not checked yet.", "Non ancora controllato.")
+        return .checked("\(part) · \(text)", help: date.map { Self.when($0, lang: lang) } ?? text)
+    }
+
+    // Every status below the version and Check now, in display order.
+    var updateStatusLines: [UpdateStatusLine] {
+        var lines: [UpdateStatusLine] = []
+        let row = state.updateRow(l)
+        if let row { lines.append(.row(row)) }
+        if state.leaving == nil && state.unified?.damaged == true {
+            lines.append(.note(Questions.updateDamaged(l).text, warn: true))
+        }
+        if state.leaving == nil && state.unified?.checkFailed == true && row?.line != l.checkFailed {
+            lines.append(.note(l.checkFailed, warn: true))
+        }
+        if let update = state.update, update.kind == .offer, let version = update.version {
+            lines.append(.note(l("The last check found version \(version).", "L'ultimo controllo ha trovato la versione \(version).")))
+        }
+        lines.append(checked(l("App", "App"), state.update?.checkedAt))
+        lines.append(checked(l("Engine", "Motore"), state.engineCheckedAt))
+        if state.keptPrevious {
+            lines.append(.note(l("Briglia kept the previous copy because it could not confirm its identity.",
+                                 "Briglia ha conservato la copia precedente perché non ha potuto verificarne l’identità."), warn: true))
+        }
+        if state.update?.clockBehind == true {
+            lines.append(.note(l("Check this Mac's date and time.", "Controlla la data e l'ora di questo Mac."), warn: true))
+        }
+        return lines
+    }
+
+    var updatesCard: some View {
+        let lines = updateStatusLines
+        return Card {
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
-                    heading(l("Updates", "Aggiornamenti"))
+                    VStack(alignment: .leading, spacing: 3) {
+                        heading(l("Updates", "Aggiornamenti"))
+                        Text(l.macVersion(state.appVersion)).font(Theme.title(17)).foregroundStyle(Theme.ink)
+                    }
                     Spacer()
-                    Button(state.updateChecking ? l("Checking…", "Controllo…") : l("Check now", "Controlla ora")) { send(.checkForUpdates) }
-                        .buttonStyle(Pill(filled: false)).disabled(state.updateChecking || state.updateInstalling || state.updateReopening)
-                }
-                note(l("Briglia for Mac \(state.appVersion)", "Briglia per Mac \(state.appVersion)"))
-                // [Update] while its release is offered now; otherwise what the last check found. When, always.
-                if state.updateInstalling {
-                    note(l.installingUpdate)
-                } else if let offered = state.updateOffered, let digest = state.updateDigest {
-                    HStack {
-                        note(l("Version \(offered) is available.", "La versione \(offered) è disponibile."))
-                        Spacer()
-                        Button(l("Update", "Aggiorna")) { send(.installUpdate(digest: digest)) }.buttonStyle(Pill()).disabled(state.updateChecking)
-                    }
-                } else if state.updateCouldNotCheck || state.update?.kind == .couldNotCheck {
-                    note(l("Couldn't check for updates.", "Impossibile controllare gli aggiornamenti."), warn: true)
-                } else if let update = state.update {
-                    if update.kind == .offer {
-                        note(l("The last check found version \(update.version ?? "").", "L'ultimo controllo ha trovato la versione \(update.version ?? "")."))
-                    } else {
-                        note(l("Up to date.", "Aggiornato."))
+                    if state.leaving == nil {
+                        Button(state.updateChecking ? l("Checking…", "Controllo…") : l("Check now", "Controlla ora")) { send(.checkForUpdates) }
+                            .buttonStyle(Pill(filled: false))
+                            .disabled(state.updateChecking || state.updateInstalling || state.updateReopening || state.unified?.busy == true)
                     }
                 }
-                if let update = state.update {
-                    note(l("Last checked \(Self.when(update.checkedAt, lang: lang))", "Ultimo controllo \(Self.when(update.checkedAt, lang: lang))"))
-                } else {
-                    note(l("Not checked yet.", "Non ancora controllato."))
-                }
-                if state.keptPrevious {
-                    note(l("Briglia kept the previous copy because it could not confirm its identity.",
-                           "Briglia ha conservato la copia precedente perché non ha potuto verificarne l’identità."), warn: true)
-                }
-                if state.update?.clockBehind == true {
-                    note(l("Check this Mac's date and time.", "Controlla la data e l'ora di questo Mac."), warn: true)
+                ForEach(lines.indices, id: \.self) { index in
+                    switch lines[index] {
+                    case .row(let row): UpdateRowView(row: row) { send($0.event) }
+                    case .note(let text, let warn): note(text, warn: warn)
+                    case .checked(let text, let help): note(text).help(help)
+                    }
                 }
             }
         }
@@ -411,6 +456,15 @@ public struct SettingsView: View {
     }
 
     @ViewBuilder private var advanced: some View {
+        if state.version != nil || state.needsNewerHost {
+            Card {
+                VStack(alignment: .leading, spacing: 7) {
+                    if let version = state.version { heading(l.engineVersion(version)) }
+                    if state.needsNewerHost { note(l.needsNewerHost) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
         Card {
             VStack(alignment: .leading, spacing: 7) {
                 heading(l("Programs from Terminal", "Programmi del Terminale"))

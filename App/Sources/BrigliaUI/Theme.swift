@@ -42,7 +42,9 @@ public enum Theme {
 /// Images shipped in the app's Resources folder (a test or the screenshot
 /// lab may name another folder).
 public enum Resources {
-    public static var folder: URL? = folder(environment: ProcessInfo.processInfo.environment, lab: Flavor.isLab, bundle: Bundle.main.resourceURL)
+    public static var folder: URL? = folder(environment: ProcessInfo.processInfo.environment, lab: Flavor.isLab, bundle: Bundle.main.resourceURL) {
+        didSet { cache.removeAll() }
+    }
 
     /// The bundle's own folder; a test or the screenshot run may name another one, except in a lab or tester
     /// build, which reads only what it carries.

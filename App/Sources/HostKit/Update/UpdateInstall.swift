@@ -150,6 +150,8 @@ public final class UpdateStaging: @unchecked Sendable {
     /// Once the swap's exchange begins, the folder is the transaction's (its record keeps it until the transaction ends):
     /// discarding the staged copy no longer removes it (B6 part 2b-ii-a round 1, finding 3).
     private var transferred = false
+    /// Tests can advance the decision clock after both opens have returned.
+    var afterExchangeOpen: ((Int32, Int32) -> Void)?
 
     init(folder: URL, name: String, device: Int64, inode: UInt64, rootFD: Int32, folderFD: Int32, lockFD: Int32,
          createdRoot: PlacementObject? = nil) {
@@ -203,7 +205,8 @@ public final class UpdateStaging: @unchecked Sendable {
 
     /// The swap's exchange (§8.6): `name` in `unpacked` and the installed app trade places in one rename, relative to
     /// the held staging folder and the installed app's folder. Both are on one volume (checked when the folder was made).
-    func exchangeUnpacked(_ name: String, with installed: URL, intoEmptyPath: Bool = false) -> ExchangeResult {
+    func exchangeUnpacked(_ name: String, with installed: URL, intoEmptyPath: Bool = false,
+                          beforeRename: () -> Bool = { true }) -> ExchangeResult {
         guardLock.lock(); defer { guardLock.unlock() }
         guard folderFD >= 0 else { return .failed }
         let unpacked = openat(folderFD, "unpacked", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -212,7 +215,9 @@ public final class UpdateStaging: @unchecked Sendable {
         let parent = open(installed.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard parent >= 0 else { return .failed }
         defer { close(parent) }
-        return Self.swapEntries(unpacked, name, parent, installed.lastPathComponent, intoEmptyPath: intoEmptyPath)
+        afterExchangeOpen?(unpacked, parent)
+        return Self.swapEntries(unpacked, name, parent, installed.lastPathComponent, intoEmptyPath: intoEmptyPath,
+                                beforeRename: beforeRename)
     }
 
     /// Flushes a folder (tests make it fail, B6 part 2b-ii-a round 1, finding 8).
@@ -220,8 +225,10 @@ public final class UpdateStaging: @unchecked Sendable {
 
     /// Two entries trade places in one rename (`RENAME_SWAP`), relative to their folders; then both folders are flushed.
     /// `unsure` when the rename happened and a flush failed: not surely lasting.
-    static func swapEntries(_ a: Int32, _ nameA: String, _ b: Int32, _ nameB: String, intoEmptyPath: Bool = false) -> ExchangeResult {
+    static func swapEntries(_ a: Int32, _ nameA: String, _ b: Int32, _ nameB: String, intoEmptyPath: Bool = false,
+                            beforeRename: () -> Bool = { true }) -> ExchangeResult {
         let flags = intoEmptyPath ? UInt32(RENAME_EXCL) : UInt32(RENAME_SWAP)
+        guard beforeRename() else { return .expired }
         guard renameatx_np(a, nameA, b, nameB, flags) == 0 else { return .failed }
         let first = syncFolder(a), second = syncFolder(b)
         return first && second ? .done : .unsure

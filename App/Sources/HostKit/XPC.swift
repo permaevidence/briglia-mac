@@ -6,6 +6,8 @@ import StarterCore
 /// computes the window from it; the starter never sends words.
 public struct Snapshot: Codable, Equatable, Sendable {
     public struct AdoptionFacts: Codable, Equatable, Sendable {
+        /// Filled only on the starter's private update snapshot.
+        var adoptionID: String?
         public var executable: String
         public var dataRoot: String
         public var hostedConsent: Bool
@@ -86,6 +88,26 @@ public struct Snapshot: Codable, Equatable, Sendable {
     public var ownerObservedAt: Double?
     /// The one that answers is the starter's own child.
     public var ownerIsOwnChild: Bool
+    /// The lifecycle flag includes inherited launches. Management also requires actual parentage.
+    public var ownerParentedHere: Bool?
+    public var updates: OwnerUpdates? { owner?.updates }
+    public var engineSubmissionID: String?
+    public var lastGeneration: Int?
+    public var installationID: String?
+    public var engineSubmissionRefused: Bool?
+    public var failedEngineCheck: EngineCheckBoundary?
+    public var engineCheckUnreadable: Bool?
+    var updateSettlement: UpdateSettlement?
+    public var settledUpdate: OwnerUpdates.Intent? {
+        guard let result = updateSettlement, result.executable == adoption?.executable,
+              result.dataRoot == adoption?.dataRoot, result.generation == updates?.generation,
+              result.intent.outcome != nil else { return nil }
+        return result.intent
+    }
+    public var appStepInProgress: OwnerUpdates.Wanted?
+    /// A pass with no adoption observes no owner or lease. Confirm
+    /// absence separately, on both reads of the adoption record.
+    public var adoptionAbsent: Bool?
     public var leaseHeld: Bool
     public var leaseLabel: String?
     /// The stored facts, as last read while nothing answered.
@@ -150,6 +172,13 @@ public enum HostRequest: Codable, Equatable, Sendable {
     case stopAnyway(id: String)
     case probeAccess
     case readShellPath
+    case unifiedUpdate(token: String, generation: String, offerID: String?)
+    case deferEngine(generation: String, offerID: String, installationID: String? = nil)
+    case confirmLocalUpdate(route: UpdateRoute)
+    case cancelUpdate(id: String)
+    case checkBoth
+    case claimAppStep(OwnerUpdates.Wanted)
+    case authorizeAppStep(OwnerUpdates.Wanted, claim: String, txn: String)
 
     /// Bounds on what a call may carry.
     public var withinBounds: Bool {
@@ -162,6 +191,16 @@ public enum HostRequest: Codable, Equatable, Sendable {
         case .beginTelegram(let i, _), .beginPairing(let i): return ok(i)
         case .sessionEnded(let id), .pairingAlive(let id), .pairInstead(let id), .cancel(let id), .stopAnyway(let id): return ok(id)
         case .stop(let i, _): return ok(i)
+        case .unifiedUpdate(let token, let generation, let offerID):
+            return ok(token) && ok(generation) && ok(offerID)
+        case .deferEngine(let generation, let offerID, let installationID):
+            return ok(generation) && ok(offerID) && ok(installationID)
+        case .confirmLocalUpdate(let route): return route.isLocal || route == .off
+        case .cancelUpdate(let id): return ok(id)
+        case .claimAppStep(let step): return step.valid
+        case .authorizeAppStep(let step, let claim, let txn):
+            return step.valid && JSONValue.matches(claim, "^[0-9a-f]{32}$") &&
+                UUID(uuidString: txn)?.uuidString.lowercased() == txn
         default: return true
         }
     }
@@ -178,6 +217,9 @@ public struct HostReply: Codable, Equatable, Sendable {
     public var probe: AccessProbe.Report?
     public var shellResult: String?
     public var shellEntries: Int?
+    public var update: UpdateAnswer?
+    public var appClaim: AppStepClaim?
+    public var authorization: AppAuthorization?
 
     public init(code: String, refusal: String? = nil, refusalDetail: String? = nil, snapshot: Snapshot? = nil,
                 candidates: [Finder.Candidate]? = nil, probe: AccessProbe.Report? = nil, shellResult: String? = nil, shellEntries: Int? = nil) {

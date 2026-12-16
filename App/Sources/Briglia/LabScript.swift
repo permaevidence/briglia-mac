@@ -33,6 +33,7 @@ final class LabScript {
     // Record publications synchronously. A page that comes and goes between
     // two waits must still count, including a premature Done or pairing request.
     private var vmSetupTrace = [String]()
+    private var photographedUpdate: Action?
     private var observations = Set<AnyCancellable>()
 
     private func observeSetup() {
@@ -157,6 +158,7 @@ final class LabScript {
         case "vm":
             if line == "vm openrouter" { vmSetupTrace.append("openrouter") }
             guard VMStory.perform(line, on: model) else { log("BAD VM action"); exit(65) }
+            if line == "vm showUpdateNotice" { photographedUpdate = VMStory.rowAction(model) }
             log("ok vm \(parts[1])")
             next()
         #endif
@@ -176,6 +178,15 @@ final class LabScript {
             if pressable(banner.action, expected: parts[1], what: "the banner \"\(banner.text)\"", line: line) { model.perform(banner.action) }
             next()
         case "answer":
+            #if DRIVER
+            if line == "answer yes installUpdate", let displayed = photographedUpdate {
+                guard displayed == VMStory.rowAction(model) else { log("BAD changed update"); exit(65) }
+                photographedUpdate = nil
+                model.perform(displayed)
+                log("ok \(line)")
+                return next()
+            }
+            #endif
             guard let question = model.question else { log("NO QUESTION for \(line)"); return next() }
             guard parts.count > 1, parts[1] == "yes" || parts[1] == "no" else { log("BAD \(line): yes <action> or no"); return next() }
             if parts[1] == "no" {

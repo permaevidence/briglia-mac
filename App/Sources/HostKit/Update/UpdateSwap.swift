@@ -39,6 +39,29 @@ public struct UpdateTransaction: Codable, Equatable, Sendable {
 
     public var schema = 1
     public var txn: String
+    public var intent_id: String?
+    public var step_gen: Int?
+    var expiredBeforeExchange: Bool?
+
+    /// An adoption change can retire a claim while this app's filesystem
+    /// transaction still needs recovery. It must finish before another swap.
+    public func belongsToArchivedStep(_ paths: HostPaths) -> Bool {
+        guard let intent_id, let step_gen,
+              let old = AppSteps.archive(paths, key: txn).read().value else { return false }
+        return old.record.txn == txn && old.record.step.id == intent_id && old.record.step.stepGen == step_gen
+            && old.journal?.txn == txn
+    }
+
+    func awaitingReceipt(_ paths: HostPaths) -> Bool {
+        guard intent_id != nil || step_gen != nil, AppSteps.receipt(paths).read().value != txn else { return false }
+        // An abandoned installation cannot acknowledge a receipt here.
+        // Keep its final journal alongside the claim, even if recovery
+        // completed after the adoption changed. Callers hold update.lock.
+        let archive = AppSteps.archive(paths, key: txn)
+        guard !unfinished, belongsToArchivedStep(paths), let old = archive.read().value else { return true }
+        if old.journal == self { return false }
+        return !archive.store(.init(record: old.record, failure: old.failure, journal: self, receipt: old.receipt))
+    }
     /// Older journals always have a previous build. A replacement has only the filesystem entry instead.
     public var previous: Build!
     public var replacement: PlacementObject?
@@ -177,7 +200,7 @@ public enum UpdateRecovery: Equatable, Sendable {
 /// A rename's outcome, with its durability (round 1, finding 8): `unsure` is a rename that happened while flushing its
 /// folders failed, so a power loss could still undo it. No terminal phase is recorded on it: recovery decides later by
 /// what is at the two paths.
-public enum ExchangeResult: Equatable, Sendable { case failed, done, unsure }
+public enum ExchangeResult: Equatable, Sendable { case failed, done, unsure, expired }
 
 /// Runs the swap (§8.6) for a checked staged copy, proves it, and swaps back when a proof fails; and recovers an
 /// unfinished one at a later start. The caller of `swap` holds `update.lock` (from the final check, §18 N6) and shows it
@@ -214,6 +237,13 @@ public final class UpdateSwapper: @unchecked Sendable {
         exchange(staged, installed: installed, running: (runningVersion, runningSequence), damaged: nil, holding: lock)
     }
 
+    public func swap(_ staged: StagedUpdate, installed: URL, holding lock: UpdateLockHold,
+                     step: OwnerUpdates.Wanted, txn: String, beforeDeadline: () -> Bool) -> Result {
+        guard step.valid, UUID(uuidString: txn)?.uuidString.lowercased() == txn else { return .failed("record") }
+        return exchange(staged, installed: installed, running: (policy.buildVersion, policy.buildSequence),
+                        damaged: nil, holding: lock, reservation: (step, txn), fresh: beforeDeadline)
+    }
+
     /// The caller has just rechecked damage and eligibility under this hold. There is no previous build to trust.
     func replace(_ staged: StagedUpdate, installed: URL, damaged: PlacementObject, holding lock: UpdateLockHold,
                  fresh: () -> Bool) -> Result {
@@ -221,13 +251,15 @@ public final class UpdateSwapper: @unchecked Sendable {
     }
 
     private func exchange(_ staged: StagedUpdate, installed: URL, running: (String, Int)?, damaged: PlacementObject?,
-                          holding lock: UpdateLockHold, fresh: () -> Bool = { true }) -> Result {
+                          holding lock: UpdateLockHold, reservation: (step: OwnerUpdates.Wanted, txn: String)? = nil,
+                          fresh check: () -> Bool = { true }) -> Result {
         // The hold is this installation's, and this swap uses it alone from the record's first read to its last write
         // (round 2, finding 2): a second swap on the same hold, or a hold of another support folder, does nothing.
         guard lock.claim(for: paths) else { return .failed("lock") }
         defer { lock.unclaim() }
         let record = UpdateTransactionFile.read(paths)
         guard !record.isNotKnown else { return .failed("record_unreadable") }
+        if record.value?.awaitingReceipt(paths) == true { return .failed("unfinished") }
         var retained = record.value?.retained ?? []
         if let earlier = record.value, earlier.protectsStaging {
             guard damaged != nil, earlier.installed == installed.path else { return .failed("unfinished") }
@@ -248,9 +280,11 @@ public final class UpdateSwapper: @unchecked Sendable {
         }
         guard staged.staging.stillHere() else { return .failed("staging_moved") }
         let m = staged.manifest
-        var t = UpdateTransaction(txn: UUID().uuidString.lowercased(), previous: previous, replacement: damaged,
+        var t = UpdateTransaction(txn: reservation?.txn ?? UUID().uuidString.lowercased(), previous: previous, replacement: damaged,
                                   new: .init(appCDHash: m.appCDHash, starterCDHash: m.starterCDHash, version: m.version, sequence: m.sequence),
                                   installed: installed.path, other: staged.app.path, phase: .prepared, started: now())
+        t.intent_id = reservation?.step.id
+        t.step_gen = reservation?.step.stepGen
         t.retained = retained.isEmpty ? nil : retained
         t.stagingName = staged.staging.name
         t.stagingDevice = staged.staging.device
@@ -268,16 +302,28 @@ public final class UpdateSwapper: @unchecked Sendable {
             guard let previous else { return false }
             return identity(installed) == .pair(previous.pair)
         }
+        // Signature validation and the prepared write can outlast the decision.
+        func fresh() -> Bool {
+            let valid = check()
+            if !valid, reservation != nil { t.expiredBeforeExchange = true }
+            return valid
+        }
         guard staged.staging.stillHere(), identity(staged.app) == .pair(t.new.pair), unchanged(), fresh() else {
             t.phase = .rolledBack
             if UpdateTransactionFile.write(t, paths), damaged != nil { _ = cleanReplacement(t) }
-            return .failed("staged_changed")
+            return .failed(t.expiredBeforeExchange == true ? "expired" : "staged_changed")
         }
         // From here the staging folder is the transaction's: its record keeps it, and discarding the staged copy no
         // longer removes it (round 1, finding 3).
         staged.staging.transferToTransaction()
         // The exchange: one rename that swaps the staged app and the installed one, relative to their open folders.
-        switch staged.staging.exchangeUnpacked(staged.app.lastPathComponent, with: installed, intoEmptyPath: damaged == .absent) {
+        switch staged.staging.exchangeUnpacked(staged.app.lastPathComponent, with: installed, intoEmptyPath: damaged == .absent,
+                                               beforeRename: { reservation == nil || check() }) {
+        case .expired:
+            t.expiredBeforeExchange = true
+            t.phase = .rolledBack
+            UpdateTransactionFile.write(t, paths)
+            return .failed("expired")
         case .failed:
             t.phase = .rolledBack
             if UpdateTransactionFile.write(t, paths), damaged != nil { _ = cleanReplacement(t) }
@@ -336,7 +382,7 @@ public final class UpdateSwapper: @unchecked Sendable {
             return .damaged
         }
         switch exchangeBack(t) {
-        case .failed:
+        case .failed, .expired:
             // Nothing moved: the record stays unfinished, and the next start tries again by what is there.
             return .failed("swap_back")
         case .unsure:

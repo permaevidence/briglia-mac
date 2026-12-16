@@ -25,6 +25,7 @@ public enum Action: Equatable, Sendable {
     case keepAwake(Bool)
     case pair
     case addProvider
+    case chooseRoute
     case openSetup
     /// The app asks macOS for the Documents folder now (its window is in front).
     case allowDocuments
@@ -36,11 +37,7 @@ public enum Action: Equatable, Sendable {
     case stopUsingApp
     /// The leave's Off did not come, or a step could not be saved: ask again.
     case leaveTryAgain
-    /// The footer's "Update available": the notice, asked over the main window (Beta B design §8.5).
-    case showUpdate
-    /// [Update] on the notice: a new check bound to this release, then the install (§8.5 "On [Update]"). `serial` names
-    /// the notice the question came from: [Later] applies to it alone, and the question goes when it is no longer shown.
-    case installUpdate(digest: String, serial: Int)
+    case update(UpdateCommand)
     /// Retry opening the installed copy after an exchange.
     case openAgain
     /// Give up leaving while Off is still being asked for (nothing has been unregistered yet).
@@ -77,6 +74,7 @@ extension Action {
         case .keepAwake: return "keepAwake"
         case .pair: return "pair"
         case .addProvider: return "addProvider"
+        case .chooseRoute: return "chooseRoute"
         case .openSetup: return "openSetup"
         case .allowDocuments: return "allowDocuments"
         case .openDocumentsSettings: return "openDocumentsSettings"
@@ -88,8 +86,9 @@ extension Action {
         case .showLeaveResult: return "showLeaveResult"
         case .leaveQuit: return "leaveQuit"
         case .leaveSetUpAgain: return "leaveSetUpAgain"
-        case .showUpdate: return "showUpdate"
-        case .installUpdate: return "installUpdate"
+        case .update(.install): return "installUpdate"
+        case .update(.cancel): return "cancelUpdate"
+        case .update(.check): return "checkForUpdates"
         case .openAgain: return "openAgain"
         }
     }
@@ -124,11 +123,10 @@ public struct MainFace: Equatable, Sendable {
     public var lineAction: Banner.Extra?
     public var banner: Banner?
     public var provider: String
+    var providerAction: Action { .chooseRoute }
     public var talk: String
-    /// The quiet footer line, only when there is news (plan §21.4 item 6): "Update available".
-    public var footer: String?
-    /// What pressing the footer does.
-    public var footerAction: Action? = nil
+    var update: UpdateRow?
+    var updateAction: Action? { update?.button.map { .update($0.command) } }
 }
 
 public enum BackgroundItem: String, Equatable, Sendable { case enabled, requiresApproval, notRegistered, notFound, unknown }
@@ -150,16 +148,13 @@ public struct WindowInput: Equatable, Sendable {
     public var pairingWindowOpen: Bool
     /// The CLI could not record that its tools are wanted (plan §21.7; B2b round 2, note): said, with [Try again].
     public var toolsNotMarked: Bool
-    /// A release this app may offer now (Beta B design §8.5): the notice's, checked less than a day ago, not put off.
-    public var updateVersion: String?
-    public var installing: Bool
+    var update: UnifiedUpdate?
     public init(snapshot: Snapshot?, background: BackgroundItem = .enabled, sameViewFor: Int = 0,
                 documents: DocumentsAccess = .allowed, fullAccess: Bool = false, registrationExpected: Bool = false, leave: LeaveFace? = nil,
-                pairingWindowOpen: Bool = false, updateVersion: String? = nil, installing: Bool = false, toolsNotMarked: Bool = false) {
+                pairingWindowOpen: Bool = false, toolsNotMarked: Bool = false) {
         self.snapshot = snapshot; self.background = background; self.sameViewFor = sameViewFor
         self.documents = documents; self.fullAccess = fullAccess; self.registrationExpected = registrationExpected; self.leave = leave
-        self.pairingWindowOpen = pairingWindowOpen; self.updateVersion = updateVersion
-        self.installing = installing; self.toolsNotMarked = toolsNotMarked
+        self.pairingWindowOpen = pairingWindowOpen; self.toolsNotMarked = toolsNotMarked
     }
     /// macOS's question about the Documents folder may be open: the app has no answer of its own and full
     /// access does not cover it. A Briglia started by the app waits, frozen, on that question (measured on a
@@ -176,13 +171,7 @@ public enum WindowModel {
 
     public static func face(_ input: WindowInput, lang: Lang) -> MainFace {
         var base = stateFace(input, lang: lang)
-        // Plan §21.4 item 6: a quiet footer, only when there is news. It opens the notice (Beta B design §8.5).
-        if input.installing {
-            base.footer = L(lang).installingUpdate
-        } else if input.updateVersion != nil {
-            base.footer = L(lang, name: base.name)("Update available", "Aggiornamento disponibile")
-            base.footerAction = .showUpdate
-        }
+        base.update = input.update?.row(L(lang, name: base.name))
         guard let leave = input.leave else { return base }
         return leaving(base, leave, L(lang, name: name(input.snapshot)))
     }
@@ -192,8 +181,7 @@ public enum WindowModel {
     static func leaving(_ base: MainFace, _ leave: LeaveFace, _ l: L) -> MainFace {
         var f = base
         f.lineAction = nil
-        f.footer = nil
-        f.footerAction = nil
+        f.update = nil
         let cancel = Banner.Extra(label: l("Cancel", "Annulla"), action: .leaveCancel)
         guard let phase = leave.phase else {
             f.row = "24"; f.button = .attention; f.press = .none; f.buttonLabel = ""
@@ -288,7 +276,7 @@ public enum WindowModel {
             default: label = ""
             }
             return MainFace(row: row, name: l.name, button: button, buttonLabel: label, press: press, title: title, line: line,
-                            lineAction: lineAction, banner: banner, provider: provider, talk: talk, footer: nil)
+                            lineAction: lineAction, banner: banner, provider: provider, talk: talk)
         }
 
         // Row 14: the background item is turned off in System Settings. launchd has then ended the starter,

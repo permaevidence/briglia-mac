@@ -64,7 +64,8 @@ final class DriverLabTests: LabCase {
         XCTAssertEqual(env["BRIGLIA_HOST"], "mac-app/1")
         XCTAssertEqual(env["BRIGLIA_HOST_NONCE"], lab.launch!.nonce)
         XCTAssertTrue(env["PATH"]!.hasPrefix((lab.executable as NSString).deletingLastPathComponent + ":"))
-        XCTAssertEqual(Set(env.keys), ["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "PATH", "BRIGLIA_HOST", "BRIGLIA_HOST_NONCE", "XDG_DATA_HOME", "XDG_CONFIG_HOME"])
+        XCTAssertEqual(env["BRIGLIA_HOST_FEATURES"], "unified_updates,host_api_max=1")
+        XCTAssertEqual(Set(env.keys), ["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "PATH", "BRIGLIA_HOST", "BRIGLIA_HOST_NONCE", "BRIGLIA_HOST_FEATURES", "XDG_DATA_HOME", "XDG_CONFIG_HOME"])
 
         XCTAssertEqual(lab.ask(.stop(instance: running.owner!.instanceID, confirmed: false)).code, "recorded")
         let off = lab.until("off") { $0.view == "off" && $0.pending == nil }

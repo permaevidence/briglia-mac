@@ -1,0 +1,9 @@
+wait 60 row=15
+press start
+wait 20 action=start
+answer yes start
+wait 120 row=6
+wait 60 updateCheck=ready
+wait 60 updateRow=legacy
+shot legacy
+quit

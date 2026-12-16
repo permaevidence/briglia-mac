@@ -19,15 +19,27 @@ extension AppModel {
     /// finding 1): from the moment a read begins no change is offered; an answer that a change overtook is not used (the
     /// read is made again, once); one that a later read overtook is not used either; a failed read leaves the list shown
     /// but not actionable.
-    func loadProviders(pin: CodePin? = nil, retry: Bool = true, askUncertain: Bool = true, then: ((Bool) -> Void)? = nil) {
+    func loadProviders(pin: CodePin? = nil, retry: Bool = true, askUncertain: Bool = true,
+                       pickerRead: Bool = false, then: ((Bool) -> Void)? = nil) {
         let attempt = providerCheck
+        let target = snapshot?.adoption
+        let adoption = routeAdoptionGeneration
         let changesBefore = providerChanges
         providerReadSeq += 1
         let seq = providerReadSeq
         settings.providers.stale = true
         readProviders(pin: pin) { [weak self] result in
             // Even a read started on a previous setup sheet must not update this attempt.
-            guard let self, self.providerCheck == attempt else { return }
+            guard let self else { return }
+            guard self.providerCheck == attempt else {
+                if pickerRead { then?(false) }
+                return
+            }
+            if pickerRead, target != self.snapshot?.adoption {
+                if seq == self.providerReadSeq { self.settings.providers.readFailed = true }
+                then?(false)
+                return
+            }
             if self.providerChanges != changesBefore {
                 // A change was sent or settled while this read ran: its list may be older than the change.
                 if retry { return self.loadProviders(pin: pin, retry: false, askUncertain: askUncertain, then: then) }
@@ -47,6 +59,7 @@ extension AppModel {
                 self.providerEvidence.read(parsed, after: observation)
                 self.providerReadApplied = seq
                 self.settings.providers.status = parsed
+                self.settings.providers.routeStatusCurrent = adoption == self.routeAdoptionGeneration
                 self.settings.providers.readFailed = false
                 fresh = true
                 // Only the latest read begun, answering after every change sent has ended, makes the list one to act on
@@ -59,7 +72,8 @@ extension AppModel {
                 self.settings.providers.readFailed = true
             }
             self.settings.providers.canRestart = self.snapshot?.ownerIsOwnChild == true
-            self.lookAtEarlierSignIn(fresh: fresh, seq: seq)
+            // Opening the quick selector must never initiate a subscription operation.
+            if !pickerRead { self.lookAtEarlierSignIn(fresh: fresh, seq: seq) }
             self.showOpenRequests()
             // Setup first needs to choose the sheet that can receive a recovered save.
             if seq == self.providerReadSeq { self.resolveProviderDecision() }
@@ -79,6 +93,10 @@ extension AppModel {
             return
         }
         settings.providers.journalUnreadable = false
+        settings.providers.routeRequest = open.first(where: { $0.isRoute })
+        if let route = settings.providers.routeRequest, !route.belongs(to: snapshot?.adoption) || providerSettled.contains(route.id) {
+            settings.providers.routeStatusCurrent = false
+        }
         let unanswered = open.filter { $0.ticket == nil }
         settings.providers.checking = Set(unanswered.compactMap(\.row))
         let rows = Set(settings.providers.status?.rows.map(\.id) ?? [])
@@ -92,6 +110,11 @@ extension AppModel {
         guard let open = ProviderRequestsFile.read(providerRequestsFile), !open.isEmpty else { return }
         for request in open where !providerAsking.contains(request.id) && !providerInFlight.contains(request.id)
             && (askUncertain || !providerUncertain.contains(request.id)) {
+            if request.isRoute {
+                if providerSettled.contains(request.id) { forgetProviderRequest(request.id) }
+                else { checkRouteRequest(request) }
+                continue
+            }
             providerAsking.insert(request.id)
             // Only the form that asked about a journalled save may report its failure.
             // A live submission already has its own pendingRequest or savedFor.
@@ -128,8 +151,10 @@ extension AppModel {
     /// it cannot be (a lost reply could then not be asked about), and nothing while the app's record of changes cannot
     /// be read or still holds one (round 2, finding 4). `pin`: only in a process of that code (round 3, finding 4).
     func sendProviderChange(_ body: [String: Any], what: String, row: String, pin: CodePin? = nil,
+                            requestID: String = ProviderRequest.newID(),
+                            route: RouteReceipt? = nil,
                             done: @escaping (ProviderOutcome, String) -> Void) {
-        let request = ProviderRequest(id: ProviderRequest.newID(), what: what, sent: Date(), row: row, fromSetup: inProviderSetup)
+        let request = ProviderRequest(id: requestID, what: what, sent: Date(), row: row, fromSetup: inProviderSetup, route: route)
         guard var open = ProviderRequestsFile.read(providerRequestsFile) else {
             showOpenRequests()
             return done(.refused(code: "could_not_save", message: nil), request.id)
@@ -146,8 +171,22 @@ extension AppModel {
         providerChanges += 1
         settings.providers.stale = true
         showOpenRequests()
+        let origin = routeOrigin
         apply(change, pin: pin) { [weak self] reply in
             guard let self else { return }
+            if request.isRoute {
+                guard self.providerInFlight.remove(request.id) != nil else { return }
+                guard self.ownsRoute(request, origin: origin) else { return done(.noAnswer, request.id) }
+                let outcome = request.routeOutcome(reply, result: false)
+                if outcome == .noAnswer {
+                    done(outcome, request.id)
+                    self.checkRouteRequest(self.rememberRouteWarning(request, reply: reply), afterApply: true)
+                } else {
+                    self.finishRoute(request, outcome, reply: reply)
+                    done(outcome, request.id)
+                }
+                return
+            }
             var outcome = ProviderOutcome.of(apply: reply)
             if outcome == .noAnswer {
                 // No reply: asked by its id, never sent again. Until an answer comes the row says "Checking…".
@@ -185,6 +224,7 @@ extension AppModel {
             switch outcome {
             case .waiting(let ticket):
                 if let i = open.firstIndex(where: { $0.id == request.id }) { open[i].ticket = ticket }
+                if request.isRoute, open.first?.id == request.id { open[0].route = request.route }
             default:
                 open.removeAll { $0.id == request.id }
             }
@@ -193,6 +233,12 @@ extension AppModel {
         providerChanges += 1
         settings.providers.stale = true
         showOpenRequests()
+        // Record this before the reload. Even a synchronous result from it
+        // can supersede a pending answer before the original callback runs.
+        if routeSession?.request == request.id {
+            routeSession?.outcome = outcome
+            routeSession?.settledAt = providerChanges
+        }
         // A retry gets a new id. Keep setup failures out of Settings even when a
         // different sheet is recovering the request after a relaunch.
         if setupOwnsRequest(request) {
@@ -222,6 +268,7 @@ extension AppModel {
             default: break
             }
         }
+        if reload && request.isRoute { return loadProviders(askUncertain: false, pickerRead: true) }
         if reload { loadProviders(askUncertain: false) }
     }
 
@@ -236,6 +283,13 @@ extension AppModel {
     /// or cancelled): what became of the change is asked by its own id when the app sent it, and otherwise said neutrally.
     func cancelProviderChange(_ ticket: String) {
         guard !settings.providers.cancelling.contains(ticket) else { return }
+        if let route = settings.providers.routeRequest, settings.providers.concernsRoute(ticket) {
+            return cancelRouteRequest(route, ticket: ticket)
+        }
+        guard let open = ProviderRequestsFile.read(providerRequestsFile) else { return showOpenRequests() }
+        if open.contains(where: { $0.isRoute && $0.ticket == ticket }) {
+            return showOpenRequests()
+        }
         settings.providers.cancelling.insert(ticket)
         settings.providers.notice = nil
         // The change this ticket belongs to, known before the cancel is sent (round 5, finding 1): an answer that comes
@@ -384,8 +438,9 @@ extension AppModel {
         case .replaceKey:
             guard !providerChangeBlocked else { return }
             pane.sheet = ProviderSheet(page: .openrouter, replacing: true)
-        case .cancelChange(let ticket):
+        case .cancelChange(let ticket, let request):
             settings.providers = pane
+            if let request { return cancelRouteRequest(request, ticket: ticket) }
             return cancelProviderChange(ticket)
         case .refresh:
             settings.providers = pane

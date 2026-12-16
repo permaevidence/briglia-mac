@@ -8,6 +8,11 @@ import HostKit
 // signals or looks for a Briglia process by itself.
 
 let arguments = CommandLine.arguments
+#if DRIVER && B7_GUEST && V9_GUEST
+if arguments.dropFirst().elementsEqual([String(describing: "--v9-interrupt" as StaticString)]) {
+    exit(V9Interruption.run() ? 0 : 1)
+}
+#endif
 // The guard of an update's proof (Beta B design §8.6; B6 part 2b-ii-a round 4): when this window is the updater, this same
 // program guards each proof's child (its process group, the proof's deadline, the updater's end). Nothing else runs.
 if arguments.count > 1, arguments[1] == ProofGuard.mode {
@@ -75,9 +80,16 @@ if let i = arguments.firstIndex(of: "--anim-preview") {
 if let i = arguments.firstIndex(of: "--screenshots"), arguments.count > i + 1 {
     // Every window state as a picture, from fixed values. Nothing is contacted.
     let only = arguments.firstIndex(of: "--only").flatMap { arguments.count > $0 + 1 ? arguments[$0 + 1] : nil }
-    let count = MainActor.assumeIsolated { Screenshots.writeAll(to: URL(fileURLWithPath: arguments[i + 1]), only: only) }
-    print("wrote \(count) pictures")
-    exit(count > 0 ? 0 : 1)
+    do {
+        let count = try MainActor.assumeIsolated {
+            try Screenshots.writeAll(to: URL(fileURLWithPath: arguments[i + 1]), only: only)
+        }
+        print("wrote \(count) pictures")
+        exit(count > 0 ? 0 : 1)
+    } catch {
+        FileHandle.standardError.write(Data("--screenshots failed. \(error)\n".utf8))
+        exit(1)
+    }
 }
 #endif
 

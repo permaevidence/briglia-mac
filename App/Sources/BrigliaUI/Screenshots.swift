@@ -13,6 +13,7 @@ public enum Screenshots {
         public var view: (Lang) -> AnyView
         /// For a main-window picture: what it was drawn from.
         public var input: WindowInput?
+        var settingsInput: SettingsState?
     }
 
     // MARK: fixtures
@@ -69,8 +70,12 @@ public enum Screenshots {
     static func main(_ name: String, _ snapshot: Snapshot?, background: BackgroundItem = .enabled, since: Int = 0,
                      documents: DocumentsAccess = .allowed, update: String? = nil, installing: Bool = false,
                      question: ((L) -> Question)? = nil) -> Shot {
-        let input = WindowInput(snapshot: snapshot, background: background, sameViewFor: since, documents: documents, updateVersion: update,
-                                installing: installing)
+        var input = WindowInput(snapshot: snapshot, background: background, sameViewFor: since, documents: documents)
+        if update != nil || installing {
+            input.update = UnifiedUpdate(selection: UpdateSelection(snapshot: snapshot, enabled: false, offerID: update),
+                                         digest: update.map { _ in String(repeating: "d", count: 64) },
+                                         installing: installing, now: snapshot?.at ?? 0)
+        }
         return Shot(name: "main-" + name, size: Theme.mainSize, view: { lang in
             let face = WindowModel.face(input, lang: lang)
             return AnyView(MainWindowView(face: face, lang: lang, question: question?(L(lang, name: face.name))))
@@ -114,7 +119,19 @@ public enum Screenshots {
     }
 
     static func settings(_ name: String, _ state: SettingsState) -> Shot {
-        Shot(name: "settings-" + name, size: SettingsView.size, view: { lang in AnyView(SettingsView(state: state, lang: lang)) })
+        var card = state
+        if card.unified == nil {
+            card.unified = UnifiedUpdate(selection: UpdateSelection(snapshot: nil, enabled: false, offerID: state.update?.offerID),
+                                         digest: state.updateDigest, installing: state.updateInstalling,
+                                         checkFailed: state.update?.kind == .couldNotCheck, now: 1_796_650_000)
+            card.updateUpToDate = state.update?.kind == .upToDate
+        }
+        let title = name.hasPrefix("014-") ? name : "settings-" + name
+        return Shot(name: title, size: SettingsView.size, view: { lang in
+            var view = SettingsView(state: card, lang: lang)
+            view.checkReference = Date(timeIntervalSince1970: 1_796_651_200)
+            return AnyView(view)
+        }, settingsInput: card)
     }
 
     static func pairing(_ name: String, _ screen: PairingScreen, token: String = "") -> Shot {
@@ -143,7 +160,7 @@ public enum Screenshots {
         var refreshed = ToolFolders()
         refreshed.recordShell(.path("/opt/homebrew/bin"), shellPath: "/bin/zsh", at: 2,
                               probe: .init(exists: { _ in true }, openToAll: { _ in false }))
-        return [
+        let shots: [Shot] = [
             // The main window, row by row (plan §21.4).
             main("01-on", snap(view: "running", owner: on, own: true)),
             main("01b-on-documents-waiting", snap(view: "running", owner: owner(landing: "waiting"), own: true), documents: .unknown),
@@ -198,10 +215,8 @@ public enum Screenshots {
                 $0.stored = unread
             }),
             main("20-first-start-question", snap(view: "off", desired: nil, established: false), question: { Questions.firstStart($0) }),
-            // Updates (Beta B design §8.5): the quiet footer, and the notice it opens.
+            // The one-click row replaces the old footer and its confirmation.
             main("27-update-available", snap(view: "running", owner: on, own: true), update: "1.0.2"),
-            main("28-update-notice", snap(view: "running", owner: on, own: true), update: "1.0.2",
-                 question: { Questions.update($0, version: "1.0.2", digest: String(repeating: "d", count: 64), serial: 1) }),
             // [Update] under way, its endings that need the user, and damage (Beta B design §8.5–§8.6, part 2b-ii-b).
             main("29-update-installing", snap(view: "running", owner: on, own: true), installing: true),
             main("30-update-open-again", snap(view: "running", owner: on, own: true), question: { Questions.openAgain($0, restored: false) }),
@@ -384,6 +399,83 @@ public enum Screenshots {
             channels("30d-failed-briglia-changed", .init(list: channelList(), screen: .failed(code: "briglia_changed", message: nil))),
             channels("30e-failed-now-last-on-again", .init(list: channelList(), screen: .failed(code: "now_last_on_again", message: nil))),
         ]
+        return shots + unifiedShots + routeShots
+    }
+
+    static var unifiedShots: [Shot] {
+        let states = ["offered", "engine", "security", "pending-check", "waiting", "off",
+                      "checking", "accepted", "deciding", "installing", "restart-pending",
+                      "wanted", "claimed", "authorized", "authorizing", "exchanging",
+                      "done", "partial", "superseded", "failed", "legacy", "legacy-offer",
+                      "terminal", "terminal-offer", "check-failed", "not-saved", "damaged"]
+        var pictures: [Shot] = []
+        for state in states {
+            let terminal = state.hasPrefix("terminal")
+            let legacy = state.hasPrefix("legacy")
+            let off = state == "off" || state == "not-saved"
+            let appOffer = state == "offered" || state.hasSuffix("-offer") || state == "partial"
+            let engine = state == "engine" || state == "security"
+            let starter = state == "authorizing" || state == "exchanging"
+            var child = owner(kind: terminal ? "terminal_chat" : "host", task: state == "waiting")
+            child.sequence = 84
+            child.version = "0.2.84"
+            child.capabilities = legacy ? [] : ["unified_updates"]
+            let time = 1_796_650_000
+            var cli: [String: Any] = ["check": state == "check-failed" ? "failed" : "ok", "eligible": engine,
+                                      "checked_at": time - 600, "latest": NSNull()]
+            if engine {
+                cli["latest"] = ["sequence": 85, "version": "0.2.85", "security": state == "security" ? "fixes" : "none"] as [String: Any]
+            }
+            var wire: [String: Any] = ["schema": 1, "managed": true, "generation": 2, "token": "fixture", "cli": cli]
+            let code = state.replacingOccurrences(of: "-", with: "_")
+            let settled = ["done", "partial", "superseded", "failed"].contains(state)
+            var result: OwnerUpdates.Intent?
+            if OwnerUpdates.State(rawValue: code) != nil || settled {
+                let app = ["wanted", "claimed", "authorized"].contains(state)
+                let step = ["kind": app ? "app" : "cli", "state": state == "partial" ? "done" : code]
+                var steps = [step]
+                if settled { steps[0]["outcome"] = step["state"] }
+                if state == "partial" { steps.append(["kind": "app", "state": "failed", "outcome": "failed"]) }
+                var intent: [String: Any] = ["id": "fixture", "steps": steps, "updated": time]
+                if state == "waiting" { intent["waiting_for"] = "free" }
+                if settled {
+                    intent["outcome"] = state == "superseded" ? "failed" : code
+                    result = OwnerUpdates.Intent.parse(intent)
+                    wire["active"] = NSNull()
+                } else { wire["active"] = intent }
+            }
+            child.updates = legacy ? nil : OwnerUpdates.parse(wire)
+            let snapshot = snap(view: off ? "off" : terminal ? "another_owner" : "running",
+                                owner: off ? nil : child, own: !terminal && !off, desired: off ? "stopped" : "running") {
+                $0.adoption?.cliVersion = "0.2.84"
+                if state == "off" { $0.engineSubmissionID = "fixture" }
+            }
+            let selection = UpdateSelection(snapshot: snapshot, enabled: true, offerID: appOffer ? "fixture" : nil)
+            let digest = appOffer ? String(repeating: "d", count: 64) : nil
+            let facts = UnifiedUpdate(selection: selection, digest: digest, engineOffered: engine,
+                                      security: snapshot.updates?.cli?.latest?.security, intent: snapshot.updates?.active ?? result,
+                                      answer: state == "not-saved" ? .notSaved : nil, saved: snapshot.engineSubmissionID != nil,
+                                      installing: starter, appStep: starter || state == "wanted", damaged: state == "damaged",
+                                      checkFailed: state == "check-failed", checksCurrent: state == "done", now: time)
+            var input = WindowInput(snapshot: snapshot)
+            input.update = facts
+            pictures.append(Shot(name: "014-row-" + state, size: Theme.mainSize, view: { lang in
+                AnyView(MainWindowView(face: WindowModel.face(input, lang: lang), lang: lang))
+            }, input: input))
+            var notice = UpdateNotice(serial: 1, kind: appOffer ? .offer : .upToDate, checkedAt: Date(timeIntervalSince1970: Double(time)),
+                                      version: appOffer ? "0.1.5" : nil, digest: digest)
+            notice.offerID = selection.offerID
+            var card = SettingsState(pane: .general, name: "Bree", version: "0.2.84", appVersion: "0.1.4", update: notice,
+                                     updateOffered: notice.version, updateDigest: digest)
+            card.unified = facts
+            card.updateInstalling = starter
+            card.engineCheckedAt = snapshot.updates?.cli?.checkedAt.map { Date(timeIntervalSince1970: Double($0)) }
+            pictures.append(settings("014-settings-" + state, card))
+        }
+        var advanced = SettingsState(pane: .advanced, name: "Bree", version: "0.2.84")
+        advanced.needsNewerHost = true
+        pictures.append(settings("014-settings-advanced", advanced))
+        return pictures
     }
 
     // MARK: drawing
@@ -430,9 +522,18 @@ public enum Screenshots {
         return rep.representation(using: .png, properties: [:])
     }
 
+    struct MissingStill: Error, CustomStringConvertible {
+        let name: String
+        var description: String { "Could not load \(name).png. For a local build set BRIGLIA_UI_RESOURCES to App/Resources." }
+    }
+
     /// Writes `<out>/<lang>/<light|dark>/<name>.png` for every state. Returns how many were written.
     @discardableResult
-    public static func writeAll(to out: URL, only: String? = nil) -> Int {
+    public static func writeAll(to out: URL, only: String? = nil) throws -> Int {
+        for name in ["bree-still", "bree-still-dark"] {
+            guard Resources.image(name)?.cgImage(forProposedRect: nil, context: nil, hints: nil) != nil
+            else { throw MissingStill(name: name) }
+        }
         _ = NSApplication.shared
         var written = 0
         for shot in all where only == nil || shot.name.contains(only!) {

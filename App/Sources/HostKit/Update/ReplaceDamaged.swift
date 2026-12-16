@@ -58,7 +58,7 @@ extension UpdateSwapper {
             ? UpdateStaging.swapEntries(parent, app.lastPathComponent, unpacked, t.appName, intoEmptyPath: true)
             : UpdateStaging.swapEntries(unpacked, t.appName, parent, app.lastPathComponent)
         switch result {
-        case .failed: return .failed("swap_back")
+        case .failed, .expired: return .failed("swap_back")
         case .unsure: return .failed("durability")
         case .done:
             guard PlacementObject.at(app) == damaged else { return markDamage(&t) }

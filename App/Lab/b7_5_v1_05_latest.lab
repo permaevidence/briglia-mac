@@ -1,0 +1,28 @@
+wait 60 setup=welcome
+setup acceptTerms
+setup next
+wait 60 found=install
+setup understood
+vm install
+wait 400 adopted=yes
+wait 60 access=not_detected
+setup lessAccess
+setup lessAccessConfirmed
+wait 45 setup=openrouter-key
+wait 45 provider=routerKeyRendered
+vm skipSetupRouterKey
+wait 30 setup=openrouter-skip
+setup next
+wait 45 setup=provider-choice
+wait 45 provider=ready
+vm server
+vm serverSave
+wait 150 provider=setupServerActive
+vm providerClose
+wait 45 setup=email
+setup emailSkip
+wait 45 setup=done
+setup finish
+wait 60 row=15
+shot latest-installed
+quit

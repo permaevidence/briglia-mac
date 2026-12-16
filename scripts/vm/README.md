@@ -61,8 +61,8 @@ Run V4a first. Each command must succeed before the next run. Teardown can
 also be run after an interruption.
 
 ```sh
-cd /Users/alice/Desktop/briglia-mac-app-b7d
-export B7_SIGN_VM=/Users/alice/.cache/briglia-mac-app/vm/sign_vm.sh
+# Start in the root of the private VM test checkout.
+export B7_SIGN_VM=$HOME/.cache/briglia-mac-app/vm/sign_vm.sh
 B7="$HOME/.cache/briglia-toolchain-m6b/venv/bin/python"
 "$B7" scripts/vm/b7.py prepare
 "$B7" scripts/vm/b7.py run V4a
@@ -73,11 +73,19 @@ Preparation assembles 1.0.1 and 1.0.2 through `slot.sh` in a scratch tree
 under `.build-b7`. The two builds use DRIVER and the B7_GUEST test settings.
 They keep the fixed VM update channel and Developer ID requirements. The
 staged-copy notarization assessment is disabled for these local copies.
-They also enable TEST_RELEASE_POLICY for the signed development CLI.
-The M6b packager signs two channels containing the same 0.2.80-dev executable.
-The app reads the development version from loopback. The shell installer
-requires a numeric manifest, so V1x, V2 and V8 use 0.2.80 metadata and the
-official installer with an ephemeral public key on the guest file channel.
+They also enable TEST_RELEASE_POLICY for the signed CLI. M6b packages two
+executables from the same v0.2.80 archive. The Terminal installer still uses
+numeric 0.2.80 metadata for the 0.2.80-dev executable on the guest file
+channel (`rel`). The loopback channel (`cli`) signs that same executable as
+0.2.80-dev. Both development fixtures retain M6b's sequence 9001 and
+30-day validity, with the original tag's sequence 136 in the executable.
+Only the second scratch build stamps sequence 9002 into the CLI. Its
+0.2.99 loopback manifest also uses 9002 and expires after seven days.
+The loopback signing key exists only in memory during preparation. Both
+VM apps pin its public half. Repeat preparation when a required manifest expires.
+The default `cli/latest/download/manifest.sig.json` names 0.2.99. Only the
+original V1 phone and interruption guests serve the development release at
+that URL to preserve their exact version checks and phone lab switches.
 
 Each case gets a new headless clone. The first V4a case is `full`. To run
 just that case use `run V4a full`. The suite continues with `too_new`,
@@ -112,6 +120,7 @@ inputs. An older empty `ready` file cannot authorize a run.
 "$B7" scripts/vm/b7.py run V5
 "$B7" scripts/vm/b7.py run V7
 "$B7" scripts/vm/b7.py run V8
+"$B7" scripts/vm/b7.py run V9f
 "$B7" scripts/vm/b7.py teardown
 ```
 
@@ -132,8 +141,26 @@ inputs. An older empty `ready` file cannot authorize a run.
   relays and requests one short reply. Subsequent cases interrupt each CLI
   install checkpoint. At `made` and `unpacked`, Repair must offer reinstall
   and preserve items whose identities were never recorded. The other checkpoints
-  must reach adoption. The final case adds a foreign file after `checked` and
+  must reach adoption. The `foreign` case adds a foreign file after `checked` and
   requires reinstall, preservation of that file and cleanup of recorded staging.
+  The separate `latest` case completes fresh setup using the keyless loopback
+  provider. It verifies both signatures, the latest request and versioned
+  download in `channel.log`, the complete release in `cli-install.json` and
+  the loopback trust floor. It compares the installed executable with the
+  archive and checks its version and bundle. The installed CLI's
+  `__release-identity` must independently report the signed version and
+  sequence. See the `identity` field in `cli-latest.json`,
+  `steps.log` and the story's `latest-installed.png`.
+- V9f adopts the development CLI and starts it under the starter. The main
+  window shows the legacy row before promotion, offers an app-only action
+  after promotion and keeps the legacy row after handoff. The three story
+  folders contain the pictures and driver logs. Check `proofs.log` for A/B/C
+  and `update.json` for the completed exchange. Only V9f sets
+  `private/vm-v9f-record-sockets`, before baseline setup and through handoff.
+  Both builds of the B7 app and starter must record the build and request
+  category before writing to the CLI socket. Request bodies stay out of the log.
+  `cli-socket.log` must include host status traffic from both builds and
+  contain no upgrade request, slash command or unknown category.
 - V5 deletes the app while On and Off, records background items and survivors,
   restarts the clone and checks the full synthetic bot token and the Terminal
   owner's recovered conversation. Both observer logs must survive. The first
