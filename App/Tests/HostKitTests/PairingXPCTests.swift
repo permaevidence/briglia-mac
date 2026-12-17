@@ -176,14 +176,24 @@ final class PairingXPCTests: LabCase {
         setUpPairing()
         guard let id = begin() else { return }
         let blocked = DispatchSemaphore(value: 0)
-        lab.driver.queue.async { _ = blocked.wait(timeout: .now() + 5) }
+        let queueTimeout = StampBox()
+        lab.driver.queue.async {
+            if blocked.wait(timeout: .now() + 5) == .timedOut { queueTimeout.set(Date()) }
+        }
         let proxy = connection!.remoteObjectProxyWithErrorHandler { _ in } as! HostXPC
         proxy.request(HostXPCCodec.encode(HostRequest.cancel(id: id))) { _ in }
         let deadline = Date().addingTimeInterval(3)
         while !lab.driver.isWithdrawn(id), Date() < deadline { usleep(20_000) }
+        XCTAssertTrue(lab.driver.isWithdrawn(id), "the old starter saw the withdrawal")
+        // The in-memory flag is set before the write. The next starter can only see the file.
+        while Date() < deadline, JSONFile.read([String].self, at: lab.config.paths.withdrawn).value != [id] {
+            usleep(20_000)
+        }
+        XCTAssertEqual(JSONFile.read([String].self, at: lab.config.paths.withdrawn).value, [id])
         // The starter "dies" here: a new one over the same support folder.
         lab.newStarter()
         XCTAssertTrue(lab.driver.isWithdrawn(id), "the new starter knows the withdrawal")
+        XCTAssertNil(queueTimeout.value, "the old queue stayed blocked through the new starter's check")
         blocked.signal()
         lab.until("ended", 12) { $0.pending == nil }
         XCTAssertNil(lab.launch)
