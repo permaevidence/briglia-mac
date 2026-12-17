@@ -1402,6 +1402,37 @@ extension RoutePanelLayoutTests {
             }
             return nil
         }
+        func waitForDocument(stableFor duration: TimeInterval = 0,
+                             matching: (CGFloat, CGFloat) -> Bool) -> Bool {
+            let deadline = ProcessInfo.processInfo.systemUptime + 2
+            var readySince: TimeInterval?
+            while true {
+                let now = ProcessInfo.processInfo.systemUptime
+                let remaining = deadline - now
+                guard remaining > 0 else { return false }
+                // SwiftUI can replace the scroll view during either transition.
+                if let list = scroll(in: host), !list.isHiddenOrHasHiddenAncestor,
+                   let document = list.documentView, !document.isHiddenOrHasHiddenAncestor,
+                   !list.documentVisibleRect.isEmpty, list.contentView.bounds.height > 0,
+                   document.bounds.height > 0,
+                   matching(document.bounds.height, list.contentView.bounds.height) {
+                    let start = readySince ?? now
+                    if now - start >= duration { return true }
+                    readySince = start
+                } else {
+                    readySince = nil
+                }
+                RunLoop.current.run(until: Date().addingTimeInterval(min(0.01, remaining)))
+            }
+        }
+        func timeoutDetails() -> String {
+            let currentList = scroll(in: host)
+            let height = currentList?.documentView?.bounds.height
+            let rect = currentList.map { NSStringFromRect($0.documentVisibleRect) } ?? "nil"
+            let responderClass = window.firstResponder.map { String(describing: type(of: $0)) } ?? "nil"
+            return "documentHeight=\(height.map { String(describing: $0) } ?? "nil") visibleRect=\(rect) "
+                + "firstResponder=\(responderClass) selectedCount=\(selected.count) escapedPanel=\(escapedPanel)"
+        }
         // Direct, in-process AppKit dispatch exclusively to this private host.
         func key(_ text: String, _ code: UInt16, _ flags: NSEvent.ModifierFlags = []) throws -> NSEvent {
             try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
@@ -1425,15 +1456,48 @@ extension RoutePanelLayoutTests {
         XCTAssertEqual(selected, [try XCTUnwrap(models.last).id])
         XCTAssertTrue(window.performKeyEquivalent(with: try key("2", 19, .command)))
         layout()
+        // SwiftUI can mount the full list before it scrolls to the focused option, so Escape must wait for both.
+        guard waitForDocument(matching: { height, viewport in
+            guard height > viewport * 10, let currentList = scroll(in: host),
+                  let content = currentList.documentView else { return false }
+            return currentList.documentVisibleRect.midY > content.bounds.midY
+        }) else {
+            return XCTFail("Command-2 did not mount the long model list within 2 seconds (\(timeoutDetails()))")
+        }
         XCTAssertTrue(window.performKeyEquivalent(with: try key("\u{1b}", 53)))
         layout()
         XCTAssertFalse(escapedPanel)
         XCTAssertEqual(selected.count, 1)
+        // The host can be first responder before SwiftUI restores field focus.
+        guard waitForDocument(stableFor: 0.35, matching: { height, viewport in
+            guard height <= viewport, let focused = window.firstResponder as? NSView else { return false }
+            return focused === host || focused.isDescendant(of: host)
+        }) else {
+            return XCTFail("Short route panel and host focus did not stabilize within 2 seconds after Escape")
+        }
         // Back must have returned focus to Model. Down reopens the focused
         // field without a field shortcut, and Return selects its current ID.
         let field = try XCTUnwrap(window.firstResponder)
         field.keyDown(with: try key("\u{f701}", 125, [.function, .numericPad]))
         layout()
+        // SwiftUI can replace the scroll view as the model list reopens.
+        func modelListReady() -> Bool {
+            guard let scrollView = scroll(in: host), !scrollView.isHiddenOrHasHiddenAncestor,
+                  let content = scrollView.documentView, !content.isHiddenOrHasHiddenAncestor,
+                  scrollView.bounds.height > 0 else { return false }
+            return content.bounds.height > scrollView.bounds.height * 10
+                && scrollView.documentVisibleRect.midY > content.bounds.midY
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        while !modelListReady() {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else {
+                return XCTFail("Model list did not reopen and scroll into its lower half within 2 seconds (\(timeoutDetails()))")
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(min(0.01, remaining)))
+        }
+        XCTAssertEqual(selected.count, 1, "Reopening the model list must not select another model")
+        XCTAssertFalse(escapedPanel, "Reopening the model list must not dismiss the panel")
         XCTAssertTrue(window.performKeyEquivalent(with: try key("\r", 36)))
         layout()
         XCTAssertEqual(selected.last, current.model)
