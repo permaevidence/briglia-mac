@@ -144,6 +144,7 @@ struct RoutePanelView: View {
                 .accessibilityValue([selected?.label ?? l("Choose a provider…", "Scegli un fornitore…"), selected?.detail]
                     .compactMap { $0 }.joined(separator: ", "))
                 .keyboardShortcut(field == .provider ? "1" : field == .model ? "2" : "3", modifiers: .command)
+                .id(field)
         }
     }
 
@@ -295,8 +296,10 @@ struct RoutePanelView: View {
                 .onChange(of: focusedOption) { _, id in
                     if let id { proxy.scrollTo(id) }
                 }
+                .onChange(of: expanded) { previous, current in
+                    if let previous, current == nil { proxy.scrollTo(previous) }
+                }
             }
-            .id(expanded)
             footer
         }
         .padding(Self.inset)

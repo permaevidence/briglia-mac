@@ -1454,12 +1454,22 @@ extension RoutePanelLayoutTests {
         XCTAssertTrue(window.performKeyEquivalent(with: try key("\r", 36)))
         layout()
         XCTAssertEqual(selected, [try XCTUnwrap(models.last).id])
+        // Wait for the short panel and focus to settle after Return before sending Command-2.
+        guard waitForDocument(stableFor: 0.35, matching: { height, viewport in
+            guard height <= viewport, let focused = window.firstResponder as? NSView else { return false }
+            return focused === host || focused.isDescendant(of: host)
+        }) else {
+            return XCTFail("Short route panel and host focus did not stabilize within 2 seconds after Return (\(timeoutDetails()))")
+        }
         XCTAssertTrue(window.performKeyEquivalent(with: try key("2", 19, .command)))
         layout()
         // SwiftUI can mount the full list before it scrolls to the focused option, so Escape must wait for both.
-        guard waitForDocument(matching: { height, viewport in
+        // Require focus to stay inside the host while the scrolled list settles.
+        guard waitForDocument(stableFor: 0.35, matching: { height, viewport in
             guard height > viewport * 10, let currentList = scroll(in: host),
                   let content = currentList.documentView else { return false }
+            guard let focused = window.firstResponder as? NSView,
+                  focused === host || focused.isDescendant(of: host) else { return false }
             return currentList.documentVisibleRect.midY > content.bounds.midY
         }) else {
             return XCTFail("Command-2 did not mount the long model list within 2 seconds (\(timeoutDetails()))")
@@ -1473,7 +1483,7 @@ extension RoutePanelLayoutTests {
             guard height <= viewport, let focused = window.firstResponder as? NSView else { return false }
             return focused === host || focused.isDescendant(of: host)
         }) else {
-            return XCTFail("Short route panel and host focus did not stabilize within 2 seconds after Escape")
+            return XCTFail("Short route panel and host focus did not stabilize within 2 seconds after Escape (\(timeoutDetails()))")
         }
         // Back must have returned focus to Model. Down reopens the focused
         // field without a field shortcut, and Return selects its current ID.
