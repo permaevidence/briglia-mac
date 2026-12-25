@@ -73,6 +73,22 @@ public enum Starter {
     public static let silenceLimit = 30
 
     public static func pass(_ records: Records, _ obs: Observations, timers: inout Timers, fresh: Fresh) -> PassResult {
+        timers.wake(asleep: obs.asleep, now: obs.now)
+        var result = primaryPass(records, obs, timers: &timers, fresh: fresh)
+        // Finish the primary operation normally, including any owed sweep.
+        // An incomplete extras stop remains retryable after that record clears.
+        if result.view == .off || (result.view == .supervised && obs.intent.value?.desired == .stopped &&
+                                    obs.answering == nil && !obs.leaseHeld) {
+            switch obs.extrasStop {
+            case .unneeded, .confirmed: break
+            case .checking: result.view = .turningOff
+            case .incomplete: result.view = .needsAttention("extras")
+            }
+        }
+        return result
+    }
+
+    private static func primaryPass(_ records: Records, _ obs: Observations, timers: inout Timers, fresh: Fresh) -> PassResult {
         // Step 1.
         if obs.shuttingDown { return PassResult([], .notKnown) }
 
@@ -172,6 +188,7 @@ public enum Starter {
         if timers.elapsed("ready:\(l.nonce)", now: c.now) >= readinessLimit {
             var held = l
             held.hold = .notReady
+            if timers.firstSeen["answered:\(l.nonce)"] != nil { held.answered = true }
             return PassResult([.writeLaunch(held), .forcedEnd(p)], .needsAttention(Hold.notReady.rawValue))
         }
         return PassResult([], .starting)
@@ -183,6 +200,7 @@ public enum Starter {
             guard c.ownReady, let a = c.obs.answering else { return awaitReadiness(c, &timers) }
             // The limit counts from the last time it answered.
             timers.restart("ready:\(l.nonce)", now: c.now)
+            timers.restart("answered:\(l.nonce)", now: c.now)
             if c.intent?.desired != .running || l.purpose == .pairing {
                 let stop = PendingOperation(id: c.fresh.operationID, kind: .stop, phase: .recorded,
                                             counterAtRecord: c.intent?.counter ?? 0,
@@ -193,7 +211,7 @@ public enum Starter {
             return PassResult([], .running)
         }
         guard c.intent?.desired == .running else {
-            if c.obs.supervised { return PassResult([], .supervised) }
+            if c.obs.primaryBlocked { return PassResult([], .supervised) }
             if c.obs.answering != nil { return PassResult([], .anotherOwner) }
             // "Off" is claimed only when nobody holds the lease: a holder that does not answer is a
             // Briglia that is starting or between two images, a settings commit, a pairing session.
@@ -216,7 +234,9 @@ public enum Starter {
     static func gate(_ c: Context, op: PendingOperation?, purpose: LaunchPurpose, _ timers: inout Timers) -> PassResult {
         let clear: [Effect] = op == nil ? [] : [.writePending(nil)]
         // §11, then G1.
-        if c.obs.supervised { return PassResult(clear, .supervised) }
+        let ordinary = purpose == .ordinary && (op == nil || op?.kind == .start || op?.kind == .restart)
+        if ordinary && c.obs.checkingSupervisor { return PassResult([], .notKnown) }
+        if (ordinary ? c.obs.primaryBlocked : c.obs.supervised) { return PassResult(clear, .supervised) }
         if c.obs.answering != nil { return PassResult(clear, .anotherOwner) }
         // What is not known is looked at again: nothing is launched on it. After a minute it is said.
         if !c.obs.supervisorSettled || c.obs.leaseNotKnown {
@@ -266,7 +286,10 @@ enum StartRule {
         if !IntentRules.carries(c.obs.intent, operation: op.id, .running) {
             // Nothing is decided for a Mac where another Briglia answers right now: no intent is
             // written that would start one under the app the moment the other leaves (G1, earlier).
-            if c.obs.supervised { return PassResult([.writePending(nil)], .supervised) }
+            if op.kind == .start && c.obs.checkingSupervisor { return PassResult([], .notKnown) }
+            if (op.kind == .start ? c.obs.primaryBlocked : c.obs.supervised) {
+                return PassResult([.writePending(nil)], .supervised)
+            }
             if c.obs.answering != nil, !c.ownReady { return PassResult([.writePending(nil)], .anotherOwner) }
             // Nor while someone who does not answer yet holds the lease: it may be exactly that.
             if !c.ownAlive {

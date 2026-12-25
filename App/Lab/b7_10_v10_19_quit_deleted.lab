@@ -1,0 +1,14 @@
+# Briglia quits although the last page about a deletion is still open.
+wait 90 assistants=Vera:on,Work:on
+wait 60 window=front
+wait 60 ready=Work
+vm openAssistant Work
+wait 60 form=settings
+vm passwordAccepted
+wait 20 press=delete
+wait 20 form=confirm
+wait 20 press=confirm
+wait 120 form=done
+hold 3 page=deleted
+shot form-open
+quit

@@ -19,6 +19,8 @@ vm server
 vm serverSave
 wait 150 provider=setupServerActive
 vm providerClose
+wait 45 setup=assistant
+setup assistantSkip
 wait 45 setup=email
 setup emailSkip
 wait 45 setup=done

@@ -162,10 +162,10 @@ final class BreePollingTests: XCTestCase {
                 model.poll() // same published pass, even if a newer one has begun
                 plan.observe(model.breeObservation(unoccluded: true, at: read + Double(offset)))
             }
-            let boundary = plan.advance { model.breeObservation(unoccluded: true, at: read + 4) }
+            let boundary = plan.advance { model.breeObservation(unoccluded: true, at: read + 16) }
             XCTAssertEqual(boundary, .init(segment: .return, index: 0))
             model.poll()
-            XCTAssertEqual(model.breeObservation(unoccluded: true, at: read + 5), .unavailable)
+            XCTAssertEqual(model.breeObservation(unoccluded: true, at: read + 17), .unavailable)
             XCTAssertTrue(model.reached.isEmpty)
         }
     }

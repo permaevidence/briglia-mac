@@ -87,6 +87,42 @@ final class VMStoryTests: XCTestCase {
         }
     }
 
+    func testAssistantStepsTakeOnlyTheNamesAndCharactersOfTheStories() {
+        for line in ["vm newAssistant", "vm formClose", "vm passwordAccepted", "vm toFront", "vm typeName Vera", "vm openAssistant Work",
+                     "vm openAI Studio", "vm retryAssistant Work", "vm pickCharacter tofu",
+                     "hold 10 page=deleted", "hold 300 tiles=Vera:Ready,Work:Ready",
+                     "power 120 stop", "power 180 start"] {
+            XCTAssertTrue(VMStory.accepts(line), line)
+        }
+        for line in ["vm typeName", "vm typeName Bree", "vm typeName Vera Work", "vm openAssistant work", "vm openAI",
+                     "vm pickCharacter bree", "vm newAssistant Work", "vm passwordAccepted synthetic",
+                     "hold page=deleted", "hold 10 row=6", "hold 0 page=deleted", "hold 10 page=was deleted",
+                     "power stop", "power 120 retry", "power 0 stop"] {
+            XCTAssertFalse(VMStory.accepts(line), line)
+        }
+    }
+
+    func testOffAndOnGoOneWayOnEveryTile() {
+        func watched(on: Bool, _ looks: String?...) -> (faults: Int, over: Bool) {
+            var power = VMPower(on: on)
+            for look in looks { _ = power.look(look) }
+            return (power.faults, power.isOver)
+        }
+        let ready = "Vera:Ready,Work:Ready,above:2 ready", off = "Vera:Off,Work:Off,above:All off"
+        let stopping = "Vera:Turning off…,Work:Turning off…,above:Turning off…"
+        let starting = "Vera:Starting…,Work:Starting…,above:Starting…", one = "Vera:Ready,Work:Starting…,above:1 ready"
+        XCTAssertTrue(watched(on: false, ready, stopping, stopping, "Vera:Off,Work:Turning off…,above:Turning off…", off) == (0, true))
+        XCTAssertTrue(watched(on: true, off, starting, one, "Vera:Working,Work:Ready,above:1 working", ready) == (0, true))
+        XCTAssertTrue(watched(on: false, ready, stopping) == (0, false))
+        // What app 0.1.5 and later ones did: the other window, words that aren't true, and a step back.
+        XCTAssertTrue(watched(on: false, ready, stopping, nil, off) == (1, true))
+        XCTAssertTrue(watched(on: true, off, starting, "Vera:Not reachable,Work:Not reachable,above:None ready", ready) == (1, true))
+        XCTAssertTrue(watched(on: true, off, "Vera:Checking…,Work:Checking…,above:Checking…", starting, ready) == (1, true))
+        XCTAssertTrue(watched(on: true, off, starting, one, starting, ready) == (1, true))
+        XCTAssertFalse(watched(on: false, ready, off).over) // "Turning off…" never showed.
+        XCTAssertEqual(watched(on: true, ready).faults, 1)
+    }
+
     func testNoInlineKeysOrUnboundedWaits() {
         for line in ["vm routerFile", "vm routerFile literal", "vm routerFile /tmp/key",
                      "vm serverFile /Users/bri/vmapp/private/router", "vm telegramFile ../token",
@@ -328,12 +364,15 @@ final class VMStoryTests: XCTestCase {
             let sheet = Questions.leaveDone(L(language), path: path)
             XCTAssertEqual(VMStory.terminalCommand(sheet), path)
             XCTAssertNil(VMStory.terminalCommand(Questions.leaveDone(L(language), path: "/usr/local/bin/briglia")))
+            let several = Questions.leaveDone(L(language), path: path, others: true)
+            XCTAssertEqual(several.commands.map(\.line), [path + " daemon --all", path])
             var changed = sheet
-            changed.text = sheet.text.replacingOccurrences(of: "`\(path)`", with: "`\(path) chat`")
+            changed.commands[1].line = path + " chat"
             XCTAssertNil(VMStory.terminalCommand(changed))
-            changed.text = sheet.text.replacingOccurrences(of: " daemon", with: "")
+            changed.commands = sheet.commands
+            changed.commands[0].line = path
             XCTAssertNil(VMStory.terminalCommand(changed))
-            changed.text = ""
+            changed.commands = []
             XCTAssertNil(VMStory.terminalCommand(changed))
             changed = sheet
             changed.action = .none

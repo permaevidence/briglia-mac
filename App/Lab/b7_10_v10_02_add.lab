@@ -1,0 +1,20 @@
+wait 90 assistants=Vera:on
+wait 60 window=front
+wait 60 ready=newAssistant
+vm newAssistant
+wait 60 form=new
+vm typeName Work
+shot form-new
+wait 20 press=create
+wait 120 form=done
+vm formClose
+wait 120 assistants=Vera:on,Work:on
+shot two-on
+wait 60 offers=stop
+press stop
+wait 120 assistants=Vera:off,Work:off
+shot two-off
+press start
+wait 180 assistants=Vera:on,Work:on
+shot two-on-again
+quit

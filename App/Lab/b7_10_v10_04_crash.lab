@@ -1,0 +1,19 @@
+wait 90 assistants=Vera:on,Work:on
+shot before-crash
+wait 200 guest=workBack
+wait 60 assistants=Vera:on,Work:on
+shot work-back
+wait 200 guest=runnerBack
+wait 120 assistants=Vera:on,Work:on
+shot all-back
+wait 60 guest=workBroken
+wait 120 assistants=Vera:on,Work:failed
+shot did-not-start
+wait 700 assistants=Vera:on,Work:retry
+shot try-again
+wait 60 guest=workMended
+wait 60 assistants=Vera:on,Work:retry
+vm retryAssistant Work
+wait 120 assistants=Vera:on,Work:on
+shot started-again
+quit

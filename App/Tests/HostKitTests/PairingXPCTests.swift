@@ -131,6 +131,55 @@ final class PairingXPCTests: LabCase {
         stopHeartbeats()
     }
 
+    /// A Briglia that knows other assistants, started to connect a phone and waiting for one.
+    private func startedForAPhone(_ script: ExtrasDriverTests.Script) throws -> (id: String, process: ProcessIdentity)? {
+        lab.config.expectedDataRoot = lab.data.url.path
+        lab.config.standardFolders = false
+        lab.config.runnerParent = { true }
+        lab.config.runnerPin = { UpdateIdentity.cdhash($0) }
+        lab.config.extraEnvironment["BRIGLIA_INSTANCE_ID"] = String(repeating: "7", count: 32)
+        lab.newStarter()
+        lab.driver.runnerCapabilities = { _ in ["unified_updates"] }
+        lab.driver.beforeRunner = { [weak lab = self.lab] action in
+            if let lab { script.prepare(action, in: lab) }
+        }
+        setUpPairing()
+        lab.temper(["runner_parent": Int(getpid()), "unified_updates": true, "updates": ["generation": 4],
+                    "runner_facts": ["registry": false, "supervisor": false, "runner_api": 1, "has_extras": false] as [String: Any]])
+        guard let id = begin() else { return nil }
+        startHeartbeats(id)
+        lab.until("the code phase with its baseline") { $0.pending?.phase == "code" && $0.pending?.baselineTaken == true }
+        let process = try XCTUnwrap(lab.launch?.process)
+        XCTAssertEqual(Proc.environment(of: process.pid)?["BRIGLIA_HOST_FEATURES"], "unified_updates,host_api_max=1,runner_v1")
+        return (id, process)
+    }
+
+    /// The start made to connect a phone goes on as it is: no restart, and it runs other assistants from then on.
+    func testAfterPairingTheSameBrigliaGoesOnAndRunsOtherAssistants() throws {
+        let script = ExtrasDriverTests.Script()
+        guard let (_, process) = try startedForAPhone(script) else { return }
+        func reports() throws -> Int {
+            let data = try lab.driver.queue.sync { try Data(contentsOf: self.lab.data.url.appendingPathComponent("fake.json")) }
+            let state = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            return (state?["update_requests"] as? [[String: Any]] ?? []).filter { $0["type"] as? String == "host_updates_report" }.count
+        }
+        for _ in 0..<5 { lab.tick() }
+        let before = try reports()
+        XCTAssertGreaterThan(before, 0)
+        lab.driver.queue.sync { self.lab.temper(["phones": ["iPhone"], "phone_ids": ["new"]]) }
+        lab.until("On is decided") { $0.view == "running" && $0.pending == nil }
+        stopHeartbeats()
+        for _ in 0..<5 { lab.tick() }
+        XCTAssertEqual(try reports(), before + 1, "the phone is told to ask for the assistants again, once")
+        XCTAssertEqual(lab.pending, .absent)
+        XCTAssertTrue(lab.driver.queue.sync { script.calls.isEmpty })
+        lab.driver.queue.sync { self.lab.temper(["runner_facts": script.facts]) }
+        lab.until("another assistant", 30) { $0.extras?.rows.first?.canRetry == true }
+        XCTAssertEqual(lab.driver.queue.sync { script.calls.filter { $0 == .start }.count }, 1)
+        XCTAssertEqual(lab.launch?.process, process)
+        XCTAssertEqual(lab.pending, .absent)
+    }
+
     // MARK: item 2, a withdrawal counts from its arrival
 
     func testAWithdrawalArrivingWhileTheQueueIsBusyStopsTheLaunchAtItsLastLook() throws {
@@ -699,6 +748,33 @@ final class PairingXPCTests: LabCase {
         connection?.invalidate()
         lab.until("off", 40) { $0.pending == nil && $0.view == "off" }
         XCTAssertNotEqual(lab.intent.value?.desired, .running)
+    }
+
+    /// The same two ways out for a Briglia that could run other assistants: it ends too, and nothing is started for them.
+    private func leftBeforeOn(_ leave: (String) -> Void) throws {
+        let script = ExtrasDriverTests.Script()
+        guard let (id, process) = try startedForAPhone(script) else { return }
+        stopHeartbeats()
+        leave(id)
+        lab.until("off", 40) { $0.pending == nil && $0.view == "off" }
+        XCTAssertFalse(Proc.state(of: process).isAlive)
+        XCTAssertNotEqual(lab.intent.value?.desired, .running)
+        for _ in 0..<5 { lab.tick() }
+        XCTAssertEqual(lab.launch?.process, process, "nothing was started again")
+        XCTAssertEqual(lab.pending, .absent)
+        XCTAssertTrue(lab.driver.queue.sync { script.calls.isEmpty })
+    }
+
+    /// Also when a phone connects just as the window closes: On was not decided.
+    func testTheWindowClosedEndsABrigliaThatCouldRunOtherAssistants() throws {
+        try leftBeforeOn { id in
+            XCTAssertNotNil(send(.cancel(id: id)))
+            lab.driver.queue.sync { self.lab.temper(["phones": ["iPhone"], "phone_ids": ["new"]]) }
+        }
+    }
+
+    func testAnAppThatIsGoneEndsABrigliaThatCouldRunOtherAssistants() throws {
+        try leftBeforeOn { _ in connection?.invalidate() }
     }
 
     /// Telegram review round 3, note 3: a stale refusal carries a view made after the refusal's own look, so the window's

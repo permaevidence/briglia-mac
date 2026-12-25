@@ -1,0 +1,23 @@
+wait 90 assistants=Mara:on,Studio:on
+wait 60 window=front
+wait 60 ready=Studio
+vm openAssistant Studio
+wait 60 form=settings
+shot form-before-delete
+# Its first name again, given in the browser menu. When it is here, the app has read the list again.
+wait 120 assistants=Vera:on,Studio:on
+wait 5 form=settings
+vm passwordAccepted
+wait 20 press=delete
+wait 20 form=confirm
+shot form-confirm
+wait 20 press=confirm
+wait 120 form=done
+# "Studio was deleted." stays until somebody presses Done.
+hold 10 page=deleted
+shot form-deleted
+vm formClose
+wait 120 assistants=Vera:on
+wait 60 ready=newAssistant
+shot deleted
+quit

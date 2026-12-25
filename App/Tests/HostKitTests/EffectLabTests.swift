@@ -61,6 +61,7 @@ final class EffectLabTests: LabCase {
         XCTAssertEqual(Proc.state(of: identity), .alive(stopped: true))
         XCTAssertFalse(execute(.resume(identity)), "a child an earlier starter left suspended is never resumed")
         XCTAssertEqual(Proc.state(of: identity), .alive(stopped: true))
+        XCTAssertEqual(lab.launch?.neverRan, false, "nor taken for one of this starter's own that never ran")
         XCTAssertTrue(process.isRunning)
         // A recorded PID whose start time is not the recorded one is someone else.
         let reused = ProcessIdentity(pid: identity.pid, startTime: identity.startTime - 100, boot: identity.boot)

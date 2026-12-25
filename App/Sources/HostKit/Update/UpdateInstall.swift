@@ -238,6 +238,14 @@ public final class UpdateStaging: @unchecked Sendable {
     /// under another spelling of its name (round 2, finding 3: a case-only change on a case-insensitive volume).
     struct Kept: Codable, Equatable, Sendable { let name: String; let device: Int64; let inode: UInt64 }
 
+    /// The number of the disk that an open folder is on now. macOS gives the disks new numbers at each start of the Mac, and
+    /// a record outlives a restart, so a recorded number is compared with nothing: a recorded item has its inode and is on
+    /// the disk of the folder it has to be in, just opened.
+    static func disk(of folder: Int32) -> Int64? {
+        var st = stat()
+        return fstat(folder, &st) == 0 ? Int64(st.st_dev) : nil
+    }
+
     /// The staging folder kept by a swap's record (§8.6): while the transaction is unfinished, and once it is damaged.
     /// nil when there is none; `.notKnown` when the record cannot be read (then cleanup does nothing at all).
     static func protectedByTransaction(_ paths: HostPaths) -> Stored<Kept> {
@@ -424,12 +432,12 @@ public final class UpdateStaging: @unchecked Sendable {
             var st = stat()
             // Not looked at: what cannot be looked at stays.
             guard fstatat(rootFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { left += 1; continue }
-            if retained.contains(where: { $0.name == name || ($0.device == Int64(st.st_dev) && $0.inode == UInt64(st.st_ino)) }) {
+            if retained.contains(where: { $0.name == name || $0.inode == UInt64(st.st_ino) }) {
                 left += 1
                 continue
             }
             // The kept folder under another spelling of its name is kept too.
-            if let protected, Int64(st.st_dev) == protected.device, UInt64(st.st_ino) == protected.inode { left += 1; continue }
+            if let protected, UInt64(st.st_ino) == protected.inode { left += 1; continue }
             // Ours only: a real folder of this user that nobody else can enter (a restored folder of that name is not).
             guard st.st_mode & S_IFMT == S_IFDIR, st.st_uid == getuid(), st.st_mode & 0o077 == 0 else {
                 left += 1

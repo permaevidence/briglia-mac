@@ -10,10 +10,12 @@ public struct Display: Codable, Equatable, Sendable {
     public var telegramBot: String?
     public var telegramKnown: Bool
     public var phones: [String]?
+    /// The first assistant's character; nil when the CLI does not say (an older one).
+    public var character: String?
 
     public init(assistantName: String? = nil, provider: String? = nil, model: String? = nil, telegramBot: String? = nil,
-                telegramKnown: Bool = false, phones: [String]? = nil) {
-        self.assistantName = assistantName; self.provider = provider; self.model = model
+                telegramKnown: Bool = false, phones: [String]? = nil, character: String? = nil) {
+        self.assistantName = assistantName; self.provider = provider; self.model = model; self.character = character
         self.telegramBot = telegramBot; self.telegramKnown = telegramKnown; self.phones = phones
     }
 
@@ -23,7 +25,7 @@ public struct Display: Codable, Equatable, Sendable {
             return s
         }
         assistantName = text("assistant_name"); provider = text("provider"); model = text("model")
-        telegramBot = text("telegram_bot")
+        telegramBot = text("telegram_bot"); character = text("assistant_character")
         telegramKnown = object.map { ($0["telegram_bot"] as? String) != "not_known" && $0.keys.contains("telegram_bot") } ?? false
         phones = object?["phones"] as? [String]
     }
@@ -82,7 +84,7 @@ public struct OwnerActivity: Codable, Equatable, Sendable {
     public let turnsStarted: Int
     public let turnsFinished: Int
 
-    static func count(_ value: Any?) -> Int? {
+    package static func count(_ value: Any?) -> Int? {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
               !["f", "d"].contains(String(cString: number.objCType)),
               let n = number as? Int, n >= 0 else { return nil }
@@ -127,15 +129,23 @@ public struct OwnerStatus: Codable, Equatable, Sendable {
     public var keepAwakeConfirmed: String
     public var registry: Bool?
     /// nil: not known. Nothing is launched and no `quit` is sent to a Briglia in Terminal on it.
+    /// Briglia's own runner from Terminal does not count: it makes way for the app's (`terminalRunner`).
     public var supervisor: Bool?
     public var display: Display
     public var email: EmailFacts?
     public var landing: Landing? = nil
     /// What this running owner understands. The installed CLI may already be newer.
     public var capabilities: [String]? = nil
+    public var runner: RunnerFacts? = nil
+    public var intentCounter: Int? = nil
+    /// nil: this Briglia is from before the app could look after several assistants.
+    package var runnerAdvertised: Bool? = nil
+    /// The other assistants are run by the runner that Briglia starts in Terminal.
+    package var terminalRunner: Bool? = nil
 
     public static func decode(_ o: [String: Any]) -> OwnerStatus? {
-        guard let instance = o["instance_id"] as? String, let pid = Tri.int(o["pid"]), let start = Tri.int(o["start_time"]),
+        guard let instance = o["instance_id"] as? String, let pid = Tri.int(o["pid"]), let pid32 = Int32(exactly: pid),
+              let start = Tri.int(o["start_time"]),
               let owner = o["owner"] as? [String: Any], let kind = owner["kind"] as? String else { return nil }
         let channels = o["channels"] as? [String: Any] ?? [:]
         let pairing = channels["pairing"] as? [String: Any] ?? [:]
@@ -143,7 +153,7 @@ public struct OwnerStatus: Codable, Equatable, Sendable {
         let assistants = o["assistants"] as? [String: Any] ?? [:]
         return OwnerStatus(
             sequence: OwnerActivity.count(o["sequence"]), dataRoot: o["data_root"] as? String, updates: OwnerUpdates.parse(o["updates"]),
-            instanceID: instance, pid: Int32(pid), startTime: start, ownerKind: kind, tty: Tri.bool(owner["tty"]) ?? false,
+            instanceID: instance, pid: pid32, startTime: start, ownerKind: kind, tty: Tri.bool(owner["tty"]) ?? false,
             hostAPI: Tri.int(o["host_api"]) ?? 0, version: o["version"] as? String ?? "", mode: o["mode"] as? String ?? "full",
             taskActive: Tri.bool((o["task"] as? [String: Any])?["active"]) ?? false,
             image: OwnerActivity.count(o["image"]), activity: OwnerActivity.decode(o["activity"]),
@@ -154,9 +164,12 @@ public struct OwnerStatus: Codable, Equatable, Sendable {
             pairingOpen: Tri.bool(pairing["open"]) ?? false, pairingSerial: Tri.int(pairing["serial"]) ?? 0,
             keepAwakeWanted: Tri.bool(awake["wanted"]), keepAwakeHeld: Tri.bool(awake["held"]) ?? false,
             keepAwakeConfirmed: awake["confirmed"] as? String ?? "unknown",
-            registry: Tri.bool(assistants["registry"]), supervisor: Tri.bool(assistants["supervisor"]),
+            registry: Tri.bool(assistants["registry"]), supervisor: RunnerFacts.supervisor(assistants),
             display: Display(o["display"] as? [String: Any]), email: EmailFacts.decode(o["email"]),
-            landing: (o["landing"] as? String).flatMap(Landing.init(rawValue:)), capabilities: o["capabilities"] as? [String])
+            landing: (o["landing"] as? String).flatMap(Landing.init(rawValue:)), capabilities: o["capabilities"] as? [String],
+            runner: RunnerFacts.decode(assistants), intentCounter: OwnerActivity.count(o["intent_counter"]),
+            runnerAdvertised: OwnerActivity.count(assistants["runner_api"]) == 1 ? true : nil,
+            terminalRunner: RunnerFacts.inTerminal(assistants) ? true : nil)
     }
 
     /// What the rules need of it.
@@ -186,6 +199,8 @@ public struct Discovered: Codable, Equatable, Sendable {
     public var supervisor: Bool?
     public var display: Display
     public var email: EmailFacts?
+    public var runner: RunnerFacts? = nil
+    var runnerAdvertised: Bool? = nil
 
     public static func decode(_ data: Data) -> Discovered? {
         guard let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], Tri.bool(o["ok"]) == true,
@@ -198,8 +213,11 @@ public struct Discovered: Codable, Equatable, Sendable {
                           phoneSwitchSaved: Tri.bool(o["phone_switch_saved"]), keepAwake: Tri.bool(o["keep_awake"]),
                           telegramPairOperation: receipt == "not_known" ? nil : receipt,
                           telegramPairOperationKnown: o.keys.contains("telegram_pair_operation") && receipt != "not_known",
-                          registry: Tri.bool(assistants["registry"]), supervisor: Tri.bool(assistants["supervisor"]),
-                          display: Display(o["display"] as? [String: Any]), email: EmailFacts.decode(o["email"]))
+                          registry: Tri.bool(assistants["registry"]), supervisor: RunnerFacts.supervisor(assistants),
+                          display: Display(o["display"] as? [String: Any]), email: EmailFacts.decode(o["email"]),
+                          runner: assistants["runner_api"] != nil && JSONShape.hostObject(data) != nil
+                              ? RunnerFacts.decode(assistants) : nil,
+                          runnerAdvertised: OwnerActivity.count(assistants["runner_api"]) == 1 ? true : nil)
     }
 
     public var facts: Facts {
@@ -302,7 +320,8 @@ public struct OwnerUpdates: Codable, Equatable, Sendable {
             guard let item = raw as? [String: Any], let id = OwnerUpdates.bounded(item["id"]) else { return nil }
             let steps = (item["steps"] as? [Any] ?? []).map(Step.init)
             var wait = (item["waiting_for"] as? String).flatMap(Wait.init(rawValue:))
-            if wait == .free && !steps.contains(where: { $0.state == .waiting }) { wait = nil }
+            // A ready update (accepted) may still wait for the other assistants.
+            if wait == .free && !steps.contains(where: { $0.state == .waiting || $0.state == .accepted }) { wait = nil }
             let aliases = (item["aliases"] as? [Any])?.compactMap { OwnerUpdates.bounded($0) }
             return Self(id: id, aliases: aliases, steps: steps, outcome: Outcome.parse(item["outcome"]), waitingFor: wait,
                         origin: (item["origin"] as? String).flatMap(Origin.init(rawValue:)),

@@ -33,6 +33,7 @@ final class AppModelTests: XCTestCase {
     final class Checks: @unchecked Sendable {
         private let lock = NSLock()
         private var values: (Bool?, Bool?, Bool?) = (false, false, false)
+        private var foundOthers = false
         private var looks = 0
         private var stalled = false
         func set(label: Bool?, starter: Bool?, briglia: Bool?) { lock.lock(); values = (label, starter, briglia); lock.unlock() }
@@ -47,6 +48,11 @@ final class AppModelTests: XCTestCase {
             lock.lock(); defer { lock.unlock() }; looks += 1; return values
         }
         var count: Int { lock.lock(); defer { lock.unlock() }; return looks }
+        /// Another assistant than the first one runs.
+        var others: Bool {
+            get { lock.lock(); defer { lock.unlock() }; looks += 1; return foundOthers }
+            set { lock.lock(); foundOthers = newValue; lock.unlock() }
+        }
     }
 
     func model(_ o: Outside, setupDone: Bool = true, file given: URL? = nil) -> AppModel {
@@ -66,7 +72,8 @@ final class AppModelTests: XCTestCase {
                 o.background = .notRegistered
                 if o.holdUnregister { o.unregisterHeld.append(done) } else { done(true) }
             },
-            leaveChecks: { let c = o.checks; return LeaveChecks(labelLoaded: { c.read().0 }, starterRunning: { c.read().1 }, brigliaRunning: { c.read().2 }) }(),
+            leaveChecks: { let c = o.checks; return LeaveChecks(labelLoaded: { c.read().0 }, starterRunning: { c.read().1 }, brigliaRunning: { c.read().2 },
+                                                                   othersRunning: { c.others }) }(),
             quit: { o.quits += 1 },
             heldByBriglia: { _ in o.heldByBriglia },
             power: { o.power.append($0) },
@@ -244,6 +251,38 @@ final class AppModelTests: XCTestCase {
         refused.outcome = .init(id: "other", kind: "move", view: "busy_ask", at: Int(Date().timeIntervalSince1970))
         m.take(refused)
         guard case .done = m.setup else { return XCTFail() }
+    }
+
+    /// Beside `daemon --all` or another program that runs them, nothing can be moved from here: setup's last page says what the window says.
+    func testSetupBesideOtherAssistantsEndsWithTheWordsOfTheMainWindow() {
+        for supervisor in [true, false] {
+            let m = model(Outside(), setupDone: false)
+            m.settings.providers.status = ProviderStatus.parse(ProvidersTests.status(rows: true, active: "openrouter"))
+            let s = Screenshots.snap(view: "supervised", owner: Screenshots.owner(kind: "supervised", supervisor: supervisor), desired: "stopped")
+            m.take(s)
+            m.setup = .email(.init())
+            m.setup(.emailSkip)
+            guard case .done(let d) = m.setup else { return XCTFail("setup did not reach its last screen: \(m.setup)") }
+            for lang in Lang.allCases {
+                let window = WindowModel.face(WindowInput(snapshot: s), lang: lang)
+                XCTAssertEqual(window.row, "1")
+                XCTAssertEqual(d.runsOutside(L(lang, name: window.name)), window.title + ". " + window.line)
+            }
+        }
+        XCTAssertNil(SetupScreen.Done(state: "on", keepAwake: nil, laptop: false).runsOutside(L(.en, name: "Bree")))
+    }
+
+    func testAMoveBesideAnotherProgramsAssistantsSaysWhatHelps() {
+        let o = Outside()
+        let m = model(o, setupDone: false)
+        m.take(terminalOwner())
+        m.setup = .move(busy: false, problem: nil)
+        o.answer = { r in
+            if case .beginMove = r { return .some(HostReply(code: "refused", refusal: "supervised")) }
+            return .some(HostReply(code: "ok"))
+        }
+        m.setup(.moveNow)
+        XCTAssertEqual(m.setup, .move(busy: false, problem: "supervised"))
     }
 
     // MARK: 11 — an AgentMail edit that was left saves nothing and keeps nothing
@@ -778,6 +817,82 @@ final class AppModelTests: XCTestCase {
     }
     func isStop(_ r: HostRequest) -> Bool { if case .stop = r { return true } else { return false } }
 
+    /// The background part is turned off in System Settings and the first assistant ends with it. The app looks for the rest.
+    func testWithoutTheBackgroundPartTheAppSaysThatTheOthersMayGoOn() {
+        let o = Outside()
+        o.background = .requiresApproval
+        let m = model(o)
+        addTeardownBlock { try? FileManager.default.removeItem(at: m.supportFolder) }
+        let short = "It is turned off in System Settings."
+        m.lang = .en
+        o.checks.others = true
+        m.poll()
+        settle(m) { false }
+        XCTAssertEqual(o.checks.count, 0, "nothing is set up: there is nothing to look for")
+        XCTAssertEqual(m.face.line, short)
+        XCTAssertTrue(JSONFile.write(Adoption(executable: "/test/briglia", dataRoot: "/test/data"), to: m.installPaths.adoption))
+        m.poll()
+        settle(m) { m.face.line == short }
+        XCTAssertEqual(m.face.line, short + " Your other assistants may keep running until you restart this Mac.")
+        // After the restart nothing runs any more, and it is not said again.
+        o.checks.others = false
+        m.poll()
+        settle(m) { m.face.line != short }
+        XCTAssertEqual(m.face.line, short)
+        // Allowed again and turned off once more: what was found before does not count for a moment.
+        o.checks.others = true
+        m.poll()
+        settle(m) { m.face.line == short }
+        o.background = .enabled
+        m.poll()
+        o.checks.others = false
+        o.background = .requiresApproval
+        m.poll()
+        XCTAssertEqual(m.face.line, short)
+    }
+
+    func testWithOneAssistantOthersAreNeverMentionedWhileItIsStillEnding() {
+        let o = Outside()
+        let m = model(o)
+        addTeardownBlock { try? FileManager.default.removeItem(at: m.supportFolder) }
+        m.lang = .en
+        XCTAssertTrue(JSONFile.write(Adoption(executable: "/test/briglia", dataRoot: "/test/data"), to: m.installPaths.adoption))
+        o.checks.set(label: true, starter: true, briglia: true)
+        o.background = .requiresApproval
+        // A later look starts only once the result of the one before was taken in.
+        settle(m) {
+            m.poll()
+            XCTAssertEqual(m.face.line, "It is turned off in System Settings.")
+            return o.checks.count < 3
+        }
+        XCTAssertGreaterThanOrEqual(o.checks.count, 3)
+    }
+
+    func testALeaveRemembersThatItIsAboutSeveralAssistants() throws {
+        let o = Outside()
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-appmodel-\(UUID().uuidString).json")
+        let m = model(o, file: file)
+        m.lang = .en
+        var shown = off
+        shown.extras = .init(state: .down, ownedSupervisor: false,
+                             rows: [.init(profile: "work", generation: "00000000-0000-0000-0000-000000000002", enabled: true, state: "off", canRetry: false)],
+                             revision: nil)
+        m.take(shown)
+        XCTAssertTrue(m.settings.others)
+        m.settings(.stopUsingApp)
+        XCTAssertTrue(try XCTUnwrap(m.question).text.hasPrefix("Your assistants will be turned off"))
+        m.answer(.stopUsingApp)
+        XCTAssertEqual(leaveFile(m, file)?.others, true)
+        // The starter is gone at the end: only the record can still tell.
+        m.take(fresh(m, off))
+        wait(m) { m.leave?.phase == .done }
+        XCTAssertEqual(m.face.line, "Your assistants are off and won't start when you log in.")
+        XCTAssertTrue(m.settings.others)
+        // A record from an earlier version does not say, and is read as before.
+        let old = Data(#"{"phase":"done","started":0,"phaseAt":0,"executable":"/x"}"#.utf8)
+        XCTAssertFalse(try JSONDecoder().decode(LeaveRecord.self, from: old).others)
+    }
+
     func testFromOffTheLeaveIsRecordedUnregistersVerifiesAndShowsTheResult() {
         let o = Outside()
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-appmodel-\(UUID().uuidString).json")
@@ -799,7 +914,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(leaveFile(m, file)?.phase, .done, "every phase is saved")
         XCTAssertEqual(leaveFile(m, file)?.executable, "/Users/matteo/.local/bin/briglia")
         XCTAssertEqual(m.question?.action, .leaveQuit)
-        XCTAssertTrue(m.question?.text.contains("`/Users/matteo/.local/bin/briglia daemon`") == true)
+        XCTAssertEqual(m.question?.commands.map(\.line), ["/Users/matteo/.local/bin/briglia daemon", "/Users/matteo/.local/bin/briglia"])
         XCTAssertEqual(m.face.row, "22")
         XCTAssertEqual(o.registered, 0, "nothing registers again by itself")
         // Quit: the app is to be set up again from adoption (saved first), and then the record goes.
@@ -1445,6 +1560,126 @@ final class AppModelTests: XCTestCase {
                                                                                  environment: { _ in nil }, me: 501)))
         // The starter: by its program alone.
         XCTAssertEqual(LeaveRules.running("/A.app/BrigliaHost", marker: nil, in: table([(10, .uid(501), "/A.app/BrigliaHost", nil)])), true)
+    }
+
+    /// A browser that updated itself while it is open has no path any more. It must not keep anybody from leaving; a
+    /// Briglia whose own file an update replaced must not be told as gone.
+    func testAProgramWhoseFileIsGoneIsToldApartByItsMarkAndItsName() {
+        func look(_ program: String, _ marker: String?, path: String? = nil, _ command: Proc.Command, _ env: [String: String]?) -> Bool? {
+            LeaveRules.running(program, marker: marker, in: LeaveProcessTable(pids: { [10] }, owner: { _ in .uid(501) }, executable: { _ in path },
+                                                                              command: { _ in command }, environment: { _ in env }, me: 501))
+        }
+        let b = "/x/briglia", mark = "BRIGLIA_HOST", host = "/A.app/Contents/MacOS/BrigliaHost"
+        // Ended, and not yet cleaned up by the one that started it.
+        XCTAssertEqual(look(b, mark, .gone, nil), false)
+        XCTAssertEqual(look(host, nil, .gone, nil), false)
+        // Somebody else's: with another name, or without the mark.
+        XCTAssertEqual(look(b, mark, .name("Browser"), ["HOME": "/h"]), false)
+        XCTAssertEqual(look(b, mark, .name("Browser"), nil), false)
+        XCTAssertEqual(look(b, mark, .name("node"), [mark: "mac-app/1"]), false, "started by Briglia, and updated since")
+        XCTAssertEqual(look(b, mark, .name("briglia"), ["HOME": "/h"]), false, "opened in Terminal")
+        XCTAssertEqual(look(host, nil, .name("Browser"), ["HOME": "/h"]), false)
+        // Ours, or nothing that tells.
+        XCTAssertNil(look(b, mark, .name("briglia"), [mark: "mac-app/1"]))
+        XCTAssertNil(look(b, mark, .cannotTell, [mark: "mac-app/1"]))
+        XCTAssertNil(look(b, mark, .name("briglia"), nil))
+        XCTAssertNil(look(b, mark, .cannotTell, nil))
+        XCTAssertNil(look(host, nil, .name("BrigliaHost"), ["HOME": "/h"]))
+        // An update moves the old file aside first: the path is another one, the name is not.
+        XCTAssertNil(look(b, mark, path: "/x/.briglia-upgrade-old-bin", .name("briglia"), [mark: "mac-app/1"]))
+        XCTAssertEqual(look(b, mark, path: "/x/.briglia-upgrade-old-bin", .name("briglia"), ["HOME": "/h"]), false)
+        XCTAssertEqual(look(b, mark, path: "/y/briglia", .name("briglia"), [mark: "mac-app/1"]), false, "another installation")
+        XCTAssertEqual(look(b, mark, path: "/usr/bin/tool", .name("tool"), [mark: "mac-app/1"]), false, "started by Briglia")
+    }
+
+    func testRealProgramsWhoseFileIsGoneAreToldApart() throws {
+        let made = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-leave-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: made, withIntermediateDirectories: true)
+        // The kernel's own form of the path (/private/var, not /var).
+        let folder = URL(fileURLWithPath: try XCTUnwrap(realpath(made.path, nil).map { p -> String in defer { free(p) }; return String(cString: p) }))
+        var started: [Process] = []
+        defer {
+            for p in started where p.isRunning { p.terminate(); p.waitUntilExit() }
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let standIn = Bundle(for: AppModelTests.self).bundleURL.deletingLastPathComponent().appendingPathComponent("ProcStandIn")
+        let mark = "LEAVE_TEST_MARK"
+        func file(_ name: String) throws -> URL {
+            let copy = folder.appendingPathComponent(name)
+            try FileManager.default.copyItem(at: standIn, to: copy)
+            return copy
+        }
+        func start(_ program: URL, marked: Bool = false) throws -> Int32 {
+            let p = Process()
+            p.executableURL = program
+            p.arguments = ["sleep", "60"]
+            p.environment = marked ? [mark: "1"] : ["HOME": folder.path]
+            try p.run()
+            started.append(p)
+            return p.processIdentifier
+        }
+        /// The kernel's table, but only this one process of the test's own.
+        func look(_ pid: Int32, _ program: URL, _ marker: String?) -> Bool? {
+            var table = LeaveProcessTable.real
+            table.pids = { [pid] }
+            return LeaveRules.running(program.path, marker: marker, in: table)
+        }
+        let ours = try file("own-program-with-a-long-name"), other = try file("other-program")
+        let link = folder.appendingPathComponent("a-link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: ours)
+        let marked = try start(ours, marked: true), plain = try start(ours), linked = try start(link, marked: true)
+        let foreign = try start(other), tool = try start(other, marked: true)
+        XCTAssertEqual(look(marked, ours, mark), true)
+        XCTAssertEqual(look(plain, ours, mark), false)
+        XCTAssertEqual(look(linked, ours, mark), true)
+        XCTAssertEqual(look(foreign, ours, mark), false)
+
+        // Moved aside, then deleted, as an update does.
+        let aside = folder.appendingPathComponent(".old")
+        try FileManager.default.moveItem(at: ours, to: aside)
+        XCTAssertNil(look(marked, ours, mark))
+        try FileManager.default.removeItem(at: aside)
+        try FileManager.default.removeItem(at: other)
+        for pid in [marked, plain, linked, foreign, tool] { XCTAssertNil(Proc.executable(of: pid), "the case this test is about") }
+        XCTAssertNil(look(marked, ours, mark))
+        XCTAssertNil(look(linked, ours, mark), "started through a link")
+        XCTAssertNil(look(plain, ours, nil), "by its name, which the kernel cuts short")
+        XCTAssertEqual(look(plain, ours, mark), false)
+        XCTAssertEqual(look(foreign, ours, mark), false)
+        XCTAssertEqual(look(foreign, ours, nil), false)
+        XCTAssertEqual(look(tool, ours, mark), false, "started by Briglia")
+
+        // Ended, and left for the test to clean up.
+        let short = try file("short-program")
+        var pid: pid_t = 0
+        var arguments: [UnsafeMutablePointer<CChar>?] = [strdup(short.path), strdup("sleep"), strdup("0"), nil]
+        defer { arguments.forEach { free($0) } }
+        XCTAssertEqual(posix_spawn(&pid, short.path, nil, nil, &arguments, nil), 0)
+        defer { var status: Int32 = 0; waitpid(pid, &status, 0) }
+        let deadline = Date().addingTimeInterval(20)
+        while Proc.command(of: pid) != .gone, Date() < deadline { usleep(20_000) }
+        XCTAssertEqual(Proc.owner(of: pid), .uid(getuid()), "still in the table")
+        XCTAssertEqual(look(pid, short, mark), false)
+        XCTAssertEqual(look(pid, short, nil), false)
+    }
+
+    func testOnlyAnotherAssistantCountsAsOneOfTheOthers() {
+        let b = "/x/briglia", theirs = ["BRIGLIA_SUPERVISED": "1"]
+        func found(_ env: [String: String]?, _ arguments: [String]?, owner: Proc.Owner = .uid(501), path: String? = nil) -> Bool {
+            LeaveRules.othersRunning(b, in: LeaveProcessTable(pids: { [10] }, owner: { _ in owner }, executable: { _ in path ?? b },
+                                                             environment: { _ in env }, arguments: { _ in arguments }, me: 501))
+        }
+        XCTAssertTrue(found(theirs, [b, "--profile", "work", "daemon"]))
+        XCTAssertTrue(found(["BRIGLIA_SUPERVISED": "1", "BRIGLIA_PROFILE": "work"], [b, "daemon"]), "after a restart of its own")
+        // The first one, whoever started it, and the runner, which is no assistant.
+        XCTAssertFalse(found(["BRIGLIA_HOST": "mac-app/1"], [b, "daemon"]))
+        XCTAssertFalse(found(theirs, [b, "--profile", "default", "daemon"]))
+        XCTAssertFalse(found(["HOME": "/h"], [b, "daemon", "--all"]))
+        // In a Terminal window of its own, of another user, another program, or not to be read.
+        XCTAssertFalse(found(["HOME": "/h"], [b, "--profile", "work", "daemon"]))
+        XCTAssertFalse(found(theirs, [b, "--profile", "work", "daemon"], owner: .uid(502)))
+        XCTAssertFalse(found(theirs, [b, "--profile", "work", "daemon"], path: "/y/briglia"))
+        XCTAssertFalse(found(nil, nil))
     }
 
     func testTheResultSheetQuotesThePathForTerminal() {

@@ -111,7 +111,8 @@ if let problem = MainActor.assumeIsolated({ LabScript.argumentsProblem() }) {
 #endif
 
 // A lab or tester build does not start when its root, or the support folder in it, is a symbolic link.
-if let problem = Flavor.rootProblem() {
+// The VM build starts only inside a virtual Mac.
+if let problem = Flavor.startProblem() {
     FileHandle.standardError.write(Data("not starting: \(problem)\n".utf8))
     exit(78)
 }

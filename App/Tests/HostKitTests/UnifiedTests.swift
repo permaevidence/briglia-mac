@@ -45,7 +45,7 @@ final class UnifiedWireTests: XCTestCase {
             let item = try XCTUnwrap(status(["schema": 1, "active": intent(state)]).updates?.active)
             XCTAssertEqual(item.steps.first?.state.rawValue, state == "future" ? "unknown" : state)
             XCTAssertEqual(item.steps.first?.stepGen, 3)
-            XCTAssertEqual(item.waitingFor, state == "waiting" ? .free : nil)
+            XCTAssertEqual(item.waitingFor, ["waiting", "accepted"].contains(state) ? .free : nil)
             XCTAssertEqual(item.canCancel, index < 4)
             XCTAssertEqual(item.origin, .telegram)
             XCTAssertEqual(item.created, 23)

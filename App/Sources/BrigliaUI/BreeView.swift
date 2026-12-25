@@ -1,21 +1,24 @@
 import AppKit
+import HostKit
 import QuartzCore
 import SwiftUI
 
 /// The live tile and the offscreen still/frame share their geometry.
 struct BreeTile: View {
     static let defaultSide: CGFloat = 128
-    @MainActor private static var sources: [Bool: (folder: URL, source: BreeSource)] = [:]
+    // By the name of the still picture, which says both the character and the appearance.
+    @MainActor private static var sources: [String: (folder: URL, source: BreeSource)] = [:]
 
     @MainActor
-    static func sharedSource(dark: Bool) -> BreeSource? {
+    static func sharedSource(dark: Bool, character: AssistantCharacter = .bree) -> BreeSource? {
         guard let folder = Resources.folder else { return nil }
-        if let hit = sources[dark], hit.folder == folder { return hit.source }
-        let source = BreeSource(folder: folder, dark: dark, fallback: {
-            Resources.image(dark ? "bree-still-dark" : "bree-still")?
+        let still = character.resource(.still, dark: dark)
+        if let hit = sources[still], hit.folder == folder { return hit.source }
+        let source = BreeSource(folder: folder, character: character, dark: dark, fallback: {
+            Resources.image((still as NSString).deletingPathExtension)?
                 .cgImage(forProposedRect: nil, context: nil, hints: nil)
         })
-        sources[dark] = (folder, source)
+        sources[still] = (folder, source)
         return source
     }
 
@@ -23,14 +26,22 @@ struct BreeTile: View {
     var side: CGFloat
     var model: AppModel?
     var image: CGImage?
-    var source: @MainActor (Bool) -> BreeSource? = { BreeTile.sharedSource(dark: $0) }
+    var character = AssistantCharacter.bree
+    var source: (@MainActor (Bool) -> BreeSource?)?
+
+    private var pictures: @MainActor (Bool) -> BreeSource? {
+        if let source { return source }
+        let character = character
+        return { BreeTile.sharedSource(dark: $0, character: character) }
+    }
 
     var body: some View {
         let dark = colorScheme == .dark
         Group {
             if let model {
-                BreePlayback(model: model, dark: dark, source: source)
-            } else if let image = image ?? source(dark)?.still {
+                // Another character is another view, with its own clips and clock.
+                BreePlayback(model: model, character: character, dark: dark, source: pictures).id(character)
+            } else if let image = image ?? pictures(dark)?.still {
                 Image(decorative: image, scale: 2).resizable().interpolation(.high)
             }
         }
@@ -41,34 +52,115 @@ struct BreeTile: View {
 
 private struct BreePlayback: NSViewRepresentable {
     @ObservedObject var model: AppModel
+    let character: AssistantCharacter
     let dark: Bool
     let source: @MainActor (Bool) -> BreeSource?
 
-    func makeNSView(context: Context) -> PlaybackView { PlaybackView(dark: dark, source: source) }
+    func makeNSView(context: Context) -> PlaybackView {
+        // The single-assistant window already shows its state in words.
+        PlaybackView(dark: dark, character: character, marksFallback: false, source: source)
+    }
 
     func updateNSView(_ view: PlaybackView, context: Context) {
-        view.model = model
+        view.observation = { [weak model] in model?.breeObservation(unoccluded: true) ?? .unavailable }
         view.select(dark: dark)
         view.refresh()
     }
 
     static func dismantleNSView(_ view: PlaybackView, coordinator: ()) {
-        view.model = nil
+        view.observation = nil
+        view.reset()
+    }
+}
+
+/// Supply the computer-scoped profile ID and generation as a stable ID.
+/// A replacement assistant or changed character gets a fresh native view,
+/// including a new counter baseline, clock and pair of resting images.
+struct CharacterTile<ID: Hashable>: View {
+    let id: ID
+    let character: AssistantCharacter
+    let side: CGFloat
+    let observation: BreeObservation
+    let observedAt: Double?
+    @Environment(\.colorScheme) private var colorScheme
+
+    private struct Key: Hashable {
+        let id: ID
+        let character: AssistantCharacter
+    }
+
+    var body: some View {
+        Group {
+            if character == .unknown {
+                Image(systemName: "pawprint.circle.fill").resizable().foregroundStyle(Theme.soft).padding(side / 5)
+            } else {
+                CharacterPlayback(character: character, dark: colorScheme == .dark,
+                                  observation: observation, observedAt: observedAt)
+            }
+        }
+        .id(Key(id: id, character: character))
+        .frame(width: side, height: side)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct CharacterPlayback: NSViewRepresentable {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let character: AssistantCharacter
+    let dark: Bool
+    let observation: BreeObservation
+    let observedAt: Double?
+
+    func makeNSView(context: Context) -> PlaybackView {
+        PlaybackView(character: character, dark: dark, folder: Resources.folder)
+    }
+
+    func updateNSView(_ view: PlaybackView, context: Context) {
+        view.reduceMotion = reduceMotion
+        view.observation = {
+            observation.shown(observedAt: observedAt, now: Driver.monotonicSeconds())
+        }
+        view.select(dark: dark)
+        view.refresh()
+    }
+
+    static func dismantleNSView(_ view: PlaybackView, coordinator: ()) {
+        view.observation = nil
         view.reset()
     }
 }
 
 final class PlaybackView: NSView {
-    weak var model: AppModel?
+    var reduceMotion = false
+    var observation: (@MainActor () -> BreeObservation)?
+    private let character: AssistantCharacter
+    private let marksFallback: Bool
     private let source: @MainActor (Bool) -> BreeSource?
     private var dark: Bool
     private var displayed: BreeFrames.Pair?
     private var resting: BreeFrames.Pair?
-    private(set) var motion = BreeMotion()
+    private(set) var motion: BreeMotion
     private var frames: BreeFrames?
     private(set) var link: CADisplayLink?
+    private var workingMark: CALayer?
+    var showsWorkingMark: Bool { workingMark != nil }
 
-    init(dark: Bool, source: @escaping @MainActor (Bool) -> BreeSource?) {
+    convenience init(character: AssistantCharacter, dark: Bool, folder: URL?) {
+        var sources: [Bool: BreeSource] = [:]
+        self.init(dark: dark, character: character) { appearance in
+            guard let folder else { return nil }
+            if let source = sources[appearance] { return source }
+            let source = BreeSource(folder: folder, character: character, dark: appearance, mode: .group)
+            sources[appearance] = source
+            return source
+        }
+    }
+
+    init(dark: Bool, character: AssistantCharacter = .bree, marksFallback: Bool = true,
+         source: @escaping @MainActor (Bool) -> BreeSource?) {
+        self.character = character
+        self.marksFallback = marksFallback
+        motion = BreeMotion(counts: character.counts)
         self.dark = dark
         self.source = source
         super.init(frame: .zero)
@@ -118,15 +210,21 @@ final class PlaybackView: NSView {
     }
 
     func refresh() {
-        guard visible, let model else { reset(); return }
-        refresh(model.breeObservation(unoccluded: true), reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        guard visible, let observation else { reset(); return }
+        refresh(observation(), reduceMotion: reduceMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
     }
 
     func refresh(_ observation: BreeObservation, reduceMotion: Bool,
                  makeFrames: (BreeSource) -> BreeFrames = { $0.playback() }) {
         motion.observe(observation, reduceMotion: reduceMotion)
-        guard motion.needsTick else { stop(); return }
-        guard link == nil, let source = source(dark) else { return }
+        guard motion.needsTick else { stop(markWorking: observation.working); return }
+        guard link == nil else { return }
+        guard let source = source(dark), source.character == character, source.hasClips else {
+            motion.playbackFailed()
+            stop(markWorking: observation.working)
+            return
+        }
+        markWorking(false)
         frames = makeFrames(source)
         let clock = displayLink(target: self, selector: #selector(tick(_:)))
         // Request enough refreshes for the fastest part, up to the display
@@ -141,8 +239,9 @@ final class PlaybackView: NSView {
     }
 
     @objc private func tick(_ clock: CADisplayLink) {
-        guard visible, let model else { reset(); return }
-        present(at: clock.targetTimestamp) { model.breeObservation(unoccluded: true) }
+        guard clock === link else { return }
+        guard visible, let observation else { reset(); return }
+        present(at: clock.targetTimestamp) { observation() }
     }
 
     func present(at time: Double, recheck: @escaping () -> BreeObservation) {
@@ -156,7 +255,7 @@ final class PlaybackView: NSView {
             show(pair)
         } catch {
             proposed.playbackFailed()
-            stop()
+            stop(markWorking: recheck().working)
         }
         motion = proposed
     }
@@ -178,15 +277,36 @@ final class PlaybackView: NSView {
     }
 
     func reset() {
-        motion = BreeMotion()
+        motion.resetPlayback()
         stop()
     }
 
-    private func stop() {
+    private func stop(markWorking working: Bool = false) {
+        markWorking(working)
         guard let link else { return }
         link.invalidate()
         self.link = nil
         frames = nil
         show(nil)
+    }
+
+    // Keep work visible without a running display link or animated spinner.
+    private func markWorking(_ working: Bool) {
+        guard marksFallback, working != showsWorkingMark else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        if working {
+            let dot = CALayer()
+            dot.backgroundColor = NSColor.controlAccentColor.cgColor
+            dot.cornerRadius = 4
+            dot.frame = CGRect(x: bounds.maxX - 10, y: 2, width: 8, height: 8)
+            dot.autoresizingMask = [.layerMinXMargin]
+            layer?.addSublayer(dot)
+            workingMark = dot
+        } else {
+            workingMark?.removeFromSuperlayer()
+            workingMark = nil
+        }
     }
 }

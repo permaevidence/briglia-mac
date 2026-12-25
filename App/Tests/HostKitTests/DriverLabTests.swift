@@ -162,6 +162,16 @@ final class DriverLabTests: LabCase {
         XCTAssertEqual(Proc.state(of: child), .gone, "SIGTERM was ignored; the group was killed after the limit")
     }
 
+    func testTheWindowLearnsThatASilentBrigliaHadBeenRunning() {
+        lab.temper(["telegram_bot": "@b"])
+        lab.adopt()
+        _ = IntentFile.write(lab.data, desired: .running, operation: "earlier", expectedCounter: nil, now: 1)
+        var held = LaunchRecord(nonce: "nonce-held", phase: .ended, intentCounter: lab.intent.value!.counter, swept: true, hold: .notReady)
+        held.answered = true
+        JSONFile.write(held, to: lab.config.paths.launch)
+        XCTAssertEqual(lab.until("the hold") { $0.viewDetail == "not_ready" }.launch?.answered, true)
+    }
+
     func testASuspendedChildOfADeadStarterNeverRuns() {
         lab.temper(["telegram_bot": "@b"])
         lab.adopt()

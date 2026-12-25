@@ -75,6 +75,8 @@ public enum ProviderEvent: Equatable, Sendable {
     case restart, openFullSettings
     /// Sign in with ChatGPT (plan §21.5.2) and the optional OpenRouter key after it (§21.5.2a).
     case signIn, cancelSignIn, signInLate, signInPaste(String), sendPaste, startAgain
+    case savedAccount(ChatGPTAccount), differentAccount(ChatGPTAccount), recoverAccount(ChatGPTAccount)
+    case confirmAccountSwitch(ChatGPTAccount)
     case addVoiceKey, skipVoiceKey
     /// A sign-in child left by an earlier run of the app: cancelled, if it can be told to be that child.
     case cancelEarlierSignIn
@@ -101,6 +103,14 @@ public struct ProvidersPane: Equatable, Sendable {
         return !sheet.saved || (sheet.needsSetupReadBack && sheet.canRetryReadBack)
     }
     var needsProviderCheck: Bool { stale || open || status?.canSave != true }
+    var signInAssistant: String?
+    var signInBlocked: Bool { needsProviderCheck || readFailed }
+    func restartChoice(wanted: Int?) -> SignIn.BrowserStart? {
+        guard let wanted, wanted != 0, let sheet, sheet.page == .chatgpt,
+              sheet.signIn.attempt == wanted, sheet.signIn.phase == nil, sheet.signIn.proposal == nil,
+              !signInBlocked, sheet.signIn.start.matches(status?.chatgptAccount, assistant: signInAssistant) else { return nil }
+        return sheet.signIn.start
+    }
     var setupSignInRetry: ProviderEvent? {
         if sheet?.signIn.stoppingUnrecordedChild == true { return nil }
         return needsProviderCheck || sheet?.status == "earlier_sign_in" ? .refresh : .signIn
@@ -163,6 +173,8 @@ struct ProviderSheetView: View {
     var canRestart: Bool = false
     var setupStep: SetupScreen.ProviderStep? = nil
     var signInRetry: ProviderEvent? = .signIn
+    var signInAssistant: String? = nil
+    var signInBlocked = false
     var lang: Lang
     var name: String
     var send: (ProviderEvent) -> Void
@@ -432,21 +444,74 @@ struct ProviderSheetView: View {
         return f.string(from: Date(timeIntervalSince1970: TimeInterval(seconds)))
     }
 
+    private var canSwitchAccount: Bool {
+        !signInBlocked && status?.chatgptAccount?.canSwitch(for: signInAssistant) == true
+    }
+
+    private func differentAccount(_ action: ProviderEvent) -> some View {
+        Button(l("Use a different account", "Usa un altro account")) { send(action) }
+            .buttonStyle(LinkStyle()).disabled(sheet.busy || !canSwitchAccount)
+    }
+
+    @ViewBuilder private func confirmSwitch(_ proposal: ChatGPTAccount) -> some View {
+        let current = canSwitchAccount && proposal == status?.chatgptAccount
+        Text(l("Switch the ChatGPT account for these assistants?", "Cambiare l'account ChatGPT per questi assistenti?"))
+            .font(Theme.body(13, weight: .semibold)).foregroundStyle(Theme.ink).padding(.top, 12)
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(proposal.names.indices, id: \.self) { index in
+                Text(verbatim: "• " + proposal.names[index]).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .font(Theme.body(12.5)).foregroundStyle(Theme.ink).padding(.top, 8)
+        Text(l("New work uses the new account. Each assistant keeps its own model and thinking effort.",
+               "I nuovi lavori useranno il nuovo account. Ogni assistente mantiene il proprio modello e il proprio impegno di ragionamento."))
+            .font(Theme.body(12.5)).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true).padding(.top, 10)
+        if !current { accountChanged }
+        HStack {
+            Button(l("Cancel", "Annulla")) { send(.cancelSignIn) }.buttonStyle(Pill(filled: false)).keyboardShortcut(.cancelAction)
+            Spacer()
+            Button(l("Switch account", "Cambia account")) { send(.confirmAccountSwitch(proposal)) }
+                .buttonStyle(Pill()).disabled(!current || sheet.busy)
+        }
+        .padding(.top, 14)
+    }
+
+    private var accountChanged: some View {
+        Text(l("The account or assistant list could not be verified. Check again before changing accounts.",
+               "Non è stato possibile verificare l'account o l'elenco degli assistenti. Controlla di nuovo prima di cambiare account."))
+            .font(Theme.body(12)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true).padding(.top, 8)
+    }
+
+    @ViewBuilder private func accountInstruction(_ choice: SignIn.BrowserStart) -> some View {
+        if let sentence = choice.instruction(l) {
+            Text(verbatim: sentence).font(Theme.body(12.5, weight: .semibold)).foregroundStyle(Theme.ink)
+                .fixedSize(horizontal: false, vertical: true).padding(.top, 10)
+        }
+    }
+
     @ViewBuilder private var chatgpt: some View {
         let s = sheet.signIn
+        let account = status?.chatgptAccount
         Text("ChatGPT").font(Theme.title(19)).foregroundStyle(Theme.ink)
-        if s.phase == "ended" {
+        if let proposal = s.proposal {
+            confirmSwitch(proposal)
+        } else if s.phase == "ended" {
             if let said = SignIn.sentence(state: s.state, outcome: s.outcome, l: l, inSetup: setupStep != nil,
                                           needsProviderCheck: signInRetry == .refresh, childEnding: s.stoppingUnrecordedChild) {
                 Text(said.text.replacingOccurrences(of: "{t}", with: s.expiresAt.map(time) ?? "—"))
                     .font(Theme.body(12.5)).foregroundStyle(said.success ? Theme.ink : Theme.warn).fixedSize(horizontal: false, vertical: true).padding(.top, 12)
                 if s.outcome == "refused", let m = s.message { Text(m).font(Theme.body(11)).foregroundStyle(Theme.soft).padding(.top, 4) }
+                if said.again, signInRetry == .signIn, let account, let action = account.switchEvent {
+                    accountInstruction(SignIn.BrowserStart(account))
+                    differentAccount(action).padding(.top, 6)
+                }
                 HStack {
                     if s.outcome == "saved" { Button(l("Open full settings", "Apri le impostazioni complete")) { send(.openFullSettings) }.buttonStyle(LinkStyle()) }
                     Spacer()
                     if said.again, let signInRetry {
                         Button(signInRetry == .refresh ? l("Check again", "Controlla di nuovo") : l("Sign in again", "Accedi di nuovo")) {
-                            send(signInRetry)
+                            if signInRetry == .signIn, let account { send(.savedAccount(account)) }
+                            else { send(signInRetry) }
                         }.buttonStyle(Pill(filled: false))
                     }
                     Button(l("Done", "Fine")) { send(.close) }.buttonStyle(Pill()).keyboardShortcut(.defaultAction)
@@ -455,9 +520,17 @@ struct ProviderSheetView: View {
             } else {
                 Text(s.message ?? l("Briglia could not start the sign-in.", "Briglia non è riuscito ad avviare l'accesso."))
                     .font(Theme.body(12.5)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true).padding(.top, 12)
-                HStack { Spacer(); Button(l("Done", "Fine")) { send(.close) }.buttonStyle(Pill()).keyboardShortcut(.defaultAction) }.padding(.top, 14)
+                HStack {
+                    if signInRetry == .signIn, let account, account.offersRecovery, let action = account.switchEvent {
+                        differentAccount(action)
+                    }
+                    Spacer()
+                    Button(l("Done", "Fine")) { send(.close) }.buttonStyle(Pill()).keyboardShortcut(.defaultAction)
+                }
+                .padding(.top, 14)
             }
         } else if s.phase == "waiting" || s.phase == "finishing" || s.phase == "cancelling" {
+            if s.phase == "waiting" { accountInstruction(s.start) }
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text(s.phase == "cancelling" ? (s.restarting ? l("Starting again…", "Si ricomincia…") : l("Stopping the sign-in…", "Interruzione dell'accesso…"))
@@ -469,9 +542,16 @@ struct ProviderSheetView: View {
                 Text(l("Open until {t}.", "Aperto fino alle {t}.").replacingOccurrences(of: "{t}", with: time(until))).font(Theme.body(11)).foregroundStyle(Theme.soft).padding(.top, 4)
             }
             if s.late {
+                if canSwitchAccount, s.start.account == account, let advice = s.lateAdvice(l, assistant: signInAssistant) {
+                    Text(advice).font(Theme.body(12)).foregroundStyle(Theme.ink)
+                        .fixedSize(horizontal: false, vertical: true).padding(.top, 10)
+                }
                 if s.owner == .daemon {
-                    Text(l("Browser didn't bring you back? Copy the address it stopped on and paste it here.",
-                           "Il browser non ti ha riportato qui? Copia l'indirizzo su cui si è fermato e incollalo qui."))
+                    Text(s.start.account == nil
+                         ? l("Browser didn't bring you back? Copy the address it stopped on and paste it here.",
+                             "Il browser non ti ha riportato qui? Copia l'indirizzo su cui si è fermato e incollalo qui.")
+                         : l("Browser didn't bring you back? Copy the address of the page it stopped on, after you signed in, and paste it here.",
+                             "Il browser non ti ha riportato qui? Dopo l'accesso, copia l'indirizzo della pagina su cui si è fermato e incollalo qui."))
                         .font(Theme.body(11.5)).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true).padding(.top, 10)
                     HStack {
                         SecureField(l("The address", "L'indirizzo"), text: Binding(get: { s.paste }, set: { send(.signInPaste($0)) }))
@@ -500,17 +580,23 @@ struct ProviderSheetView: View {
             }
             .font(Theme.body(12)).foregroundStyle(Theme.ink).padding(.top, 8)
             Text(l("After you sign in, Briglia uses ChatGPT.", "Dopo l'accesso, Briglia usa ChatGPT.")).font(Theme.body(12, weight: .semibold)).foregroundStyle(Theme.ink).padding(.top, 8)
+            accountInstruction(s.phase == "starting" ? s.start : SignIn.BrowserStart(account))
             HStack {
                 Button(l("Back", "Indietro")) { send(.back) }.buttonStyle(LinkStyle()).disabled(sheet.busy)
                 Spacer()
-                Button(s.phase == "starting" ? l("Starting…", "Avvio…") : l("Sign in with ChatGPT", "Accedi con ChatGPT")) { send(.signIn) }
-                    .buttonStyle(Pill()).disabled(sheet.busy).keyboardShortcut(.defaultAction)
+                if let action = account?.switchEvent, s.phase == nil { differentAccount(action) }
+                Button(s.phase == "starting" ? l("Starting…", "Avvio…") : l("Sign in with ChatGPT", "Accedi con ChatGPT")) {
+                    if let account { send(.savedAccount(account)) } else { send(.signIn) }
+                }.buttonStyle(Pill()).disabled(sheet.busy).keyboardShortcut(.defaultAction)
             }
             .padding(.top, 12)
             Text(l("For personal ChatGPT plans. Some Business workspaces don't allow outside apps; if yours refuses, use another provider.",
                    "Per i piani ChatGPT personali. Alcuni spazi di lavoro Business non ammettono app esterne; se il tuo rifiuta, usa un altro fornitore."))
                 .font(Theme.body(11)).foregroundStyle(Theme.soft).fixedSize(horizontal: false, vertical: true).padding(.top, 10)
-            if sheet.status == "restart_needed" {
+            if sheet.status == "account_changed" || (sheet.status == nil && s.phase == nil && account?.switchEvent != nil && !canSwitchAccount) {
+                accountChanged
+                Button(l("Check again", "Controlla di nuovo")) { send(.refresh) }.buttonStyle(LinkStyle()).padding(.top, 6)
+            } else if sheet.status == "restart_needed" {
                 HStack {
                     Text(l("Restart Briglia to sign in from here.", "Riavvia Briglia per accedere da qui.")).font(Theme.body(11.5)).foregroundStyle(Theme.warn)
                     Button(l("Restart Briglia", "Riavvia Briglia")) { send(.restart) }.buttonStyle(Pill(filled: false, small: true))

@@ -59,7 +59,13 @@ if let i = args.firstIndex(of: "__extra"), args.count > i + 1 {
     }
     while true { sleep(3600) }
 }
-let cliVersion = ProcessInfo.processInfo.environment["BRIGLIA_FAKE_VERSION"] ?? "\(CLIRelease.minimumVersion)-standin"
+/// `version` in fake.json: a running stand-in goes on under the version it started with, as a program does.
+let cliVersion: String = {
+    let env = ProcessInfo.processInfo.environment
+    if let home = env["XDG_DATA_HOME"], let data = try? Data(contentsOf: URL(fileURLWithPath: home + "/briglia/fake.json")),
+       let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let version = o["version"] as? String { return version }
+    return env["BRIGLIA_FAKE_VERSION"] ?? "\(CLIRelease.minimumVersion)-standin"
+}()
 if args.first == "--version" {
     print("briglia \(cliVersion)")
     exit(0)
@@ -111,12 +117,18 @@ func email() -> [String: Any] {
 }
 
 func printJSON(_ object: [String: Any]) {
-    let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
+    var reply = object
+    if args == ["setup-api", "discover"] || args == ["setup-api", "extras-runner"], temper()["runner_facts"] != nil {
+        reply["responder_cdhash"] = UpdateIdentity.cdhash(URL(fileURLWithPath: CommandLine.arguments[0]))
+    }
+    let data = (try? JSONSerialization.data(withJSONObject: reply, options: [.sortedKeys])) ?? Data("{}".utf8)
     FileHandle.standardOutput.write(data + Data("\n".utf8))
 }
 
 if args.first == "setup-api" {
     switch args.dropFirst().first {
+    case "extras-runner":
+        fakeRunner(root, options: temper())
     case "discover":
         if flag("discover_fails") { exit(1) }
         let phones = (temper()["phones"] as? [String])?.count ?? 0
@@ -127,7 +139,7 @@ if args.first == "setup-api" {
                    "phones_paired": tri("phones_paired", phones), "phone_switch_saved": tri("phone_switch_saved", true),
                    "keep_awake": tri("keep_awake", true),
                    "telegram_pair_operation": temper()["telegram_pair_operation"] ?? NSNull(),
-                   "assistants": ["registry": flag("registry"), "supervisor": temper()["supervisor"] ?? false] as [String: Any],
+                   "assistants": temper()["runner_facts"] ?? (["registry": flag("registry"), "supervisor": temper()["supervisor"] ?? false] as [String: Any]),
                    "display": display(), "email": email()])
         exit(0)
     case "probe":
@@ -342,6 +354,18 @@ let signals = [SIGTERM, SIGINT].map { sig -> DispatchSourceSignal in
     return s
 }
 
+// SIGUSR1: the end of an update. The same process goes on as the program that is installed by now.
+signal(SIGUSR1, SIG_IGN)
+let updated = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .global())
+updated.setEventHandler {
+    var none = sigset_t()
+    sigemptyset(&none)
+    pthread_sigmask(SIG_SETMASK, &none, nil)
+    execv(CommandLine.arguments[0], CommandLine.unsafeArgv)
+    leave("start_failed", code: 1)
+}
+updated.resume()
+
 if let crash = temper()["crash_after"] as? NSNumber {
     DispatchQueue.global().asyncAfter(deadline: .now() + crash.doubleValue) { kill(getpid(), SIGKILL) }
 }
@@ -369,7 +393,7 @@ func hostStatus(ref: Any?) -> [String: Any] {
                                      "expires_at": wall() + 600] as [String: Any]] as [String: Any],
             "keep_awake": ["wanted": t["keep_awake"] ?? true, "held": t["keep_awake_held"] ?? (t["keep_awake"] ?? true),
                            "confirmed": t["keep_awake_confirmed"] ?? ((t["keep_awake"] as? Bool ?? true) ? "yes" : "no")] as [String: Any],
-            "assistants": ["registry": flag("registry"), "supervisor": t["supervisor"] ?? false] as [String: Any],
+            "assistants": t["runner_facts"] ?? (["registry": flag("registry"), "supervisor": t["supervisor"] ?? false] as [String: Any]),
             "display": display(), "email": email(), "landing": t["landing"] ?? "available"]
     status["capabilities"] = t["capabilities"]
     if flag("unified_updates") {
@@ -836,7 +860,10 @@ func handle(_ o: [String: Any]) -> [String: Any]? {
     case "host_status":
         // An older Briglia does not know the request and says so.
         if flag("outdated") { return nack("unknown request type \"host_status\"") }
-        return hostStatus(ref: ref)
+        if flag("host_status_silent") { return nil }
+        var status = hostStatus(ref: ref)
+        if o["display_activity_api"] as? Int == 1 { status["display_activity"] = temper()["display_activity"] }
+        return status
     case "host_updates_report", "upgrade_request", "upgrade_cancel", "upgrade_get", "upgrade_authorize", "command":
         guard let verb = o["type"] as? String,
               verb != "command" || o["line"] as? String == "/upgrade check" else { return nack("unknown command") }

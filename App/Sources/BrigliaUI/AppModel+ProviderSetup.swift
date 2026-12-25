@@ -54,7 +54,7 @@ extension AppModel {
 
     func closeSetupProviderWindow() {
         guard let sheet = settings.providers.sheet else { return }
-        if sheet.signIn.attempt != 0 {
+        if sheet.signIn.attempt != 0 || sheet.signIn.proposal != nil {
             abandonSignIn()
             showProviderChoice()
         } else {
@@ -159,7 +159,9 @@ extension AppModel {
              (.chatgpt, .signInLate), (.chatgpt, .signInPaste), (.chatgpt, .sendPaste), (.chatgpt, .openFullSettings),
              (.voiceImages, .addVoiceKey), (_, .restart):
             return false
-        case (.chatgpt, .signIn): return sheet.signIn.phase != nil && sheet.signIn.phase != "ended"
+        case (.chatgpt, .signIn), (.chatgpt, .savedAccount), (.chatgpt, .differentAccount),
+             (.chatgpt, .recoverAccount), (.chatgpt, .confirmAccountSwitch):
+            return sheet.signIn.phase != nil && sheet.signIn.phase != "ended"
         default: return true
         }
     }

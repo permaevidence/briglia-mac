@@ -28,6 +28,8 @@ public enum Theme {
     public static let warn = dynamic(0xB7791F, 0xE0A64A)
     public static let warnBackground = dynamic(0xFBF3E2, 0x2E2618)
     public static let warnLine = dynamic(0xEBD9B4, 0x4A3C22)
+    /// Under white text.
+    public static let danger = dynamic(0xB3261E, 0xC9372C)
     public static let halo = dynamic(0xA6532A, 0xDD8D58, alphaLight: 0.14, alphaDark: 0.18)
     public static let dim = dynamic(0x281E14, 0x000000, alphaLight: 0.28, alphaDark: 0.5)
 
@@ -63,10 +65,13 @@ public enum Resources {
 
 public struct Mascot: View {
     var size: CGFloat
+    var character = AssistantCharacter.bree
     public init(size: CGFloat) { self.size = size }
+    init(size: CGFloat, character: AssistantCharacter) { self.size = size; self.character = character }
+
     public var body: some View {
         Group {
-            if let image = Resources.image("mascot-head") {
+            if let image = Resources.image(character.head) {
                 Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
             } else {
                 Circle().fill(Theme.cream)

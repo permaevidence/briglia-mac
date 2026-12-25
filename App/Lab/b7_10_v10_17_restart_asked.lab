@@ -1,0 +1,11 @@
+# The new window, while the background part of 0.1.5 and the runner of 0.2.86 still go on.
+wait 60 version=1.0.2
+wait 180 line=restart
+wait 20 offers=nothing
+shot restart-asked
+sleep 60
+wait 20 row=1
+wait 20 line=restart
+wait 20 offers=nothing
+shot restart-still-asked
+quit

@@ -110,12 +110,19 @@ public struct AppLeaveRecord: Codable, Equatable, Sendable {
     /// What is left when verification failed: facts such as "label" (still there) or "label?" (could not be told);
     /// words are made when shown, in the language of the moment.
     public var left: [String] = []
+    /// There were several assistants when the user pressed. Once the starter is gone, nothing else says so.
+    public var others: Bool = false
+    /// What they are called, as the window showed them. The list itself is gone while the app is being left.
+    public var names: [String: String] = [:]
+    /// The names of those that were still open in a Terminal window of their own when the rest was off. "?" alone: that
+    /// could not be told.
+    public var open: [String] = []
     public init(phase: Phase, started: Date, phaseAt: Date, executable: String, dataRoot: String? = nil, offAsked: Bool = false,
-                unregisterUnconfirmed: Bool = false, left: [String] = []) {
+                unregisterUnconfirmed: Bool = false, left: [String] = [], others: Bool = false) {
         self.phase = phase; self.started = started; self.phaseAt = phaseAt; self.executable = executable; self.dataRoot = dataRoot
-        self.offAsked = offAsked; self.unregisterUnconfirmed = unregisterUnconfirmed; self.left = left
+        self.offAsked = offAsked; self.unregisterUnconfirmed = unregisterUnconfirmed; self.left = left; self.others = others
     }
-    enum CodingKeys: String, CodingKey { case phase, started, phaseAt, executable, dataRoot, offAsked, unregisterUnconfirmed, left }
+    enum CodingKeys: String, CodingKey { case phase, started, phaseAt, executable, dataRoot, offAsked, unregisterUnconfirmed, left, others, names, open }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         phase = try c.decode(Phase.self, forKey: .phase)
@@ -127,5 +134,8 @@ public struct AppLeaveRecord: Codable, Equatable, Sendable {
         offAsked = try c.decodeIfPresent(Bool.self, forKey: .offAsked) ?? (phase == .stopping)
         unregisterUnconfirmed = try c.decodeIfPresent(Bool.self, forKey: .unregisterUnconfirmed) ?? false
         left = try c.decodeIfPresent([String].self, forKey: .left) ?? []
+        others = try c.decodeIfPresent(Bool.self, forKey: .others) ?? false
+        names = try c.decodeIfPresent([String: String].self, forKey: .names) ?? [:]
+        open = try c.decodeIfPresent([String].self, forKey: .open) ?? []
     }
 }

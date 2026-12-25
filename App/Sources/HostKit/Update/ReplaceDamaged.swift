@@ -19,6 +19,17 @@ public enum PlacementObject: Codable, Equatable, Sendable {
     }
 }
 
+extension UpdateTransaction {
+    /// `replacement` with the number its disk has now (`UpdateStaging.disk`): the damaged copy was in the folder that holds
+    /// `installed`, and it is put aside on that folder's disk.
+    var replaced: PlacementObject? {
+        guard case .directory(_, let inode)? = replacement,
+              let folder = UpdateStaging.openFolder(URL(fileURLWithPath: installed).deletingLastPathComponent().path) else { return replacement }
+        defer { close(folder) }
+        return UpdateStaging.disk(of: folder).map { .directory(device: $0, inode: inode) } ?? replacement
+    }
+}
+
 extension UpdateSwapper {
     /// The installed path is bound by the caller. Never take a staging root from the journal's log path.
     func stagingRoot(_ t: UpdateTransaction) -> Int32? {
@@ -28,7 +39,7 @@ extension UpdateSwapper {
 
     func recoveryDecision(_ t: UpdateTransaction) -> UpdateRecovery {
         let app = URL(fileURLWithPath: t.installed)
-        guard let damaged = t.replacement else {
+        guard let damaged = t.replaced else {
             return UpdateRecovery.decide(t, installed: identity(app), other: otherLook(t))
         }
         guard let here = PlacementObject.at(app) else { return .damaged }
@@ -76,7 +87,7 @@ extension UpdateSwapper {
     /// Only the checked new copy after a rollback, or the exact damaged directory after C.
     /// Never recursively sweep a placement folder which could contain another object.
     func cleanReplacement(_ t: UpdateTransaction) -> Bool {
-        guard let damaged = t.replacement, t.phase == .complete || t.phase == .rolledBack,
+        guard let damaged = t.replaced, t.phase == .complete || t.phase == .rolledBack,
               let root = stagingRoot(t) else { return false }
         defer { close(root) }
         let unpacked: Int32
@@ -95,7 +106,8 @@ extension UpdateSwapper {
             }
             guard UpdateStaging.removeTree(unpacked, t.appName, expect: (device, inode)) else { return false }
         }
-        guard PlacementObject.entry(root, t.stagingName) == .directory(device: t.stagingDevice, inode: t.stagingInode) else { return false }
+        guard let disk = UpdateStaging.disk(of: root),
+              PlacementObject.entry(root, t.stagingName) == .directory(device: disk, inode: t.stagingInode) else { return false }
         let folder = openat(root, t.stagingName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard folder >= 0 else { return false }
         defer { close(folder) }

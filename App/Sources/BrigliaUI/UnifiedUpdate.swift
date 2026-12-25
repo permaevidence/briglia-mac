@@ -48,6 +48,7 @@ struct UnifiedUpdate: Equatable, Sendable {
     var checksCurrent = false
     var now: Int
     var changedAlreadyShown = false
+    var waitsForAll = false
 
     static func needsNewerHost(_ updates: OwnerUpdates?, sequence: Int?, settled: OwnerUpdates.Intent? = nil) -> Bool {
         let intent = updates?.active ?? settled
@@ -107,8 +108,13 @@ struct UnifiedUpdate: Equatable, Sendable {
                 if states.contains(.pendingCheck) {
                     return UpdateRow(line: l("Checking for an update…", "Controllo degli aggiornamenti…"), button: cancel)
                 }
-                if shown.waitingFor == .free && states.contains(.waiting) {
-                    return UpdateRow(line: l("Will finish when {name} is free.", "Si completerà quando {name} avrà finito il lavoro in corso."), button: cancel)
+                if shown.waitingFor == .free {
+                    // A ready update waits only for the others.
+                    let line = waitsForAll || states.contains(.accepted)
+                        ? l("The update will finish when every assistant is free.",
+                            "L'aggiornamento si completerà quando tutti gli assistenti avranno finito il lavoro in corso.")
+                        : l("The update will finish when {name} is free.", "L'aggiornamento si completerà quando {name} avrà finito il lavoro in corso.")
+                    return UpdateRow(line: line, button: cancel)
                 }
                 return UpdateRow(line: running, button: cancel)
             }

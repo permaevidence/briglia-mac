@@ -174,6 +174,9 @@ final class HostUpdates {
         return disposition.store(nil)
     }
 
+    /// The next poll reports even if nothing changed. Briglia then tells its phones to read again what they show.
+    func reportAgain() { last = nil }
+
     func invalidate() {
         last = nil
         if retry == nil, disposition.read() == .absent, submission.pending() == .absent { return }
@@ -321,6 +324,18 @@ final class HostUpdates {
         guard response["refused"] == nil, Tri.bool(response["ok"]) == true else { return .failed }
         last = (data, sent, updater == "ok", generation, owner.pid, owner.startTime, a.executable, a.dataRoot)
         return .sent
+    }
+
+    /// A managed bit alone cannot bind an observed daemon to this adoption.
+    func confirmedRunnerReport(_ adoption: Adoption, process: ProcessIdentity, owner: RunnerContext.Owner) -> Bool {
+        guard let last, last.available, last.pid == process.pid, last.start == process.startTime,
+              last.generation == owner.generation, last.executable == adoption.executable,
+              last.dataRoot == adoption.dataRoot, let id = adoption.adoptionID,
+              let body = (try? JSONSerialization.jsonObject(with: last.body)) as? UpdateWire.Object,
+              body["adoption_id"] as? String == id, let launch = body["launch"] as? UpdateWire.Object,
+              launch["instance_id"] as? String == owner.instance, launch["image"] as? Int == owner.image
+        else { return false }
+        return true
     }
 
     /// The app is holding update.lock. Reuse only the last confirmed report

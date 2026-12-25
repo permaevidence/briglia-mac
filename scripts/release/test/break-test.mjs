@@ -37,6 +37,7 @@ const updateMarkers = " refuses each VM-only update marker, symbol and staged si
 const storyIds = " refuses guest story ids in content, filenames and numbered evidence directories";
 const guestListener = " refuses the guest provider and other paths on its listener independently";
 const isolatedCommands = " refuses isolated VM commands, conditions and driver literals";
+const observerNames = " refuses independent V9 observer names, resources and symbols";
 
 function omitMark(id, flavor, mark, test = updateMarkers, array = "VM_TEXT") {
   const anchor = 'if [[ $FLAVOR == release || $FLAVOR == tester ]]; then VM_TEXT+=("${VM_ONLY[@]}"); fi';
@@ -124,6 +125,13 @@ export const BREAKS = [
   ["VN20", SCAN, ' "vmRouterModelFieldMounted"', "",
     "the release scan misses the setup custom model field marker in resources and symbols",
     ["release refuses VM driver names independently in resources and symbols"]],
+  // Marks narrowed because the ordinary app has functions with the same names.
+  ...[["RC1", "function observeTurn"], ["RC2", "function sameIntent"], ["RC3", "15terminalCommand"]].map(([id, mark]) =>
+    [id, SCAN, `"${mark}"`, `"${mark.replace(/^function |^15/, "")}"`, `the release scan refuses the app's own function for ${mark}`,
+      ["release refuses standalone VM conditions while allowing shared production words"]]),
+  omitMark("RC4", "release", "function observeTurn", observerNames, "VM_CODE"),
+  omitMark("RC5", "release", "function sameIntent", observerNames, "VM_CODE"),
+  omitMark("RC6", "release", "15terminalCommand", isolatedCommands),
   // M4a: VM-only markers in release and tester bundles.
   omitMark("VS1", "release", "updateRow"),
   omitMark("VS2", "tester", "updateRow"),

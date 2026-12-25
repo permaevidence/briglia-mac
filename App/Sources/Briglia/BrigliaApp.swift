@@ -79,6 +79,7 @@ struct Root: View {
                     .onDisappear { model.setupWindow(visible: false) }
             } else {
                 MainWindowView(face: model.face, lang: model.lang, question: model.question, model: model,
+                               assistants: model.assistantGridInput,
                                perform: { model.perform($0) }, answer: { model.answer($0) }, openSettings: { openWindow(id: "settings") })
                     .onAppear { model.mainWindow(visible: true) }
                     .onDisappear { model.mainWindow(visible: false) }
@@ -172,11 +173,22 @@ struct MenuContent: View {
             openWindow(id: "main")
             NSApp.activate(ignoringOtherApps: true)
         }
+        if !model.placing, !model.needsSetup, !model.showsLeave {
+            let start = model.newAssistantPress
+            Button(l("New assistant", "Nuovo assistente")) {
+                start?({
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
+                })
+            }
+            .disabled(start == nil)
+            if let hint = model.newAssistantHint { Text(hint) }
+        }
         Divider()
         if model.placing {
             Button(l("Quit", "Esci")) { model.quitPlacement() }
         } else {
-            Button(l("Quit the app ({name} keeps running)", "Esci dall'app ({name} resta in esecuzione)")) { NSApp.terminate(nil) }
+            Button(WindowModel.quitLabel(face, l)) { NSApp.terminate(nil) }
         }
     }
 }

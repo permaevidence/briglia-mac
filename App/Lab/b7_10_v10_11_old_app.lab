@@ -1,0 +1,13 @@
+# App 0.1.5 with the newer CLI, alone and with other assistants: On, with its button.
+wait 180 row=6
+wait 120 updateRow=v9-installed
+wait 90 updateCheck=ready
+vm checkForUpdates
+wait 90 updateCheck=ready
+sleep 10
+wait 5 row=6
+shot old-app-on
+settings open
+settings general
+shot old-app-versions
+quit

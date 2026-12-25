@@ -165,8 +165,19 @@ private struct BuildOneSubmission: Codable, Equatable, Sendable {
 struct EngineFile<Value: Codable & Equatable & Sendable> {
     let paths: HostPaths
     let name: String
+    // Private runner records have one spelling. Reject duplicate, unknown
+    // and missing fields even when a permissive decoder could read them.
+    var canonical = false
+    var strictJSON = false
+    var expectedFolder: ItemIdentity?
     var syncPublication: (Int32) -> Int32 = fsync
     var remove: (Int32, String) -> Int32 = { unlinkat($0, $1, 0) }
+
+    private func encode(_ value: Value) -> Data? {
+        let encoder = JSONEncoder()
+        if canonical { encoder.outputFormatting = [.sortedKeys] }
+        return try? encoder.encode(value)
+    }
 
     private func read(in folder: Int32) -> Stored<Value> {
         let fd = openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
@@ -185,34 +196,61 @@ struct EngineFile<Value: Codable & Equatable & Sendable> {
             data.append(buffer, count: count)
         }
         guard data.count == st.st_size, let value = try? JSONDecoder().decode(Value.self, from: data) else { return .notKnown }
+        if strictJSON || canonical {
+            guard (!canonical || encode(value) == data), JSONShape.hostObject(data) != nil,
+                  let identity = InstallFS.identity(of: fd),
+                  InstallFS.look(folder, name) == .item(identity) else { return .notKnown }
+        }
         return .value(value)
     }
 
+    private func openFolder(create: Bool = false) -> Int32? {
+        guard let expectedFolder else { return UpdateStaging.openFolder(paths.support.path, create: create) }
+        guard let fd = UpdateStaging.openFolder(paths.support.path, home: "/") else { return nil }
+        var st = stat()
+        guard InstallFS.identity(of: fd) == expectedFolder, fstat(fd, &st) == 0,
+              st.st_uid == getuid(), st.st_mode & 0o077 == 0 else { close(fd); return nil }
+        return fd
+    }
+
     func read() -> Stored<Value> {
-        guard let folder = UpdateStaging.openFolder(paths.support.path) else { return .notKnown }
+        guard let folder = openFolder() else { return .notKnown }
         defer { close(folder) }
         return read(in: folder)
     }
 
     @discardableResult
     func store(_ value: Value?) -> Bool {
-        guard let folder = UpdateStaging.openFolder(paths.support.path, create: value != nil) else { return false }
+        store(value, replacing: nil)
+    }
+
+    func store(_ value: Value?, replacing expected: Stored<Value>?) -> Bool {
+        guard let folder = openFolder(create: value != nil) else { return false }
         defer { close(folder) }
         let before = read(in: folder)
-        guard !before.isNotKnown else { return false }
+        guard !before.isNotKnown, expected == nil || expected == before else { return false }
         guard let value else {
             if before == .absent { return true }
             return remove(folder, name) == 0 && fsync(folder) == 0 && read() == .absent
         }
         let temp = ".\(name).\(UpdateNotice.freshID())"
-        guard let bytes = try? JSONEncoder().encode(value), bytes.count <= 1 << 20,
+        guard let bytes = encode(value), bytes.count <= 1 << 20,
               let fd = CLIInstaller.makeFile(folder, temp) else { return false }
         defer { close(fd); unlinkat(folder, temp, 0) }
+        func privateTemp() -> Bool {
+            guard canonical else { return true }
+            var st = stat()
+            guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG,
+                  st.st_nlink == 1, st.st_uid == getuid(), st.st_mode & 0o7777 == 0o600,
+                  let identity = InstallFS.identity(of: fd) else { return false }
+            return InstallFS.look(folder, temp) == .item(identity)
+        }
         // Keep the previous record at the temporary name until confirmation.
         // A failed admission-id save must leave the Off click retryable.
         let flags = before == .absent ? UInt32(RENAME_EXCL) : UInt32(RENAME_SWAP)
-        guard CLIInstaller.writeAll(fd, bytes), fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0,
-              read(in: folder) == before, renameatx_np(folder, temp, folder, name, flags) == 0 else { return false }
+        guard privateTemp(), CLIInstaller.writeAll(fd, bytes), fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0,
+              read(in: folder) == before, privateTemp(),
+              renameatx_np(folder, temp, folder, name, flags) == 0 else { return false }
         guard syncPublication(folder) == 0, read() == .value(value) else {
             if read(in: folder) == .value(value) {
                 if before == .absent { _ = unlinkat(folder, name, 0) }

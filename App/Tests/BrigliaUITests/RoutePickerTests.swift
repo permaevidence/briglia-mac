@@ -159,8 +159,7 @@ extension ProvidersTests {
             replace("providers", [row])
         }
         let invalid: [Object] = [["id": ""], ["label": NSNull()], ["label": " "], ["efforts": [] as [String]],
-                                 ["efforts": ["high", "high"]], ["efforts": ["high", ""]], ["default_effort": "medium"],
-                                 ["endpoint": "https://example.invalid"]]
+                                 ["efforts": ["high", "high"]], ["efforts": ["high", ""]], ["default_effort": "medium"]]
         for patch in invalid {
             var row = rows[0]
             row["models"] = [options[0].merging(patch) { _, value in value }]
@@ -184,6 +183,37 @@ extension ProvidersTests {
         XCTAssertEqual(m.routePanel, .failed)
         sendRoute(.apply, m)
         XCTAssertTrue(cli.ops("apply").isEmpty)
+    }
+
+    func testRouteOfANewerCLIOffersWhatThisAppKnows() throws {
+        var status = routes()
+        var picker = status["route_picker"] as! Object
+        var rows = picker["providers"] as! [Object]
+        let options = rows[0]["models"] as! [Object]
+        rows[0]["models"] = options.map { $0.merging(["price": [0.5, 2]]) { _, new in new } }
+        rows[0]["badge"] = ["text": "new"]
+        rows.append(["id": "northstar", "model": "vendor/current", "effort": "high", "models": options])
+        picker["providers"] = rows
+        picker["hint"] = NSNull()
+        status["route_picker"] = picker
+        let known = try XCTUnwrap(ProviderStatus.parse(routes())?.routePicker)
+        XCTAssertEqual(ProviderStatus.parse(status)?.routePicker, known)
+        // It is never offered as something else when it is the one in use.
+        picker["active"] = "northstar"
+        status["route_picker"] = picker
+        XCTAssertNil(ProviderStatus.parse(status)?.routePicker)
+
+        let id = try XCTUnwrap(RouteRequestID.make())
+        let request = ProviderRequest(id: id, what: "route_picker", sent: Date(), row: "openrouter")
+        let results: [(String, ProviderOutcome)] = [("applied", .applied), ("scheduled", .noAnswer)]
+        for (state, outcome) in results {
+            for result in [false, true] {
+                let reply: Object = ["ok": true, "request_id": id, "state": state, "took": 0.2]
+                XCTAssertEqual(request.routeOutcome(reply, result: result), outcome)
+            }
+        }
+        let closed: Object = ["ok": true, "request_id": id, "state": "unknown", "admission_closed": true, "took": 0.2]
+        XCTAssertEqual(request.routeOutcome(closed, result: true), .notConfirmed)
     }
 
     func testRouteApplySendsJustTheDisplayedTupleOnceAndWaitsForFreshConfirmation() throws {
@@ -547,7 +577,6 @@ extension ProvidersTests {
                 XCTAssertNil(parse(both, patch))
             }
         }
-        XCTAssertNil(parse(both, echoes.merging(["extra": true]) { _, value in value }))
         let status = profileRoutes("opencode", active: true, model: "runtime", effort: "low",
                                    remembered: both, echoes: echoes)
         let text = String(decoding: try JSONSerialization.data(withJSONObject: status), as: UTF8.self)

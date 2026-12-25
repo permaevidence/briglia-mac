@@ -1,0 +1,12 @@
+wait 90 assistants=Vera:on,Work:on
+wait 60 offers=stop
+press stop
+wait 120 assistants=Vera:off,Work:off
+shot ready-for-third
+wait 120 guest=labAdded
+wait 90 assistants=Vera:off,Work:off,Lab:off
+press start
+# Added while Briglia was off: it starts with the others.
+wait 180 assistants=Vera:on,Work:on,Lab:on
+shot three-on
+quit

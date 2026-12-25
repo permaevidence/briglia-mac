@@ -1,0 +1,17 @@
+wait 90 assistants=Vera:on,Work:on
+# An update starts only after two quiet minutes.
+sleep 125
+wait 90 updateCheck=ready
+vm checkForUpdates
+wait 90 action=installUpdate
+shot update-offered
+wait 90 guest=workBusy
+wait 20 action=installUpdate
+vm showUpdateNotice
+answer yes installUpdate
+wait 220 guest=updateHeld
+shot work-finishes-first
+wait 600 engine=0.2.98
+wait 240 assistants=Vera:on,Work:on
+shot both-updated
+quit

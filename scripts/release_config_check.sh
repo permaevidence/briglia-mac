@@ -56,13 +56,16 @@ VM_CODE=("VMStory" "VMRun" "vmCheckAttempt" "vmCheckedNotice" "vmPublishedSerial
          "vmSetupTrace" "vmRouterKeyMounted" "vmRouterPickerMounted" "vmRouterModelFieldMounted"
          "vmRouterDefault" "localActive" "vmSocketCategory" "vmSocketRecord" "vmSocketEnabled")
 VM_CODE+=("vmUnifiedRow")
+# The app has functions of its own named observeTurn, sameIntent and terminalCommands. The first two are searched for
+# as the guest's JavaScript declares them, and the driver's terminalCommand with the length that Swift puts before a name.
 VM_CODE+=("V9Interruption" "V9InterruptionTests" "V9Tests" "V9_GUEST" "B7_V9_DAEMON_SHA256"
           "observe_busy" "v9Clock" "v9Reply" "check_v9_observations" "observeInterruption"
-          "phoneExecution" "phoneAudit" "busyArtifact" "beforeBusyArtifact" "observeBusy" "observeTurn"
-          "turnRequest" "idleSpan" "sameIntent" "beforeMac" "v9Downloads" "v9PublicEvidence"
+          "phoneExecution" "phoneAudit" "busyArtifact" "beforeBusyArtifact" "observeBusy" "function observeTurn"
+          "turnRequest" "idleSpan" "function sameIntent" "beforeMac" "v9Downloads" "v9PublicEvidence"
           "v9_payload" "v9_public_files" "v9_transfer" "v9Write" "test_v9_" "testV9" "testVMStoryV9"
           "v9ChannelChecks" "v9InterruptionChecks" "v9ExportChecks")
 VM_CODE+=("B7_V9_SOURCE" "v9BusyChannelChecks")
+VM_CODE+=("vmAssistant" "vmPress" "vmOpener" "vmPasswordAccepted")
 # The tester shares LabScript commands, but never the VM driver's conditions,
 # recorder, guest evidence or loopback signing material.
 VM_ONLY=("updateRow" "setup=openrouter-skip" "vm-cli-socket.log" "slash-upgrade"
@@ -96,6 +99,10 @@ for suffix in pin.json pair cli evidence.mjs hold submit observed busy provider-
               finish 0.2.84 0.2.85 starter_killed_daemon_alive daemon_ended; do
   VM_ONLY+=("v9-$suffix")
 done
+# The stories with several assistants.
+VM_ONLY+=("10_v10_" "several.sh" "several.mjs" "prepare_v10.py" "v10-engines" "--v10"
+         "labAdded" "workBack" "runnerBack" "workBroken" "workMended" "workBusy" "updateHeld"
+         "retryAssistant" "pickCharacter" "passwordAccepted" "highEffort")
 # These strings are unique to the driver. Shared UI terms like "install" are
 # forbidden only in command form. Short literals can disappear into immediates.
 VM_ONLY+=(
@@ -105,7 +112,7 @@ VM_ONLY+=(
             "interruptChild" "pasteCallback" "iphoneContinue" "simulateScan" "pairedDone"
             "pairing-consent"
             "telegramBegin" "telegramStart" "telegramAccept" "telegramReject"
-            "telegramWait" "telegramPaired" "terminalCommand" "vm-model"
+            "telegramWait" "telegramPaired" "15terminalCommand" "vm-model"
             "setupAwake" "awakeBeforeOffChecked" "awakeOffChecked")
 STORY_TEXT=("LabScript" "--lab-script" "--lab-out" "--lab-status" "--lab-unregister"
             "keepAwakeOff" "keepAwakeOn")
@@ -151,7 +158,7 @@ shared_commands = (
     rb"settings (?:open|general|providers|keys|permissions|advanced|keepAwakeOff|keepAwakeOn"
     rb"|agentMail(?:Edit|Key|Save|Remove)|readShell)",
     rb"setup (?:acceptTerms|understood|next|back|lessAccess(?:Confirmed)?|keepAwake (?:on|off)"
-    rb"|email(?:Yes|Skip|Key|Save)|moveNow|moveWhenIdle|notNow|finish|allowDocuments|language)",
+    rb"|assistant(?:Save|Skip)|email(?:Yes|Skip|Key|Save)|moveNow|moveWhenIdle|notNow|finish|allowDocuments|language)",
     rb"\b(?:found=(?:install|installed|resume)|setup=(?:openrouter-key|openrouter-skip|provider-choice))\b",
 )
 vm_commands = (
@@ -163,7 +170,8 @@ vm_commands = (
     rb"\banswer yes installUpdate\b",
     # VMStory also compares runtime values such as provider status and errors.
     rb"wait " + seconds + rb" (?:reinstall|install|packs|setupAwake|provider|media|signin|pairing|guest|leave"
-    rb"|offer|updateRow|updateCheck|updateDisplay|notice|failure|version|action|transaction|restoredStarter)=",
+    rb"|offer|updateRow|updateCheck|updateDisplay|notice|failure|version|action|transaction|restoredStarter"
+    rb"|assistants|form|press|ready|effort|engine|window)=",
     # Distinctive VMStory conditions can be packaged without a wait command.
     # Keep shared words like "answered" and "reinstalled" legal on their own.
     rb"\b(?:guest=(?:reinstalled|answered)"

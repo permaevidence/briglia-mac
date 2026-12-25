@@ -1,6 +1,78 @@
 import Foundation
 import HostKit
 
+/// Setup-only information. The address can outlive a configured ChatGPT profile.
+/// Keep the display independent of whether the CLI supplied a usable switch proposal.
+public struct ChatGPTAccount: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    let email: String?
+    private let accountIsNull: Bool
+    private(set) var names: [String] = []
+    private(set) var confirmation: String?
+    // nil means incomplete evidence. A valid solo reply can have no names at all.
+    private var switchRequired: Bool?
+    var offersRecovery: Bool { accountIsNull && switchRequired == true }
+    var canSwitch: Bool { canSwitch(for: nil) }
+
+    func canSwitch(for assistant: String?) -> Bool {
+        guard let switchRequired, email != nil || offersRecovery else { return false }
+        // A required singleton is meaningful only in the independently discovered
+        // assistant's context. Never use the proposal itself as the source of that name.
+        guard let assistant else { return !switchRequired || names.count > 1 }
+        return names.isEmpty || names.contains { $0.utf8.elementsEqual(assistant.utf8) }
+    }
+
+    public var description: String { "ChatGPT account (private)" }
+    public var debugDescription: String { description }
+
+    init?(_ json: [String: Any]) {
+        guard JSONValue.bool(json["siwc_account_v1"]) == true else { return nil }
+        accountIsNull = JSONValue.isNull(json["chatgpt_account"])
+        email = JSONValue.string(json["chatgpt_account"]).flatMap { Self.validEmail($0) ? $0 : nil }
+        guard email != nil || accountIsNull, JSONValue.bool(json["ok"]) == true,
+              let required = JSONValue.bool(json["chatgpt_switch_required"]),
+              let affected = json["chatgpt_shared_with"] as? [String], affected.count <= 8,
+              affected.allSatisfy(Self.validName),
+              Set(affected.map { $0.lowercased() }).count == affected.count else { return }
+        if required {
+            guard !affected.isEmpty, let value = JSONValue.string(json["chatgpt_switch_confirmation"]), value.utf8.count == 64,
+                  value.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return }
+            confirmation = value
+        } else {
+            guard affected.count <= 1, JSONValue.isNull(json["chatgpt_switch_confirmation"]) else { return }
+        }
+        switchRequired = required
+        names = affected
+    }
+
+    private static func validName(_ name: String) -> Bool {
+        !name.isEmpty && name.count <= 40 && name.utf8.count <= 1024 && name.lowercased() != "confirm"
+            && name == name.trimmingCharacters(in: .whitespacesAndNewlines)
+            && name.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
+    }
+
+    private static func validEmail(_ address: String) -> Bool {
+        guard address.utf8.count <= 254,
+              address.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil else { return false }
+        let parts = address.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2, (1...64).contains(parts[0].utf8.count),
+              !parts[0].hasPrefix("."), !parts[0].hasSuffix("."), !address.contains(".."),
+              parts[0].unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || ".!#$%&'*+-/=?^_\u{60}{|}~".unicodeScalars.contains($0) })
+        else { return false }
+        let labels = parts[1].split(separator: ".", omittingEmptySubsequences: false)
+        return labels.count > 1 && labels.allSatisfy { label in
+            (1...63).contains(label.utf8.count) && !label.hasPrefix("-") && !label.hasSuffix("-")
+                && label.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) || $0 == "-" }
+        }
+    }
+
+    // Swift String equality folds canonically equivalent spellings. Consent binds the exact display in order.
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.accountIsNull == rhs.accountIsNull && lhs.switchRequired == rhs.switchRequired
+            && (lhs.email ?? "").utf8.elementsEqual((rhs.email ?? "").utf8) && lhs.confirmation == rhs.confirmation
+            && lhs.names.elementsEqual(rhs.names, by: { $0.utf8.elementsEqual($1.utf8) })
+    }
+}
+
 /// What the CLI reports about AI providers (`setup-api status`, Beta B design §5, plan §21.5), as plain values. The
 /// app shows only this: it never keeps a key, a model or a provider list of its own.
 public struct ProviderStatus: Equatable, Sendable {
@@ -72,6 +144,9 @@ public struct ProviderStatus: Equatable, Sendable {
     public var mediaSupported: Bool = false
     public var chatgptRoute: String?
     public var chatgptPlanState: String?
+    var chatgptAccount: ChatGPTAccount?
+    /// The CLI says this is a new installation whose first assistant can still be chosen. An older CLI says nothing.
+    var assistantNew = false
     // A broken optional extension must leave the ordinary Settings pane usable.
     var routePicker: RoutePicker?
     // The ordinary list is tolerant of partial rows. Selector recovery needs
@@ -161,6 +236,8 @@ public struct ProviderStatus: Equatable, Sendable {
                               mediaOptional: (json["media"] as? [String: Any])?["openai_key_optional"] as? Bool == true,
                               mediaSupported: (json["media"] as? [String: Any])?["openai_key_optional"] is Bool,
                               chatgptRoute: json["chatgpt_route"] as? String, chatgptPlanState: json["chatgpt_plan_state"] as? String)
+        status.chatgptAccount = ChatGPTAccount(json)
+        status.assistantNew = (json["identity"] as? [String: Any])?["assistant_new"] as? Bool == true
         if JSONValue.bool(json["ok"]) == true, status.canSave,
            let items = json["settings_pending"] as? [[String: Any]],
            case .list(let rows) = pending, items.count == rows.count,

@@ -969,7 +969,7 @@ extension UnifiedWindowTests {
         s.owner?.updates?.active?.steps.append(.init(["kind": "app", "state": "wanted"]))
         try publish(s, from: host, to: m)
         let waiting = try XCTUnwrap(m.face.update)
-        XCTAssertEqual(waiting.line, "Will finish when \(m.name) is free.")
+        XCTAssertEqual(waiting.line, "The update will finish when \(m.name) is free.")
         XCTAssertEqual(waiting.button?.command, .cancel(id: "shown-id"))
         var engine = try XCTUnwrap(s.updates?.active?.steps.first)
         let queued = s

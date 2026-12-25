@@ -17,8 +17,20 @@ public enum JSONShape {
     }
 
     public static func problem(_ data: Data) -> Problem? {
+        problem(data, host: false)
+    }
+
+    // Host intent counters use the full positive Int range. Keep the
+    // update authority's 15-digit rule separate and unchanged.
+    package static func hostObject(_ data: Data) -> [String: Any]? {
+        guard problem(data, host: true) == nil else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    private static func problem(_ data: Data, host: Bool) -> Problem? {
         let bytes = [UInt8](data)
-        if bytes.starts(with: [0xEF, 0xBB, 0xBF]) || String(data: data, encoding: .utf8) == nil { return .notText }
+        if bytes.starts(with: [0xEF, 0xBB, 0xBF]) || String(data: data, encoding: .utf8) == nil
+            || (host && bytes.contains(0)) { return .notText }
         /// One open object: the member names seen so far (as UTF-16, compared exactly as the authority compares them)
         /// and whether the next string is a member name. An open array is nil.
         final class Frame { var names = Set<[UInt16]>(); var expectName = true }
@@ -44,7 +56,11 @@ public enum JSONShape {
             if ch == 0x2D || (0x30 ... 0x39).contains(ch) {    // a number: the whole token
                 var j = i + 1
                 while j < n, numberBytes.contains(bytes[j]) { j += 1 }
-                guard isIntegerToken(bytes[i ..< j]) else { return .numberForm }
+                let token = bytes[i ..< j]
+                if host {
+                    let text = String(decoding: token, as: UTF8.self)
+                    guard token.count <= 20, let value = Int(text), String(value) == text else { return .numberForm }
+                } else if !isIntegerToken(token) { return .numberForm }
                 i = j
                 continue
             }
@@ -52,7 +68,14 @@ public enum JSONShape {
             case 0x7B: stack.append(Frame())                    // {
             case 0x5B: stack.append(nil)                        // [
             case 0x7D, 0x5D: _ = stack.popLast()                // } ]
-            case 0x2C: if let top = stack.last, let frame = top { frame.expectName = true }   // ,
+            case 0x2C:
+                // Foundation also accepts a trailing comma.
+                if host {
+                    var j = i + 1
+                    while j < n, [9, 10, 13, 32].contains(bytes[j]) { j += 1 }
+                    if j == n || bytes[j] == 0x7D || bytes[j] == 0x5D { return .notText }
+                }
+                if let top = stack.last, let frame = top { frame.expectName = true }
             default: break
             }
             i += 1

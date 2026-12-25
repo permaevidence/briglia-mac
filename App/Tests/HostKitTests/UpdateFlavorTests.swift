@@ -76,6 +76,15 @@ final class UpdateFlavorTests: XCTestCase {
         XCTAssertTrue(Flavor.privateRoots(home: home).isEmpty)
     }
 
+    /// The VM build uses the release's own places, so it must not start on a user's Mac.
+    func testOnlyTheVMFlavourIsTiedToAVirtualMac() {
+        #if DRIVER
+        XCTAssertEqual(Flavor.startProblem(), Flavor.isVirtualMac() ? nil : "not_a_virtual_mac")
+        #else
+        XCTAssertNil(Flavor.startProblem())
+        #endif
+    }
+
     func testTheVMPolicyIsCompiledOnlyIntoTheVMFlavour() throws {
         let p = UpdatePolicy.current
         #if DRIVER

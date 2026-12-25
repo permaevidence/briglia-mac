@@ -63,7 +63,7 @@ extension UpdateSwapper {
         // or in a replacement which has yet to pass A and B while the updater holds the lock.
         if let t = UpdateTransactionFile.read(paths).value, t.installed == app.path, t.replacement != nil,
            ![.verified, .switched, .complete].contains(t.phase) {
-            if t.phase == .rolledBack, t.replacement != PlacementObject.at(app) { return result }
+            if t.phase == .rolledBack, t.replaced != PlacementObject.at(app) { return result }
             return result == .rolledBack ? .rolledBack : .damaged
         }
         return result
@@ -93,7 +93,7 @@ extension UpdateSwapper {
         if t.phase == .rolledBack {
             if t.replacement != nil {
                 _ = cleanReplacement(t)
-                return recovery == .rolledBack || t.replacement == PlacementObject.at(installed) ? .replacementFailed : .done
+                return recovery == .rolledBack || t.replaced == PlacementObject.at(installed) ? .replacementFailed : .done
             }
             if t.restoreStarter == true { return await restore(&t, starter) }
             return recovery == .rolledBack && t.swapBacks > 0 ? .reopen : .done

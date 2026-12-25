@@ -52,7 +52,8 @@ public enum Requests {
         if unreadable(records, obs) { return .refused(.needsAttention("records")) }
         guard records.adoption.value != nil else { return .refused(.off) }
         if records.pending != .absent { return .nothing }
-        if obs.supervised { return .refused(.supervised) }
+        // While the supervisor is only being checked, the press is kept: the start rule waits for the answer.
+        if obs.primaryBlocked && !obs.checkingSupervisor { return .refused(.supervised) }
         if launchInFlight(records, obs) { return .nothing }
         if obs.answering != nil { return .refused(.anotherOwner) }
         // Someone holds the lease and does not answer yet (a Briglia in Terminal that is starting or
@@ -93,7 +94,11 @@ public enum Requests {
                             fresh: Fresh) -> RequestResult {
         if unreadable(records, obs) { return .refused(.needsAttention("records")) }
         guard records.adoption.value != nil else { return .refused(.off) }
-        if obs.supervised { return .refused(.supervised) }
+        let inherited = obs.inheritedHost && obs.answering?.ownerKind == .host && answeringTarget(records, obs)?.owned == true
+        // A press while the supervisor is only being checked is kept: the quit itself waits for the answer.
+        if (obs.primaryBlocked && !inherited && !obs.checkingSupervisor) || (obs.supervised && answeringTarget(records, obs)?.owned == false) {
+            return .refused(.supervised)
+        }
         if let current = records.pending.value, current.kind == .stop {
             if condition == .confirmed, current.condition == .idle, current.target?.owned == true {
                 // The confirmation is of the Stop that is pending: of the same Briglia the question was about.
@@ -153,11 +158,11 @@ public enum Requests {
 
     // MARK: the operations of §7.2
 
-    private static func begin(_ records: Records, _ obs: Observations) -> RequestResult? {
+    private static func begin(_ records: Records, _ obs: Observations, primary: Bool = false) -> RequestResult? {
         if unreadable(records, obs) { return .refused(.needsAttention("records")) }
         guard records.adoption.value != nil else { return .refused(.off) }
         if records.pending != .absent { return .nothing }
-        if obs.supervised { return .refused(.supervised) }
+        if (primary ? obs.primaryBlocked : obs.supervised) { return .refused(.supervised) }
         return nil
     }
 
@@ -220,7 +225,10 @@ public enum Requests {
     /// "Restart {name}" on the starter's own ready child (new tool folders, a saved phone switch).
     public static func beginRestart(instance: String, whenIdle: Bool, _ records: Records, _ obs: Observations,
                                     fresh: Fresh) -> RequestResult {
-        if let refusal = begin(records, obs) { return refusal }
+        if let refusal = begin(records, obs, primary: true) {
+            guard refusal == .refused(.supervised), obs.inheritedHost, obs.answering?.ownerKind == .host,
+                  whenIdle else { return refusal }
+        }
         guard let target = answeringTarget(records, obs), target.owned, target.instanceID == instance else { return .refused(.stale) }
         guard obs.intent.value?.desired == .running else { return .refused(.stale) }
         return .record(PendingOperation(id: fresh.operationID, kind: .restart, phase: .handover,
@@ -230,7 +238,7 @@ public enum Requests {
 
     /// A new app build needs a new starter (plan §5.5). Always "when idle".
     public static func beginSwitch(_ records: Records, _ obs: Observations, fresh: Fresh) -> RequestResult {
-        if let refusal = begin(records, obs) { return refusal }
+        if let refusal = begin(records, obs, primary: true) { return refusal }
         let counter = obs.intent.value?.counter ?? 0
         if let target = answeringTarget(records, obs), target.owned {
             return .record(PendingOperation(id: fresh.operationID, kind: .switch, phase: .handover, counterAtRecord: counter,

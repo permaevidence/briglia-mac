@@ -1,3 +1,4 @@
+import HostKit
 import SwiftUI
 
 /// The main window (plan §21.4): the assistant, the button, the state in
@@ -7,15 +8,27 @@ public struct MainWindowView: View {
     var lang: Lang
     var question: Question?
     var model: AppModel?
+    private let creation: AssistantCreationPanel?
+    private let deletion: AssistantLocalDeletion?
+    private let localPicker: AssistantLocalPicker?
+    private let localRequest: AssistantPickerSession.Request?
+    let assistants: AssistantGridInput?
     var breeSide = BreeTile.defaultSide
     var previewFrame: CGImage?
     var perform: (Action) -> Void
     var answer: (Action?) -> Void
     var openSettings: () -> Void
+    @State private var notices: CGFloat = 0
 
-    public init(face: MainFace, lang: Lang, question: Question? = nil, model: AppModel? = nil, perform: @escaping (Action) -> Void = { _ in },
+    public init(face: MainFace, lang: Lang, question: Question? = nil, model: AppModel? = nil,
+                assistants: AssistantGridInput? = nil, perform: @escaping (Action) -> Void = { _ in },
                 answer: @escaping (Action?) -> Void = { _ in }, openSettings: @escaping () -> Void = {}) {
         self.model = model
+        self.creation = model?.localEntry?.panel
+        self.deletion = model?.localEntry?.deletion
+        self.localPicker = model?.localEntry?.picker
+        self.localRequest = localPicker?.panel?.request
+        self.assistants = assistants
         self.face = face; self.lang = lang; self.question = question; self.perform = perform; self.answer = answer; self.openSettings = openSettings
     }
 
@@ -23,6 +36,9 @@ public struct MainWindowView: View {
     var contents: some View {
         let l = L(lang, name: face.name)
         let compact = face.banner != nil || face.update != nil
+        let creates = offersNewAssistant
+        // During an update and until a waiting restart, the button waits in its place and says so.
+        let later = creates || face.hasExtras || !["5", "6"].contains(face.row) ? nil : face.hint
         return VStack(spacing: 0) {
             HStack {
                 Spacer()
@@ -34,11 +50,15 @@ public struct MainWindowView: View {
             }
             .padding(.horizontal, 16).padding(.top, 12)
 
-            BreeTile(side: breeSide, model: model, image: previewFrame)
+            BreeTile(side: breeSide, model: model, image: previewFrame, character: face.character)
                 .padding(.top, compact ? -14 : 2)
-            Text(face.name).font(Theme.title(19)).foregroundStyle(Theme.ink).padding(.top, compact ? 4 : 8)
+            Group {
+                if creates && model?.needsNewerBriglia != true { nameButton } else { Text(face.name).font(Theme.title(19)).foregroundStyle(Theme.ink) }
+            }
+            .padding(.top, compact ? 4 : 8)
 
             PowerButton(look: face.button, label: face.buttonLabel) { perform(face.press) }
+                .disabled(face.hasExtras && face.press == .none)
                 .padding(.top, compact ? 4 : 12)
 
             Text(face.title).font(Theme.title(21)).foregroundStyle(Theme.ink).multilineTextAlignment(.center)
@@ -75,26 +95,169 @@ public struct MainWindowView: View {
                     }
                 }
             }
-            .padding(.horizontal, 22).padding(.bottom, 22)
+            .padding(.horizontal, 22).padding(.bottom, creates || later != nil ? 6 : 22)
+            if creates || later != nil {
+                HStack(spacing: 10) {
+                    NewAssistantButton(l: l, action: creates ? newAssistant : nil).fixedSize()
+                    if let later {
+                        Text(later).font(Theme.body(12)).foregroundStyle(Theme.soft).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 22).padding(.bottom, 8)
+            }
         }
     }
 
     func providerPressed() { perform(face.providerAction) }
 
+    /// Name and character of the only assistant, opened from its name as on a tile.
+    var assistantSettings: (() -> Void)? {
+        guard question == nil, !face.hasExtras else { return nil }
+        return model?.localEntry?.gear(name: face.name, character: face.character)
+    }
+
+    private var nameButton: some View {
+        let l = L(lang, name: face.name)
+        let label = l("Settings for {name}", "Impostazioni di {name}")
+        let action = assistantSettings
+        return Button { action?() } label: {
+            HStack(spacing: 5) {
+                Text(face.name).font(Theme.title(19)).foregroundStyle(Theme.ink)
+                Image(systemName: "gearshape").font(.system(size: 11)).foregroundStyle(Theme.soft)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityLabel(label).help(label)
+        .keyboardShortcut("1", modifiers: .command)
+        .disabled(action == nil)
+    }
+
+    var offersNewAssistant: Bool { !face.hasExtras && model?.offersNewAssistant == true }
+
+    /// The menu bar's "New assistant", from a window that is already open.
+    var newAssistant: (() -> Void)? {
+        guard let start = model?.newAssistantPress else { return nil }
+        return { start({}) }
+    }
+
+    var grid: AssistantGridInput? {
+        guard let assistants, assistants.snapshot.rows.count > 1 else { return nil }
+        return assistants
+    }
+
+    var tiles: AssistantGridView? {
+        guard let grid else { return nil }
+        let settings = question == nil ? model?.localEntry?.settings(for: grid.snapshot) : nil
+        let provider = question == nil ? model?.localEntry?.provider(for: grid, lang: lang) : nil
+        var extras: [Int: () -> Void] = [:]
+        if provider != nil {
+            for index in grid.snapshot.rows.indices.dropFirst() {
+                extras[index] = model?.localEntry?.provider(for: grid, lang: lang, index: index)
+            }
+        }
+        return AssistantGridView(input: grid, face: face, lang: lang, perform: perform, openSettings: openSettings,
+                                 localCreation: model?.newAssistantFooter(for: grid), localSettings: settings ?? [:],
+                                 gears: question == nil ? model?.localEntry?.gears(for: grid.snapshot) ?? [:] : [:],
+                                 localProvider: provider, extraProviders: extras,
+                                 pickers: question == nil ? model?.localEntry?.pickers(for: grid, lang: lang) ?? [:] : [:],
+                                 // The same pairing page as "Talk to it from" in the one-assistant window.
+                                 localPhones: model == nil ? nil : { perform(.pair) },
+                                 localRetry: model?.windowRetry(for: grid), asking: question != nil,
+                                 noticed: { notices = $0 })
+    }
+
+    var localPickerPresented: Binding<Bool> {
+        let entry = model?.localEntry
+        return Binding(get: { [weak entry, weak localPicker, localRequest] in
+            localRequest != nil && entry?.picker === localPicker && localPicker?.panel?.request === localRequest
+        }, set: { [weak entry, weak localPicker, localRequest] presented in
+            guard !presented, let localPicker, entry?.picker === localPicker,
+                  localPicker.panel?.request === localRequest else { return }
+            localPicker.close()
+        })
+    }
+
+    var deletionPresented: Binding<Bool> {
+        let entry = model?.localEntry
+        return Binding(get: { [weak entry, weak deletion] in
+            deletion != nil && entry?.deletion === deletion
+        }, set: { [weak entry, weak deletion] presented in
+            if !presented, let deletion, entry?.deletion === deletion { deletion.close() }
+        })
+    }
+
+    /// What the list says about the assistant of this name.
+    func listed(_ name: String) -> AssistantGridSnapshot.State? {
+        grid?.snapshot.rows.first { $0.name == name }?.state.current(at: Driver.monotonicSeconds())
+    }
+
+    var creationPresented: Binding<Bool> {
+        let entry = model?.localEntry
+        let panel = creation
+        return Binding(get: { [weak entry, weak panel] in
+            panel != nil && entry?.panel === panel
+        }, set: { [weak entry, weak panel] presented in
+            if !presented, let panel, entry?.panel === panel { panel.close() }
+        })
+    }
+
     public var body: some View {
         let session = model?.routeSession?.id
-        MainWindowFit { contents }
+        // Keep one sheet presenter mounted across the first solo-to-grid change.
+        ZStack {
+            if let tiles {
+                tiles.disabled(question != nil || localPicker != nil)
+                    .accessibilityHidden(question != nil || localPicker != nil)
+            } else {
+                MainWindowFit { contents }
+                    .disabled(face.hasExtras && question != nil)
+                    .accessibilityHidden(face.hasExtras && question != nil)
+            }
+        }
         .background(Theme.paper)
+        .background {
+            if let entry = model?.localEntry { LocalCreationWindow(entry: entry).allowsHitTesting(false) }
+            if model?.live == true { GridWindowSize(grid: grid?.snapshot, notices: notices).allowsHitTesting(false) }
+        }
         .overlay {
             if let question {
                 Theme.dim
-                QuestionSheet(question, answer: answer)
+                if grid != nil {
+                    ViewThatFits(in: .vertical) {
+                        QuestionSheet(question, answer: answer).fixedSize()
+                        ScrollView(.vertical) {
+                            QuestionSheet(question, answer: answer).fixedSize()
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                } else {
+                    QuestionSheet(question, answer: answer)
+                }
             }
         }
         .sheet(isPresented: Binding(get: { session != nil }, set: { presented in
             if !presented, let model, model.routeSession?.id == session { model.routeSession = nil }
         })) {
             if let model { RouteSheet(model: model) }
+        }
+        // A form that waits for the old page to be gone opens then.
+        .sheet(isPresented: creationPresented, onDismiss: { model?.localEntry?.windowChanged() }) {
+            if let creation {
+                AssistantCreationSheet(panel: creation, lang: lang, state: listed(creation.draft.trimmed),
+                                       again: { model?.localEntry?.again(creation) })
+            }
+        }
+        .sheet(isPresented: deletionPresented) {
+            if let deletion {
+                AssistantLocalDeletionSheet(panel: deletion, lang: lang)
+                    .id(ObjectIdentifier(deletion))
+            }
+        }
+        .sheet(isPresented: localPickerPresented) {
+            if let localPicker {
+                AssistantLocalPicker.Sheet(owner: localPicker).id(ObjectIdentifier(localPicker))
+            }
         }
     }
 
@@ -178,6 +341,28 @@ public enum Questions {
                  confirm: "", cancel: l("Close", "Chiudi"), action: .none)
     }
 
+    /// A form about the assistants went away while its change was on the way, for example because Briglia was turned off.
+    static func unproven(_ l: L) -> Question {
+        Question(title: l("The change couldn't be confirmed.", "La modifica non è confermata."),
+                 text: l("Check the assistant list before trying again.",
+                         "Controlla l'elenco degli assistenti prima di riprovare."),
+                 confirm: "", cancel: l("Close", "Chiudi"), action: .none)
+    }
+
+    /// A page about the assistants had to close by itself.
+    static func pageClosed(_ l: L, gone: Bool, updating: Bool, unchanged: Bool) -> Question {
+        let reason = gone
+            ? l("{name} is no longer in the assistant list.", "{name} non è più nell'elenco degli assistenti.")
+            : updating
+            ? l("Briglia is being updated. Open the page again after the update.",
+                "Briglia si sta aggiornando. Riapri la pagina dopo l'aggiornamento.")
+            : l("Briglia was turned off or started again, or is busy with something else. Open the page again when it is on.",
+                "Briglia è stato spento o riavviato, oppure sta facendo altro. Riapri la pagina quando è acceso.")
+        return Question(title: l("This page was closed.", "Questa pagina è stata chiusa."),
+                        text: reason + (unchanged ? l(" Nothing was changed.", " Non è cambiato nulla.") : ""),
+                        confirm: "", cancel: l("Close", "Chiudi"), action: .none)
+    }
+
     /// §8.5: any step of [Update] failed.
     public static func updateFailed(_ l: L) -> Question {
         Question(title: l("The update could not be installed.", "Non è stato possibile installare l'aggiornamento."),
@@ -185,11 +370,31 @@ public enum Questions {
                  confirm: l("OK", "OK"), cancel: l("Close", "Chiudi"), action: .none)
     }
 
+    public static func updateFirst(_ l: L) -> Question {
+        Question(title: l("Update Briglia first.", "Prima aggiorna Briglia."),
+                 text: l("After the update you can add other assistants here.", "Dopo l'aggiornamento potrai aggiungere qui altri assistenti."),
+                 detail: l("You find the update in Settings.", "Trovi l'aggiornamento nelle Impostazioni."),
+                 confirm: "", cancel: l("Close", "Chiudi"), action: .none)
+    }
+
     /// Off while a task runs asks once (plan §21.4).
     public static func busy(_ l: L, instance: String?) -> Question {
         Question(title: l("{name} is in the middle of a task.", "{name} sta svolgendo un lavoro."),
                  text: l("Turn it off anyway? The task stops.", "Spegnerlo comunque? Il lavoro si interrompe."),
                  confirm: l("Turn off", "Spegni"), cancel: l("Cancel", "Annulla"), action: .stop(instance: instance, confirmed: true))
+    }
+
+    /// The same for several assistants, which Off turns off together. `working`: the names, where the list knows them.
+    /// `certain`: false when one of them could not be read.
+    static func busy(_ l: L, instance: String?, working: [String], certain: Bool) -> Question {
+        var q = busy(L(l.lang, name: working.first ?? l.name), instance: instance)
+        if working.count != 1 {
+            q.title = certain || !working.isEmpty ? l("There is work in progress.", "C'è un lavoro in corso.")
+                : l("An assistant may still be working.", "Un assistente potrebbe essere ancora al lavoro.")
+        }
+        q.text = l("Turn all assistants off anyway? Work in progress stops.",
+                   "Spegnere comunque tutti gli assistenti? Il lavoro in corso si interrompe.")
+        return q
     }
 
     /// A first press of On on an adopted install whose checks are satisfied (plan §21.2.3).
@@ -240,6 +445,14 @@ public enum Questions {
                  confirm: l("Try again", "Riprova"), cancel: l("Close", "Chiudi"), action: .start)
     }
 
+    /// Nothing was done, because it can't be told who runs the other assistants.
+    static func othersNotChecked(_ l: L) -> Question {
+        Question(title: l("Nothing was changed", "Non è stato modificato nulla"),
+                 text: l("Briglia can't check the other assistants right now. Try again in a moment. If that doesn't help, restart this Mac.",
+                         "Al momento Briglia non riesce a controllare gli altri assistenti. Riprova tra un momento. Se non basta, riavvia questo Mac."),
+                 confirm: "", cancel: l("Close", "Chiudi"), action: .none)
+    }
+
     /// The app's background part gave no answer to a request.
     public static func noAnswer(_ l: L) -> Question {
         Question(title: l("Briglia's background part did not answer", "La parte in background di Briglia non ha risposto"),
@@ -272,9 +485,12 @@ public enum Questions {
 
     // MARK: Stop using the app (Beta B design §7.1)
 
-    public static func stopUsingApp(_ l: L) -> Question {
+    public static func stopUsingApp(_ l: L, others: Bool = false) -> Question {
         Question(title: l("Stop using the app?", "Smettere di usare l'app?"),
-                 text: l("{name} will be turned off and will no longer start when you log in. Its memory, settings and keys stay on this Mac. You can use it from Terminal, or open this app again later.",
+                 text: others
+                    ? l("Your assistants will be turned off and will no longer start when you log in. Their memory, settings and keys stay on this Mac. You can use them from Terminal, or open this app again later.",
+                        "I tuoi assistenti verranno spenti e non partiranno più quando accedi. Memoria, impostazioni e chiavi restano su questo Mac. Puoi usarli dal Terminale, o riaprire questa app più avanti.")
+                    : l("{name} will be turned off and will no longer start when you log in. Its memory, settings and keys stay on this Mac. You can use it from Terminal, or open this app again later.",
                          "{name} verrà spento e non partirà più quando accedi. Memoria, impostazioni e chiavi restano su questo Mac. Puoi usarlo dal Terminale, o riaprire questa app più avanti."),
                  confirm: l("Stop using the app", "Smetti di usare l'app"), cancel: l("Cancel", "Annulla"), action: .stopUsingApp)
     }
@@ -295,12 +511,13 @@ public enum Questions {
                  confirm: l("OK", "OK"), cancel: l("Close", "Chiudi"), action: .none)
     }
 
-    /// The result sheet: done, with the install's actual path.
-    public static func leaveDone(_ l: L, path: String) -> Question {
-        let lines = LeaveRules.terminalLines(path: path, l: l)
-        return Question(title: l("You stopped using the app", "Hai smesso di usare l'app"),
-                        text: lines[0], detail: lines[1],
-                        confirm: l("Quit the app", "Esci dall'app"), cancel: l("Close", "Chiudi"), action: .leaveQuit)
+    /// The result sheet: done, with the install's actual path. It lies over the window's own line, so it says itself
+    /// who is still open.
+    public static func leaveDone(_ l: L, path: String, others: Bool = false, open: [String] = []) -> Question {
+        Question(title: l("You stopped using the app", "Hai smesso di usare l'app"), text: LeaveRules.stillOpen(l, open) ?? "",
+                 detail: l("To remove this app, drag it to the Trash.", "Per rimuovere questa app, trascinala nel Cestino."),
+                 confirm: l("Quit the app", "Esci dall'app"), cancel: l("Close", "Chiudi"), action: .leaveQuit,
+                 commands: LeaveRules.terminalCommands(path: path, l: l, others: others))
     }
 
     /// The result sheet: what is left, with its action ("label", "starter", "briglia").

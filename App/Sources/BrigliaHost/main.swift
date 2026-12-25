@@ -41,8 +41,9 @@ if arguments.count > 1, arguments[1] == TelegramKeeper.mode {
     TelegramKeeper.run(Array(arguments.dropFirst(2)))
 }
 // A lab or tester build does not start when its root, or the support folder in it, is a symbolic link: its
-// records and its log would go wherever the link leads. It stays idle (launchd would only start it again).
-if let problem = Flavor.rootProblem() {
+// records and its log would go wherever the link leads. The VM build does not start outside a virtual Mac.
+// It stays idle (launchd would only start it again).
+if let problem = Flavor.startProblem() {
     FileHandle.standardError.write(Data("starter: not starting: \(problem)\n".utf8))
     while true { sleep(3600) }
 }

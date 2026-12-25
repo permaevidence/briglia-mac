@@ -1,0 +1,27 @@
+wait 90 assistants=Vera:on,Work:on
+wait 60 window=front
+wait 60 ready=Work
+vm openAssistant Work
+wait 60 form=settings
+vm pickCharacter tofu
+vm typeName Studio
+shot form-settings
+wait 20 press=save
+wait 90 form=done
+vm formClose
+wait 90 assistants=Vera:on,Studio:on
+wait 60 window=front
+wait 60 ready=Studio
+vm openAI Studio
+wait 60 form=ai
+shot form-ai
+# The first assistant gets another name in the browser menu. When it is here, the app has read the list again.
+wait 120 assistants=Mara:on,Studio:on
+wait 5 form=ai
+wait 20 press=highEffort
+wait 90 form=done
+vm formClose
+wait 90 effort=Studio:High
+wait 60 assistants=Mara:on,Studio:on
+shot renamed
+quit

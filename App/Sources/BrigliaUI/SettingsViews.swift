@@ -31,6 +31,10 @@ public struct SettingsState: Equatable, Sendable {
     /// read), and whether one can be begun now (the adopted Briglia is known and none is under way).
     public var leaving: String?
     public var canLeave: Bool
+    /// There are several assistants, and "Stop using the app" is about all of them.
+    var others = false
+    /// The names of those still open in a Terminal window of their own at the end of it.
+    var stillOpen: [String] = []
     // Providers (Beta B design §5, plan §21.5)
     public var providers = ProvidersPane()
     // Updates (Beta B design §8.3–§8.5)
@@ -156,8 +160,9 @@ public struct SettingsView: View {
                 ZStack {
                     Theme.dim
                     ScrollView {
-                        ProviderSheetView(sheet: sheet, status: state.providers.status, canRestart: state.providers.canRestart, lang: lang,
-                                          name: state.name) { send(.provider($0)) }
+                        ProviderSheetView(sheet: sheet, status: state.providers.status, canRestart: state.providers.canRestart,
+                                          signInAssistant: state.providers.signInAssistant, signInBlocked: state.providers.signInBlocked,
+                                          lang: lang, name: state.name) { send(.provider($0)) }
                             .padding(20)
                     }
                     .frame(width: 440, height: 380)
@@ -511,10 +516,13 @@ public struct SettingsView: View {
                 heading(l("Stop using the app", "Smetti di usare l'app"))
                 switch state.leaving {
                 case nil:
-                    note(l("Turns {name} off and stops it from starting when you log in. Its memory, settings and keys stay on this Mac, and it still works from Terminal.",
+                    note(state.others
+                         ? l("Turns your assistants off and stops them from starting when you log in. Their memory, settings and keys stay on this Mac, and they still work from Terminal.",
+                             "Spegne i tuoi assistenti e impedisce loro di partire quando accedi. Memoria, impostazioni e chiavi restano su questo Mac, e funzionano ancora dal Terminale.")
+                         : l("Turns {name} off and stops it from starting when you log in. Its memory, settings and keys stay on this Mac, and it still works from Terminal.",
                            "Spegne {name} e gli impedisce di partire quando accedi. Memoria, impostazioni e chiavi restano su questo Mac, e funziona ancora dal Terminale."))
                 case "done"?:
-                    note(l("Done. {name} is off and won't start when you log in.", "Fatto. {name} è spento e non partirà quando accedi."))
+                    note(l("Done.", "Fatto.") + " " + LeaveRules.doneLine(l, others: state.others, open: state.stillOpen))
                 case "failed"?, "not_known"?:
                     note(l("Not finished. The main window says what is left.", "Non concluso. La finestra principale dice che cosa resta."), warn: true)
                 default:

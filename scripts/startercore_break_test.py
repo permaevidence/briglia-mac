@@ -3,6 +3,7 @@
 package, and the unit tests must fail on it by a real assertion.
 
     python3 scripts/startercore_break_test.py [--only B3,B7] [--keep-output]
+    python3 -B scripts/startercore_break_test.py --check-anchors
 
 The repository's own files are never changed: the package is copied to
 ~/.cache/briglia-mac-app/break/StarterCore (its .build is kept between runs)
@@ -28,7 +29,7 @@ BUGS = [
     ('B3', 'a starter intent write without the comparison',
      [(S + 'IntentRules.swift', '        if let expected = expectedCounter, expected != counter { return .superseded }\n', '')]),
     ('B4', 'a launch although the intent does not say running',
-     [(S + 'Pass.swift', '        guard c.intent?.desired == .running else {\n            if c.obs.supervised', '        guard c.intent != nil else {\n            if c.obs.supervised')]),
+     [(S + 'Pass.swift', '        guard c.intent?.desired == .running else {\n            if c.obs.primaryBlocked', '        guard c.intent != nil else {\n            if c.obs.primaryBlocked')]),
     ('B5', 'a pending operation skipped when the child is alive',
      [(S + 'Pass.swift', '        if let op = records.pending.value {\n            // A pairing start', '        if let op = records.pending.value, !ownAlive {\n            // A pairing start')]),
     ('B6', 'an operation dropped while a sweep is owed',
@@ -85,7 +86,7 @@ BUGS = [
     ('B32', 'a launch while another owner answers (G1)',
      [(S + 'Pass.swift', '        if c.obs.answering != nil { return PassResult(clear, .anotherOwner) }\n        // What is not known is looked at again', '        // What is not known is looked at again')]),
     ('B33', 'a launch beside a supervisor',
-     [(S + 'Pass.swift', '        if c.obs.supervised { return PassResult(clear, .supervised) }\n', '')]),
+     [(S + 'Pass.swift', '        if (ordinary ? c.obs.primaryBlocked : c.obs.supervised) { return PassResult(clear, .supervised) }\n', '')]),
     ('B34', 'an unreadable pending record treated as absent',
      [(S + 'Pass.swift', 'records.launch.isNotKnown || records.pending.isNotKnown || obs.intent.isNotKnown {\n            return PassResult([], .needsAttention("records"))', 'records.launch.isNotKnown || obs.intent.isNotKnown {\n            return PassResult([], .needsAttention("records"))')]),
     ('B35', 'an unreadable exit record treated as a crash',
@@ -225,6 +226,18 @@ BUGS = [
     # B4 Telegram, implementation review round 2.
     ('B93', 'a Telegram operation admitted under another saved choice than the intro was made from',
      [(S + 'Requests.swift', '        guard !obs.intent.isNotKnown, obs.intent.value?.counter == seenCounter else { return .refused(.stale) }\n', '')]),
+    ('B94', 'an Off that was never sent counted as unanswered',
+     [(S + 'StopRules.swift', '            if c.obs.heldAttempt == attempt.id { timers.restart("silence:\\(attempt.id)", now: c.now) }\n', '')]),
+    ('B95', 'a night of sleep counted towards the limit for an answer',
+     [(S + 'Pass.swift', '        timers.wake(asleep: obs.asleep, now: obs.now)\n', '')]),
+    ('B96', 'crashes from weeks ago make the wait after a new one longer',
+     [(S + 'LaunchRules.swift', 'backoff[min(recent.count - 1,', 'backoff[min(l.crashes.count - 1,')]),
+    ('B97', 'the list of crashes grows without end',
+     [(S + 'LaunchRules.swift', 'l.crashes.filter { now - $0.at < crashWindow } + [', 'l.crashes + [')]),
+    ('B98', 'a Briglia that had been running is recorded as one that never answered',
+     [(S + 'Pass.swift', '            timers.restart("answered:\\(l.nonce)", now: c.now)\n', '')]),
+    ('B99', 'a Briglia that never answered is recorded as one that had been running',
+     [(S + 'Pass.swift', 'if timers.firstSeen["answered:\\(l.nonce)"] != nil { held.answered = true }', 'held.answered = true')]),
 ]
 
 
@@ -253,11 +266,20 @@ def failed_tests(log):
     return names
 
 
+def check_anchors():
+    stale = [f"{b[0]}: {rel}" for b in BUGS for rel, old, new in b[2] if old == new or (SRC / rel).read_text().count(old) != 1]
+    print("\n".join(stale + [f"{len(stale)} texts of {len(BUGS)} planted bugs do not occur exactly once"]))
+    return 1 if stale else 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default="")
+    ap.add_argument("--check-anchors", action="store_true", help="only check that every text to change is there exactly once")
     args = ap.parse_args()
     only = {x for x in args.only.split(",") if x}
+    if args.check_anchors:
+        return check_anchors()
     LOGS.mkdir(parents=True, exist_ok=True)
     build = ["nice", "-n", "19", "swift", "build", "-j", "2", "--build-tests"]
     test = ["nice", "-n", "19", "swift", "test", "-j", "2", "--skip-build"]

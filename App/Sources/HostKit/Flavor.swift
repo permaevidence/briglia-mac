@@ -184,6 +184,26 @@ public enum Flavor {
         #endif
     }
 
+    /// Why this build does not start on this Mac; nil when it may. The VM build uses the release's own places, so
+    /// opened by mistake outside a virtual Mac it would work on the real installation.
+    public static func startProblem() -> String? {
+        #if DRIVER
+        guard isVirtualMac() else { return "not_a_virtual_mac" }
+        #endif
+        return rootProblem()
+    }
+
+    #if DRIVER
+    static func isVirtualMac() -> Bool {
+        var present: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        if sysctlbyname("kern.hv_vmm_present", &present, &size, nil, 0) == 0, present == 1 { return true }
+        var model = [CChar](repeating: 0, count: 256)
+        size = model.count - 1
+        return sysctlbyname("hw.model", &model, &size, nil, 0) == 0 && String(cString: model).hasPrefix("VirtualMac")
+    }
+    #endif
+
     /// An absolute path with `.`, `..` and empty parts removed by its text alone: no link is resolved and the file
     /// system is not asked (Foundation's standardizing would also turn /private/var into /var).
     public static func lexical(_ path: String) -> String {
@@ -198,7 +218,7 @@ public enum Flavor {
 
     /// The folders of a lab or tester root that its app, its starter and the CLI it starts use.
     public static let checkedFolders = ["support", "support/host", "support/host/logs", "support/runs", "export", "data", "data/briglia",
-                                        "data/briglia/host", "config", "config/briglia", "cache", "tmp", "landing", "bin"]
+                                        "data/briglia/host", "data/briglia-profiles", "config", "config/briglia", "config/briglia-profiles", "cache", "tmp", "landing", "bin"]
 
     /// The root is reached through a link, or it or one of `checkedFolders` is a symbolic link (each may be missing:
     /// it is then created as a folder). A leftover link would lead the build's records, log and CLI elsewhere.

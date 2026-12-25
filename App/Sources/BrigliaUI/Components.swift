@@ -20,10 +20,12 @@ public struct PowerButton: View {
     private var pulsing: Bool { look == .pulsingOn || look == .pulsingOff }
 
     public var body: some View {
+        let compact = size <= 46
         Button(action: action) {
             ZStack {
                 if filled || look == .outlined {
-                    Circle().fill(Theme.halo).frame(width: size + 26, height: size + 26)
+                    let halo = size + (compact ? 10 : 26)
+                    Circle().fill(Theme.halo).frame(width: halo, height: halo)
                         .scaleEffect(pulsing && pulse ? 1.06 : 1)
                 }
                 Circle()
@@ -32,10 +34,10 @@ public struct PowerButton: View {
                     .shadow(color: .black.opacity(filled ? 0.16 : 0.07), radius: filled ? 10 : 6, y: 3)
                     .frame(width: size, height: size)
                 Image(systemName: "power")
-                    .font(.system(size: size * 0.33, weight: .medium))
+                    .font(.system(size: compact ? 20 : size * 0.33, weight: compact ? .semibold : .medium))
                     .foregroundStyle(symbol)
             }
-            .frame(width: size + 30, height: size + 30)
+            .frame(width: size + (compact ? 10 : 30), height: size + (compact ? 10 : 30))
             .opacity(look == .dimmed ? 0.55 : (pulsing && pulse ? 0.78 : 1))
             .contentShape(Circle())
         }
@@ -78,21 +80,27 @@ public struct Card<Content: View>: View {
     }
 }
 
-/// The filled chestnut button, and its quiet sibling.
+/// The filled chestnut button, its quiet sibling, and the red one that deletes. Unlike the system's, they keep their
+/// colour while another window is in front.
 public struct Pill: ButtonStyle {
     var filled: Bool
     var small: Bool
+    var danger: Bool
     @Environment(\.isEnabled) private var enabled
-    public init(filled: Bool = true, small: Bool = false) { self.filled = filled; self.small = small }
+    public init(filled: Bool = true, small: Bool = false, danger: Bool = false) {
+        self.filled = filled; self.small = small; self.danger = danger
+    }
     public func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(Theme.body(small ? 11.5 : 12.5, weight: .semibold))
             .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-            .foregroundStyle(filled ? Theme.onChestnut : Theme.ink)
+            // A red one names the assistant, and a long name wraps.
+            .fixedSize(horizontal: !danger, vertical: false)
+            .foregroundStyle(danger ? Color.white : filled ? Theme.onChestnut : Theme.ink)
             .padding(.horizontal, small ? 11 : 16)
             .padding(.vertical, small ? 5 : 8)
-            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(filled ? Theme.chestnut : Theme.surface))
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(danger ? Theme.danger : filled ? Theme.chestnut : Theme.surface))
             .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(filled ? .clear : Theme.line, lineWidth: 1))
             .opacity(enabled ? (configuration.isPressed ? 0.8 : 1) : 0.4)
     }
@@ -129,7 +137,12 @@ public struct Switch: View {
 public struct BannerView: View {
     var banner: Banner
     var perform: (Action) -> Void
-    public init(_ banner: Banner, perform: @escaping (Action) -> Void) { self.banner = banner; self.perform = perform }
+    var wrapActions: Bool
+    public init(_ banner: Banner, wrapActions: Bool = false, perform: @escaping (Action) -> Void) {
+        self.banner = banner
+        self.wrapActions = wrapActions
+        self.perform = perform
+    }
 
     private var symbol: String {
         switch banner.icon {
@@ -142,6 +155,15 @@ public struct BannerView: View {
         }
     }
 
+    @ViewBuilder private var actions: some View {
+        ForEach(banner.extra, id: \.label) { extra in
+            Button(extra.label) { perform(extra.action) }.buttonStyle(Pill(filled: false, small: true))
+        }
+        if let button = banner.button {
+            Button(button) { perform(banner.action) }.buttonStyle(Pill(small: true))
+        }
+    }
+
     public var body: some View {
         VStack(alignment: .trailing, spacing: 8) {
             HStack(alignment: .top, spacing: 9) {
@@ -149,13 +171,13 @@ public struct BannerView: View {
                 Text(banner.text).font(Theme.body(12.5)).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
-            HStack(spacing: 8) {
-                ForEach(banner.extra, id: \.label) { extra in
-                    Button(extra.label) { perform(extra.action) }.buttonStyle(Pill(filled: false, small: true))
+            if wrapActions {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { actions }
+                    VStack(alignment: .trailing, spacing: 8) { actions }
                 }
-                if let button = banner.button {
-                    Button(button) { perform(banner.action) }.buttonStyle(Pill(small: true))
-                }
+            } else {
+                HStack(spacing: 8) { actions }
             }
         }
         .padding(12)
@@ -174,6 +196,26 @@ public struct Question: Equatable, Sendable {
     public var cancel: String
     public var action: Action
     public var alternatives: [Banner.Extra] = []
+    /// The one assistant that the question names.
+    var character: AssistantCharacter?
+    /// For Terminal: what each command is for, and the command itself.
+    var commands: [Command] = []
+    struct Command: Equatable, Sendable { var text: String; var line: String }
+}
+
+/// A command to copy into Terminal, whole. One too long for the line breaks only before "daemon".
+private struct CommandText: View {
+    let line: String
+    var body: some View {
+        let path = line.components(separatedBy: " daemon")[0]
+        ViewThatFits(in: .horizontal) {
+            Text(verbatim: line).fixedSize()
+            // Only as wide as the path, so that the rest goes below it.
+            Text(verbatim: path + ".\n.").fixedSize().hidden().overlay(alignment: .topLeading) { Text(verbatim: line) }
+            Text(verbatim: line).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Theme.ink).textSelection(.enabled)
+    }
 }
 
 public struct QuestionSheet: View {
@@ -182,10 +224,15 @@ public struct QuestionSheet: View {
     public init(_ question: Question, answer: @escaping (Action?) -> Void) { self.question = question; self.answer = answer }
     public var body: some View {
         VStack(spacing: 10) {
-            Mascot(size: 44)
+            Mascot(size: 44, character: question.character ?? .bree)
             Text(question.title).font(Theme.body(13.5, weight: .semibold)).foregroundStyle(Theme.ink).multilineTextAlignment(.center)
-            Text(question.text).font(Theme.body(12)).foregroundStyle(Theme.soft).multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
+            if !question.text.isEmpty { sentence(question.text) }
+            ForEach(question.commands, id: \.line) { command in
+                VStack(spacing: 4) {
+                    sentence(command.text)
+                    CommandText(line: command.line)
+                }
+            }
             if let detail = question.detail {
                 Text(detail).font(Theme.body(11.5)).foregroundStyle(Theme.faint).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }
@@ -208,5 +255,10 @@ public struct QuestionSheet: View {
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.line, lineWidth: 1))
         .compositingGroup()
         .shadow(color: .black.opacity(0.25), radius: 24, y: 10)
+    }
+
+    private func sentence(_ text: String) -> some View {
+        Text(text).font(Theme.body(12)).foregroundStyle(Theme.soft).multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }

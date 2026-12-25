@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import HostKit
 import StarterCore
@@ -29,12 +30,18 @@ extension AppModel {
     /// The ChatGPT page's events (called from `provider(_:)`).
     func signInEvent(_ event: ProviderEvent) {
         switch event {
-        case .signIn: startSignIn()
+        case .signIn, .savedAccount, .differentAccount, .recoverAccount, .confirmAccountSwitch:
+            guard var sheet = settings.providers.sheet, sheet.page == .chatgpt, !sheet.busy,
+                  !providerChangeBlocked, !settings.providers.readFailed else { return }
+            let choice = sheet.signIn.select(event, current: settings.providers.status?.chatgptAccount,
+                                             assistant: signInAssistant)
+            settings.providers.sheet = sheet
+            if let choice { startSignIn(choice) }
         case .startAgain: startAgain()
         case .cancelSignIn: cancelSignIn()
         case .signInPaste(let text):
             guard let attempt = settings.providers.sheet?.signIn.attempt else { return }
-            updateSignIn(attempt) { $0.paste = String(text.prefix(4000)) }
+            updateSignIn(attempt) { $0.paste = SignIn.containsHint(text) ? "" : String(text.prefix(4000)) }
         case .sendPaste: sendPaste()
         case .addVoiceKey:
             guard settings.providers.sheet != nil else { return }
@@ -50,26 +57,60 @@ extension AppModel {
 
     // MARK: Starting
 
+    // The window's display name can be a placeholder while discovery is incomplete.
+    var signInAssistant: String? {
+        snapshot?.owner?.display.assistantName ?? snapshot?.stored?.display.assistantName
+    }
+
+    private func currentAccountChoice(_ start: SignIn.BrowserStart) -> Bool {
+        if start.different && (providerChangeBlocked || settings.providers.readFailed) { return false }
+        return start.matches(settings.providers.status?.chatgptAccount, assistant: signInAssistant)
+    }
+
+    private func accountChanged() {
+        settings.providers.sheet?.signIn = SignIn()
+        settings.providers.sheet?.status = "account_changed"
+    }
+
     /// Who owns the attempt is learned from the reply: a running Briglia answers a forwarded start at once; `no_owner`
     /// means no Briglia runs, and the app's own child takes it.
-    func startSignIn() {
+    private func startSignIn(_ choice: SignIn.BrowserStart) {
         // A sign-in saves a provider: like any change, one at a time and on a fresh list.
-        guard settings.providers.sheet != nil, !providerChangeBlocked else { return }
+        guard settings.providers.sheet?.page == .chatgpt, !providerChangeBlocked, !settings.providers.readFailed else { return }
+        signInRestartWanted = nil
+        guard currentAccountChoice(choice) else { return accountChanged() }
         // An earlier child of this app that has not ended yet, or one an earlier run of the app recorded that may still
         // run: no second one beside it, and its record is never written over (round 1, finding 4; round 2, note 3).
         guard signInSession == nil, !earlierChildMayRun() else {
             settings.providers.sheet?.status = "earlier_sign_in"
             return
         }
-        signInRestartWanted = nil
         signInAttempt += 1
         let attempt = signInAttempt
         settings.providers.sheet?.signIn = SignIn()
+        settings.providers.sheet?.signIn.start = choice
         settings.providers.sheet?.signIn.attempt = attempt
         settings.providers.sheet?.signIn.signedInBefore = chatgptSignedIn
         settings.providers.sheet?.signIn.phase = "starting"
         settings.providers.sheet?.status = nil
-        apply(["action": "siwc_start", "mode": "browser"], operation: "subscription", limit: 30) { [weak self] reply in
+        // Someone else can change the roster while the confirmation is on screen.
+        // Check a fresh read before sending a switch, including a restarted one.
+        if choice.different {
+            loadProviders { [weak self] fresh in
+                guard let self, self.shows(attempt), self.settings.providers.sheet?.signIn.phase == "starting" else { return }
+                guard fresh, !self.providerChangeBlocked, !self.settings.providers.readFailed,
+                      self.signInSession == nil, !self.earlierChildMayRun(),
+                      self.currentAccountChoice(choice) else { return self.accountChanged() }
+                self.settings.providers.sheet?.signIn.signedInBefore = self.chatgptSignedIn
+                self.sendSignInStart(choice, attempt: attempt)
+            }
+        } else {
+            sendSignInStart(choice, attempt: attempt)
+        }
+    }
+
+    private func sendSignInStart(_ choice: SignIn.BrowserStart, attempt: Int) {
+        apply(choice.request(wait: false), operation: "subscription", limit: 30) { [weak self] reply in
             guard let self else { return }
             guard self.shows(attempt), self.settings.providers.sheet?.signIn.phase == "starting" else {
                 // Nobody waits for this attempt any more (the sheet was closed): one a running Briglia opened is cancelled.
@@ -96,7 +137,7 @@ extension AppModel {
         default:
             updateSignIn(attempt) { s in
                 s.phase = "ended"
-                s.message = ((reply?["error"] as? [String: Any])?["message"] as? String) ?? reply?["message"] as? String
+                s.message = s.safeMessage(((reply?["error"] as? [String: Any])?["message"] as? String) ?? reply?["message"] as? String)
             }
         }
     }
@@ -105,7 +146,7 @@ extension AppModel {
     /// Briglia. Asked, never assumed: only an attempt it has waiting is taken up; anything else is a start that did not
     /// happen.
     private func reconcileLostStart(_ attempt: Int) {
-        apply(["action": "siwc_status"], operation: "subscription", limit: 20) { [weak self] status in
+        apply(SignIn.statusRequest, operation: "subscription", limit: 20) { [weak self] status in
             guard let self else { return }
             let state = status?["owner"] as? String == "daemon" ? status?["state"] as? String : nil
             guard self.shows(attempt), self.settings.providers.sheet?.signIn.phase == "starting" else {
@@ -115,7 +156,7 @@ extension AppModel {
                 if state == "waiting" { self.cancelUnshown(pending: status?["pending"] as? String, record: nil) }
                 return
             }
-            if state == "waiting" || state == "finishing" { return self.daemonStarted(status ?? [:], attempt: attempt) }
+            if state == "waiting" || state == "finishing" { return self.daemonStarted(status ?? [:], attempt: attempt, immediate: false) }
             self.updateSignIn(attempt) { $0.phase = "ended"; $0.message = nil }
         }
     }
@@ -150,8 +191,11 @@ extension AppModel {
         return reply["pending"] as? String != pending
     }
 
-    private func daemonStarted(_ reply: [String: Any], attempt: Int) {
+    private func daemonStarted(_ reply: [String: Any], attempt: Int, immediate: Bool = true) {
         let state = reply["state"] as? String
+        guard let signIn = settings.providers.sheet?.signIn, signIn.acceptsPending(reply["pending"] as? String) else {
+            return updateSignIn(attempt) { $0.phase = "ended" }
+        }
         if let state, SignIn.finalStates.contains(state) {
             updateSignIn(attempt) { $0.owner = .daemon; $0.daemonPending = reply["pending"] as? String }
             // A start refused before there was an attempt has no id. A login saved by another
@@ -168,8 +212,13 @@ extension AppModel {
             DaemonSignInFile.write(record, daemonSignInFile)
             return pollDaemonSignIn(attempt)
         }
-        guard state == "waiting", let text = reply["url"] as? String, let url = URL(string: text), SignIn.acceptsAddress(url) else {
-            return updateSignIn(attempt) { $0.phase = "ended"; $0.message = reply["message"] as? String }
+        guard state == "waiting", let text = reply["url"] as? String, let url = URL(string: text),
+              SignIn.acceptsAddress(url, immediate: immediate && signIn.start.account != nil) else {
+            return updateSignIn(attempt) { $0.phase = "ended"; $0.message = $0.safeMessage(reply["message"] as? String) }
+        }
+        if signIn.start.account != nil && !currentAccountChoice(signIn.start) {
+            accountChanged()
+            return cancelUnshown(pending: reply["pending"] as? String, record: nil)
         }
         let record = DaemonSignInRecord(pending: reply["pending"] as? String, expiresAt: expires)
         updateSignIn(attempt) { s in
@@ -178,9 +227,28 @@ extension AppModel {
         // Kept for the next launch, should the app end meanwhile (the attempt is the running Briglia's: losing this note
         // loses only that later notice, never the attempt or what it saves).
         DaemonSignInFile.write(record, daemonSignInFile)
-        _ = open(.link(url))
+        openSignInAddress(url)
         armLate(attempt)
         pollDaemonSignIn(attempt)
+    }
+
+    private func openSignInAddress(_ url: URL) {
+        guard SignIn.containsHint(url.absoluteString) else {
+            _ = open(.link(url))
+            return
+        }
+        // Never dispatch account hints to a registered URL handler, a stand-in or a lab logger.
+        // Deliver the URL directly to Safari via Launch Services, without process arguments.
+        #if !DRIVER
+        guard live, !Flavor.isLab, !outside.lab, outside.workspace == nil, SignIn.acceptsAddress(url) else { return }
+        reached.insert("workspace")
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.addsToRecentItems = false
+        configuration.allowsRunningApplicationSubstitution = false
+        configuration.promptsUserIfNeeded = false
+        NSWorkspace.shared.open([url], withApplicationAt: URL(fileURLWithPath: "/Applications/Safari.app"),
+                                configuration: configuration, completionHandler: nil)
+        #endif
     }
 
     /// The daemon's attempt, asked about every two seconds until it ends.
@@ -189,7 +257,7 @@ extension AppModel {
             guard let self, self.shows(attempt), let s = self.settings.providers.sheet?.signIn, s.owner == .daemon,
                   ["waiting", "finishing", "cancelling"].contains(s.phase ?? "") else { return }
             let named = self.daemonNamesAttempts
-            self.apply(["action": "siwc_status"], operation: "subscription", limit: 20) { [weak self] reply in
+            self.apply(SignIn.statusRequest, operation: "subscription", limit: 20) { [weak self] reply in
                 guard let self, self.followsAttempt(reply, attempt: attempt, named: named) else { return }
                 self.daemonStatus(reply, attempt: attempt)
             }
@@ -274,17 +342,10 @@ extension AppModel {
     }
 
     private func sendPaste() {
-        guard let s = settings.providers.sheet?.signIn, s.owner == .daemon, s.phase == "waiting", !s.paste.isEmpty else { return }
-        let attempt = s.attempt
-        let text = s.paste
-        updateSignIn(attempt) { $0.paste = ""; $0.phase = "finishing" }
         let named = daemonNamesAttempts
-        let body: [String: Any]
-        if named, let pending = s.daemonPending {
-            body = ["action": "siwc_paste_attempt", "text": text, "pending": pending]
-        } else {
-            body = ["action": "siwc_paste", "text": text]
-        }
+        guard let s = settings.providers.sheet?.signIn, let body = s.pasteRequest(named: named) else { return }
+        let attempt = s.attempt
+        updateSignIn(attempt) { $0.paste = ""; $0.phase = "finishing" }
         apply(body, operation: "subscription", limit: 60) { [weak self] reply in
             guard let self, self.followsAttempt(reply, attempt: attempt, named: named) else { return }
             let phase = self.settings.providers.sheet?.signIn.phase
@@ -301,6 +362,7 @@ extension AppModel {
     // MARK: The app's own child owns the attempt (no Briglia runs)
 
     private func startChild(_ attempt: Int) {
+        guard let choice = settings.providers.sheet?.signIn.start, currentAccountChoice(choice) else { return accountChanged() }
         let named = cliNamesAttempts
         let authorize: @MainActor (URL, Int, String?) -> Void = { [weak self] url, expires, pending in
             self?.childAuthorized(url, expires: expires, pending: pending, attempt: attempt)
@@ -316,7 +378,8 @@ extension AppModel {
             guard let executable = snapshot?.adoption?.executable, Finder.pathProblem(executable, home: home) == nil else {
                 return updateSignIn(attempt) { $0.phase = "ended" }
             }
-            session = SignInChild.start(executable: executable, environment: cliEnvironment(), authorize: authorize, ended: ended)
+            session = SignInChild.start(executable: executable, environment: cliEnvironment(), choice: choice,
+                                        authorize: authorize, ended: ended)
         }
         guard let session else { return updateSignIn(attempt) { $0.phase = "ended" } }
         signInSession = session
@@ -342,6 +405,8 @@ extension AppModel {
             // Nobody waits for this attempt any more: its child ends now.
             return session.cancel()
         }
+        guard let choice = settings.providers.sheet?.signIn.start, currentAccountChoice(choice),
+              SignIn.acceptsAddress(url, immediate: choice.account != nil) else { return stopUnrecorded(session, attempt) }
         guard let seen = session.capture(), seen.seen.boot != Proc.unknownBoot else { return stopUnrecorded(session, attempt) }
         let record = SignInChildRecord(identity: seen.identity, unique: seen.seen.unique, imageVersion: seen.seen.imageVersion, expiresAt: expires)
         guard SignInChildFile.write(record, signInRecordFile), SignInChildFile.read(signInRecordFile) == record else {
@@ -349,7 +414,7 @@ extension AppModel {
         }
         signInChildRecord = record
         updateSignIn(attempt) { s in s.phase = "waiting"; s.owner = .child; s.expiresAt = expires; s.childPending = pending }
-        _ = open(.link(url))
+        openSignInAddress(url)
         armLate(attempt)
     }
 
@@ -396,7 +461,7 @@ extension AppModel {
                 return
             }
             if let error {
-                return updateSignIn(attempt) { s in s.phase = "ended"; s.message = error["message"] as? String; s.awaitingChild = false }
+                return updateSignIn(attempt) { s in s.phase = "ended"; s.message = s.safeMessage(error["message"] as? String); s.awaitingChild = false }
             }
             // A final answer of its own: said below, as any ending.
         }
@@ -418,10 +483,9 @@ extension AppModel {
         if s.restarting, final["state"] as? String == "cancelled", final["outcome"] as? String == "cancelled" {
             // Known cancelled: the page is its plain self again, closable, whatever follows (round 2, finding 1). The new
             // attempt begins now, or once the list is fresh again (on this sheet only: it keeps the attempt's number).
-            var blank = SignIn()
-            blank.attempt = attempt
-            settings.providers.sheet?.signIn = blank
-            if providerChangeBlocked { signInRestartWanted = attempt } else { startSignIn() }
+            settings.providers.sheet?.signIn = s.awaitingRestart()
+            signInRestartWanted = attempt
+            resumeSignInRestart()
             return
         }
         signInEnded(final, attempt: attempt)
@@ -446,10 +510,23 @@ extension AppModel {
         stopChild(s.attempt, restart: true)
     }
 
+    private func resumeSignInRestart() {
+        guard let wanted = signInRestartWanted, shows(wanted), !providerChangeBlocked, !settings.providers.readFailed else { return }
+        // Once the list is fresh, consume the restart even if its evidence changed.
+        // A later matching status must not revive discarded consent.
+        signInRestartWanted = nil
+        guard let choice = settings.providers.restartChoice(wanted: wanted) else { return accountChanged() }
+        startSignIn(choice)
+    }
+
     // MARK: Cancelling and ending
 
     private func cancelSignIn() {
         guard let s = settings.providers.sheet?.signIn else { return }
+        if s.proposal != nil {
+            _ = settings.providers.sheet?.signIn.select(.cancelSignIn, current: nil)
+            return
+        }
         let attempt = s.attempt
         switch s.owner {
         case .daemon?:
@@ -469,7 +546,7 @@ extension AppModel {
                 }
                 // "idle" (the attempt had already ended: perhaps signed in), still finishing, or no answer: what became of
                 // it is asked, never assumed (round 1, finding 1).
-                self.apply(["action": "siwc_status"], operation: "subscription", limit: 20) { [weak self] status in
+                self.apply(SignIn.statusRequest, operation: "subscription", limit: 20) { [weak self] status in
                     guard let self, self.followsAttempt(status, attempt: attempt, named: expectsID),
                           named || self.settings.providers.sheet?.signIn.phase == "cancelling" else { return }
                     self.daemonStatus(status, attempt: attempt)
@@ -488,6 +565,7 @@ extension AppModel {
     /// sign-in that did complete meanwhile is said in the pane.
     func abandonSignIn() {
         guard let s = settings.providers.sheet?.signIn, s.attempt != 0 else { return }
+        if signInRestartWanted == s.attempt { signInRestartWanted = nil }
         if s.owner == .daemon, ["waiting", "finishing", "cancelling"].contains(s.phase ?? "") {
             cancelUnshown(pending: s.daemonPending, record: s.daemonRecord)
         } else if signInSessionAttempt == s.attempt, let session = signInSession, s.phase != "ended" || s.awaitingChild {
@@ -504,7 +582,7 @@ extension AppModel {
         if let request = namedCancel(pending) {
             return apply(request, operation: "subscription", limit: 20) { reply in then(.named, reply) }
         }
-        apply(["action": "siwc_status"], operation: "subscription", limit: 20) { [weak self] status in
+        apply(SignIn.statusRequest, operation: "subscription", limit: 20) { [weak self] status in
             guard let self else { return }
             let state = status?["owner"] as? String == "daemon" ? status?["state"] as? String : nil
             let theirs = status?["pending"] as? String
@@ -539,7 +617,7 @@ extension AppModel {
         guard let s = settings.providers.sheet?.signIn, s.owner == .daemon, ["waiting", "finishing", "cancelling"].contains(s.phase ?? "") else { return }
         let named = namedCancel(s.daemonPending)
         if named == nil {
-            let status = applyNow(["action": "siwc_status"], operation: "subscription", limit: 2)
+            let status = applyNow(SignIn.statusRequest, operation: "subscription", limit: 2)
             let state = status?["owner"] as? String == "daemon" ? status?["state"] as? String : nil
             let theirs = status?["pending"] as? String
             guard let state, ["waiting", "finishing", "cancelling"].contains(state), s.daemonPending == nil || theirs == nil || theirs == s.daemonPending else { return }
@@ -564,7 +642,8 @@ extension AppModel {
 
     private func signInEnded(_ reply: [String: Any], attempt: Int, refusedStart: Bool = false) {
         guard shows(attempt) else { return }
-        let state = reply["state"] as? String, outcome = reply["outcome"] as? String, message = reply["message"] as? String
+        let state = reply["state"] as? String, outcome = reply["outcome"] as? String
+        let message = settings.providers.sheet?.signIn.safeMessage(reply["message"] as? String)
         let daemon = settings.providers.sheet?.signIn.owner == .daemon
         // Only this attempt's own record goes (round 3, note): a start refused while an earlier attempt still runs leaves
         // that attempt's record.
@@ -622,6 +701,7 @@ extension AppModel {
             settings.providers.sheet?.status = earlierChildMayRun() ? "earlier_sign_in" : nil
         }
         guard fresh else { return }
+        if settings.providers.sheet?.status == "account_changed" { settings.providers.sheet?.status = nil }
         let signedIn = chatgptSignedIn
         // An ending nobody was shown: said from this read, begun after it (round 2, finding 3).
         if let pending = earlierEnding, seq > pending.seq {
@@ -631,11 +711,7 @@ extension AppModel {
         // "You are signed in" holds only while the list says so (a sign-out later ends it).
         if settings.providers.earlierSignInNote == "signed_in", !signedIn { settings.providers.earlierSignInNote = nil }
         // A Start again that waited for a fresh list, on the same sheet (round 2, finding 1).
-        if let wanted = signInRestartWanted, let sheet = settings.providers.sheet, sheet.page == .chatgpt, sheet.signIn.attempt == wanted,
-           sheet.signIn.phase == nil, !providerChangeBlocked {
-            signInRestartWanted = nil
-            startSignIn()
-        }
+        resumeSignInRestart()
     }
 
     /// The list shown has the official ChatGPT login (the one a sign-in here makes).
@@ -720,7 +796,7 @@ extension AppModel {
         let cancel = cancelAgain || marker != earlierDaemonNamed ? namedCancel(marker.pending) : nil
         if cancel != nil { earlierDaemonNamed = marker }
         let named = marker == earlierDaemonNamed
-        apply(cancel ?? ["action": "siwc_status"], operation: "subscription", limit: 20) { [weak self] reply in
+        apply(cancel ?? SignIn.statusRequest, operation: "subscription", limit: 20) { [weak self] reply in
             guard let self else { return }
             self.earlierDaemonAsking = false
             if let s = self.settings.providers.sheet?.signIn, s.owner == .daemon, s.phase != "ended", s.phase != nil { return }

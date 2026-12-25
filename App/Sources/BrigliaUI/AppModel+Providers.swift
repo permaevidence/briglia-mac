@@ -454,7 +454,8 @@ extension AppModel {
             if var sheet = pane.sheet, sheet.status == "restart_needed" { sheet.status = nil; pane.sheet = sheet }
         case .openFullSettings:
             openFullSettings()
-        case .signIn, .cancelSignIn, .signInLate, .signInPaste, .sendPaste, .startAgain, .addVoiceKey, .skipVoiceKey, .cancelEarlierSignIn:
+        case .savedAccount, .differentAccount, .recoverAccount, .confirmAccountSwitch,
+             .signIn, .cancelSignIn, .signInLate, .signInPaste, .sendPaste, .startAgain, .addVoiceKey, .skipVoiceKey, .cancelEarlierSignIn:
             settings.providers = pane
             return signInEvent(event)
         }

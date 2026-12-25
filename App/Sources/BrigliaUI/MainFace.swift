@@ -114,6 +114,7 @@ public struct MainFace: Equatable, Sendable {
     /// The row of the plan's table that matched, for tests and for the screenshot names.
     public var row: String
     public var name: String
+    var character = AssistantCharacter.bree
     public var button: ButtonLook
     public var buttonLabel: String
     public var press: Action
@@ -125,6 +126,13 @@ public struct MainFace: Equatable, Sendable {
     public var provider: String
     var providerAction: Action { .chooseRoute }
     public var talk: String
+    var hasExtras = false
+    /// What the button does comes from a status that is a moment too old. A press waits for the next one.
+    var awaitsStatus = false
+    /// Off would ask first, only because the status is a moment too old. When it was read, nobody was working.
+    var asksByAge = false
+    /// Why nothing about the assistants can be changed or added now, where the person can end or await that.
+    var hint: String?
     var update: UpdateRow?
     var updateAction: Action? { update?.button.map { .update($0.command) } }
 }
@@ -149,6 +157,13 @@ public struct WindowInput: Equatable, Sendable {
     /// The CLI could not record that its tools are wanted (plan §21.7; B2b round 2, note): said, with [Try again].
     public var toolsNotMarked: Bool
     var update: UnifiedUpdate?
+    var monotonicNow: Double?
+    /// Several assistants are on their way on or off.
+    var turning: Bool?
+    /// The assistants that are open in a Terminal window of their own, by name.
+    var openInTerminal: [String] = []
+    /// Other assistants than the first one still run although the app's background part is gone.
+    var othersRunning = false
     public init(snapshot: Snapshot?, background: BackgroundItem = .enabled, sameViewFor: Int = 0,
                 documents: DocumentsAccess = .allowed, fullAccess: Bool = false, registrationExpected: Bool = false, leave: LeaveFace? = nil,
                 pairingWindowOpen: Bool = false, toolsNotMarked: Bool = false) {
@@ -171,7 +186,51 @@ public enum WindowModel {
 
     public static func face(_ input: WindowInput, lang: Lang) -> MainFace {
         var base = stateFace(input, lang: lang)
+        let character = input.snapshot?.owner?.display.character ?? input.snapshot?.stored?.display.character
+        base.character = character.flatMap(AssistantCharacter.init(rawValue:)) ?? .bree
+        base.hasExtras = input.snapshot?.firstIsAlone == false
+        if base.press.isPowerRequest, let s = input.snapshot, s.extras != nil {
+            let clock = input.monotonicNow ?? Driver.monotonicSeconds(), enabled = input.background == .enabled
+            let seen = BreeObservation.shownAt(s.ownerObservedAt, now: clock)
+            base.awaitsStatus = CompanionPower.resolve(s, enabled: enabled, now: seen) != CompanionPower.resolve(s, enabled: enabled, now: clock)
+                && !CompanionPower.offPossible(s, enabled: enabled, now: clock)
+            if case .askBusy = base.press { base.asksByAge = s.isIdleButOld(at: clock) }
+        }
+        if base.hasExtras {
+            let l = L(lang)
+            switch base.press {
+            case .start: base.buttonLabel = l("Turn all assistants on", "Accendi tutti gli assistenti")
+            case .stop, .askBusy, .turnOffAnyway: base.buttonLabel = l("Turn all assistants off", "Spegni tutti gli assistenti")
+            default: break
+            }
+        }
+        // Nothing else is said in between.
+        if let on = input.turning, (on ? ["8", "13", "15", "16"] : ["5", "6", "7", "13", "16"]).contains(base.row) {
+            let l = L(lang)
+            (base.row, base.button, base.line) = (on ? "7" : "3", on ? .pulsingOn : .pulsingOff, "")
+            base.title = on ? l("Starting…", "Avvio…") : l("Turning off…", "Spegnimento…")
+        }
+        if base.hasExtras, ["4", "5", "6", "7", "15"].contains(base.row) {
+            let l = L(lang)
+            if ["5", "6"].contains(base.row), input.snapshot?.extras?.rows.isEmpty == false {
+                base.title = l("Your assistants are on", "I tuoi assistenti sono accesi")
+                if base.lineAction == nil {
+                    base.line = base.row == "5" ? l("There is work in progress.", "C'è un lavoro in corso.")
+                        : l("Working in the background. You can close this window.", "Lavorano in background. Puoi chiudere questa finestra.")
+                }
+            }
+            if base.row == "15", input.snapshot?.extras?.rows.contains(where: { $0.state == "elsewhere" }) == true {
+                let names = input.openInTerminal
+                base.title = l("Not all assistants are off", "Non tutti gli assistenti sono spenti")
+                base.line = names.isEmpty ? l("One is still open in its own Terminal window.", "Uno è ancora in una sua finestra del Terminale.")
+                    : openLine(names, l)
+            } else if base.row == "15" {
+                base.title = l("All assistants are off", "Tutti gli assistenti sono spenti")
+                base.line = l("Turn them on to get started.", "Accendili per iniziare.")
+            }
+        }
         base.update = input.update?.row(L(lang, name: base.name))
+        base.hint = hint(base, input.snapshot, L(lang, name: base.name))
         guard let leave = input.leave else { return base }
         return leaving(base, leave, L(lang, name: name(input.snapshot)))
     }
@@ -180,8 +239,10 @@ public enum WindowModel {
     /// for, the face is the state's own, with the leave's banner, and On is not offered.
     static func leaving(_ base: MainFace, _ leave: LeaveFace, _ l: L) -> MainFace {
         var f = base
+        if leave.others { f.name = l("Your assistants", "I tuoi assistenti") }
         f.lineAction = nil
         f.update = nil
+        f.hint = nil
         let cancel = Banner.Extra(label: l("Cancel", "Annulla"), action: .leaveCancel)
         guard let phase = leave.phase else {
             f.row = "24"; f.button = .attention; f.press = .none; f.buttonLabel = ""
@@ -203,14 +264,18 @@ public enum WindowModel {
                                                           "L'app non riesce a capire se questo è il Briglia che hai scelto di non usare più. Annulla, poi scegli di nuovo Smetti di usare l'app in Impostazioni › Avanzate."),
                                   button: l("Cancel", "Annulla"), action: .leaveCancel)
             } else if leave.stuck {
-                f.banner = Banner(icon: .warning, text: l("{name} was not turned off, so the app is still in use.", "{name} non è stato spento, quindi l'app è ancora in uso."),
+                f.banner = Banner(icon: .warning, text: leave.others
+                                    ? l("Not all assistants were turned off, so the app is still in use.", "Non tutti gli assistenti sono stati spenti, quindi l'app è ancora in uso.")
+                                    : l("{name} was not turned off, so the app is still in use.", "{name} non è stato spento, quindi l'app è ancora in uso."),
                                   button: l("Try again", "Riprova"), action: .leaveTryAgain, extra: [cancel])
             } else if leave.waitingForStarter {
                 f.banner = Banner(icon: .clock, text: l("Stopping using the app: waiting for Briglia's background part to answer.",
                                                         "Abbandono dell'app: in attesa che risponda la parte in background di Briglia."),
                                   button: nil, action: .none, extra: [cancel])
             } else {
-                f.banner = Banner(icon: .clock, text: l("Stopping using the app: turning {name} off first.", "Abbandono dell'app: prima si spegne {name}."),
+                f.banner = Banner(icon: .clock, text: leave.others
+                                    ? l("Stopping using the app: turning your assistants off first.", "Abbandono dell'app: prima si spengono i tuoi assistenti.")
+                                    : l("Stopping using the app: turning {name} off first.", "Abbandono dell'app: prima si spegne {name}."),
                                   button: nil, action: .none, extra: [cancel])
             }
             return f
@@ -223,8 +288,9 @@ public enum WindowModel {
         case .done:
             f.row = "22"; f.button = .off; f.press = .none; f.buttonLabel = ""
             f.title = l("You stopped using the app", "Hai smesso di usare l'app")
-            f.line = l("{name} is off and won't start when you log in.", "{name} è spento e non partirà quando accedi.")
-            f.banner = Banner(icon: .terminal, text: l("{name} still works from Terminal.", "{name} funziona ancora dal Terminale."),
+            f.line = LeaveRules.doneLine(l, others: leave.others, open: leave.open)
+            f.banner = Banner(icon: .terminal, text: leave.others ? l("They still work from Terminal.", "Funzionano ancora dal Terminale.")
+                                : l("{name} still works from Terminal.", "{name} funziona ancora dal Terminale."),
                               button: l("Show how", "Mostra come"), action: .showLeaveResult,
                               extra: [Banner.Extra(label: l("Set up the app again", "Configura di nuovo l'app"), action: .leaveSetUpAgain)])
             return f
@@ -283,10 +349,12 @@ public enum WindowModel {
         // so nothing tells the app what runs: with no snapshot the window says what it knows (the app may
         // not run in the background) and claims neither "on" nor "off".
         func notAllowed(known: Bool) -> MainFace {
-            face("14", .dimmed,
+            let others = input.othersRunning ? " " + l("Your other assistants may keep running until you restart this Mac.",
+                                                      "Gli altri assistenti potrebbero restare in esecuzione finché non riavvii questo Mac.") : ""
+            return face("14", .dimmed,
                  known ? l("{name} is off", "{name} è spento") : l("Briglia cannot run in the background", "Briglia non può funzionare in background"),
                  known ? l("Briglia is not allowed to run in the background.", "Briglia non è autorizzato a funzionare in background.")
-                       : l("It is turned off in System Settings.", "È disattivato in Impostazioni di Sistema."),
+                       : l("It is turned off in System Settings.", "È disattivato in Impostazioni di Sistema.") + others,
                  press: .openLoginItems,
                  banner: Banner(icon: .clock, text: l("Allow Briglia to run in the background.", "Consenti a Briglia di funzionare in background."),
                                 button: l("Open Login Items", "Apri Elementi login"), action: .openLoginItems))
@@ -312,15 +380,29 @@ public enum WindowModel {
         let owner = s.owner
         let instance = owner?.instanceID
         let pending = s.pending
+        let clock = input.monotonicNow ?? Driver.monotonicSeconds()
+        // While the app only waits for the next answer, the window says what the last one said.
+        let seen = BreeObservation.shownAt(s.ownerObservedAt, now: clock)
+        let power = s.extras == nil ? nil : CompanionPower.resolve(s, enabled: input.background == .enabled, now: seen)
+        let several = s.extras?.rows.isEmpty == false
 
-        // Row 1: run by a supervisor together with other assistants. It wins over everything below.
-        if s.view == "supervised" || owner?.ownerKind == "supervised" || owner?.supervisor == true || s.stored?.supervisor == true {
-            return face("1", .dimmed, l("{name} runs together with your other assistants", "{name} è in esecuzione insieme agli altri tuoi assistenti"),
-                        l("Manage them in the full settings.", "Gestiscili dalle impostazioni complete."), press: .openFullSettings)
+        // A supervisor of the primary still wins. Older starters carry no
+        // separate proof, so their original rule applies unchanged.
+        if power == .supervised || (power == nil && (s.view == "supervised" || owner?.ownerKind == "supervised" ||
+            owner?.supervisor == true || s.stored?.supervisor == true)) {
+            // An older Briglia, or a program that is not this app's, runs them. Only its end frees them.
+            // While a runner beside our own first assistant can't be checked, nothing is said about whose it is.
+            let foreign = s.extras == nil || s.extras?.state == .foreign || (owner != nil && !s.ownerIsOwnChild)
+            // "There" is right only while `daemon --all` itself runs. Its assistants can outlive a window that was closed.
+            let line = owner?.ownerKind == "supervised" && owner?.supervisor == true ? WindowModel.startedOutside(l)
+                : foreign ? WindowModel.otherRunner(l) : l("Manage them in the full settings.", "Gestiscili dalle impostazioni complete.")
+            return face("1", .dimmed, WindowModel.runsTogether(l),
+                        line, press: .openFullSettings)
         }
 
         // Row 2: needs attention or repair, or a wait that has passed its bound.
-        if let attention = attention(s, input, l) {
+        let extrasAttention = power != nil && s.view == "needs_attention" && s.viewDetail == "extras"
+        if let attention = attention(s, input, l), !extrasAttention || !s.recordsReadable || s.lastError != nil {
             return face("2", .attention, l("{name} needs your attention", "{name} richiede la tua attenzione"), attention.text,
                         press: attention.banner.action, banner: attention.banner)
         }
@@ -328,9 +410,14 @@ public enum WindowModel {
         // Row 3: the starter is turning something off.
         if pending?.kind == "stop" {
             if s.view == "did_not_answer", let id = pending?.id {
+                // This confirmation is only for the recorded primary
+                // operation. A runner timeout never supplies such an ID.
+                let canConfirm = pending?.targetOwned == true && (power == nil ||
+                    (input.background == .enabled && (owner == nil || (s.ownerIsOwnChild && s.ownerParentedHere == true)) &&
+                     CompanionPower.fresh(s, now: clock)))
                 var banner = Banner(icon: .warning, text: l("{name} did not answer.", "{name} non ha risposto."),
-                                    button: pending?.targetOwned == true ? l("Turn off anyway", "Spegni comunque") : nil,
-                                    action: pending?.targetOwned == true ? .turnOffAnyway(id: id) : .none)
+                                    button: canConfirm ? l("Turn off anyway", "Spegni comunque") : nil,
+                                    action: canConfirm ? .turnOffAnyway(id: id) : .none)
                 banner.extra = [Banner.Extra(label: l("Cancel", "Annulla"), action: .cancel(id: id))]
                 return face("3", .pulsingOff, l("Turning off…", "Spegnimento…"), "", banner: banner)
             }
@@ -345,22 +432,85 @@ public enum WindowModel {
                         press: .cancel(id: id))
         }
 
+        if let power, power != .terminal {
+            // A pending hand-over keeps its cancellation, even when the
+            // runner is being checked and there is no safe power action.
+            var waiting = pending?.cancelling == true ? nil : waitingLine(pending, l, several: several)
+            if let p = pending, p.phase == "handover", !p.cancelling, waiting == nil {
+                waiting = (l("One moment…", "Un momento…"), .init(label: l("Cancel", "Annulla"), action: .cancel(id: p.id)))
+            }
+            switch power {
+            case .incomplete:
+                return face("2", .attention, l("Not all assistants are off", "Non tutti gli assistenti sono spenti"),
+                            l("Some assistants may still be running.", "Alcuni assistenti potrebbero essere ancora attivi."),
+                            press: .retry, banner: Banner(icon: .warning,
+                                text: l("Try again to turn them all off.", "Riprova per spegnerli tutti."),
+                                button: l("Try again", "Riprova"), action: .retry))
+            case .stopping:
+                return face("3", .pulsingOff, l("Turning off…", "Spegnimento…"),
+                            waiting?.0 ?? (input.turning == nil ? l("Checking that all assistants have stopped.", "Verifica che tutti gli assistenti siano spenti.") : ""),
+                            lineAction: waiting?.1)
+            case .checking, .unavailable:
+                if s.ownerOutdated, owner == nil, pending == nil { break }
+                if owner == nil, pending?.kind == "telegram", pending?.phase == "session",
+                   pending?.cancelling == false { break }
+                if input.background == .requiresApproval { return notAllowed(known: false) }
+                if CompanionPower.startsLater(s) {
+                    let long = (s.startTries ?? 0) >= 3
+                    return face("7", .pulsingOn, l("Starting…", "Avvio…"),
+                                long ? l("It is taking longer than usual.", "Ci vuole più del solito.") : "",
+                                press: .stop(instance: nil, confirmed: false),
+                                banner: long ? Banner(icon: .warning, text: l("Briglia keeps trying.", "Briglia continua a provare."),
+                                                      button: l("Try again", "Riprova"), action: .retry) : nil)
+                }
+                // Nobody can answer before the start is done. That is row 7, with its question about Documents.
+                if owner == nil, s.view == "starting", let launch = s.launch, launch.phase != "ended" { break }
+                // Nor while it waits to be started again after a crash: row 9.
+                if owner == nil, CompanionPower.startsAgain(s) { break }
+                if extrasAttention {
+                    return face("2", .attention, l("Checking that all are off", "Verifica che siano tutti spenti"),
+                                l("This can take a moment.", "Può volerci un momento."),
+                                lineAction: waiting?.1)
+                }
+                // Our own first assistant answers, so all of them can be turned off, whatever is known about the others.
+                var press = Action.none
+                if CompanionPower.offPossible(s, enabled: input.background == .enabled, now: clock) {
+                    press = s.work(at: clock) == .idle ? .stop(instance: instance, confirmed: false) : .askBusy(instance: instance)
+                }
+                if pending == nil, input.turning == nil, power == .unavailable || (press != .none && s.extras?.state == .unavailable) {
+                    let title = l("Can't check the other assistants", "Impossibile verificare gli altri assistenti")
+                    let again = l("Try again to check their status.", "Riprova per verificarne lo stato.")
+                    guard press != .none else { return face("2", .attention, title, again, press: .retry) }
+                    return face("2", .attention, title, l("{name} is on.", "{name} è acceso."), press: press,
+                                banner: Banner(icon: .warning, text: again, button: l("Try again", "Riprova"), action: .retry))
+                }
+                return face("16", .dimmed, l("Checking assistants…", "Verifica degli assistenti…"),
+                            waiting?.0 ?? "", press: press, lineAction: waiting?.1)
+            case .running, .off, .terminal, .supervised: break
+            }
+        }
+
         // Rows 4–6: the starter's own child is ready.
         if let owner, s.ownerIsOwnChild {
             let banner = banners(s, input, l, terminal: false)
             // A waiting operation is part of the state on whichever row applies: its Cancel is never hidden.
-            let waiting = waitingLine(pending, l)
+            let waiting = waitingLine(pending, l, several: several)
+            let note = waiting?.0 ?? (s.extras?.state == .leaving
+                ? l("Your other assistants finish their work in Terminal, then they go on here.",
+                    "Gli altri assistenti finiscono il lavoro nel Terminale, poi continuano qui.") : nil)
             if owner.mode == "setup" {
                 return face("4", .on, l("{name} is on, but cannot think yet", "{name} è acceso, ma non può ancora pensare"),
                             waiting?.0 ?? l("It needs an AI provider.", "Ha bisogno di un fornitore di AI."),
                             press: .stop(instance: instance, confirmed: false), banner: banner, lineAction: waiting?.1)
             }
-            if owner.taskActive {
-                return face("5", .on, on, waiting?.0 ?? l("Busy with a task right now.", "In questo momento sta svolgendo un lavoro."),
-                            press: .askBusy(instance: instance), banner: banner, lineAction: waiting?.1)
+            // The words go by what is shown, the button by how old that is.
+            let press = s.work(at: clock) == .idle ? Action.stop(instance: instance, confirmed: false) : .askBusy(instance: instance)
+            if s.work(at: seen) == .running {
+                return face("5", .on, on, note ?? l("Busy with a task right now.", "In questo momento sta svolgendo un lavoro."),
+                            press: press, banner: banner, lineAction: waiting?.1)
             }
-            return face("6", .on, on, waiting?.0 ?? l("Working in the background. You can close this window.", "Lavora in background. Puoi chiudere questa finestra."),
-                        press: .stop(instance: instance, confirmed: false), banner: banner, lineAction: waiting?.1)
+            return face("6", .on, on, note ?? l("Working in the background. You can close this window.", "Lavora in background. Puoi chiudere questa finestra."),
+                        press: press, banner: banner, lineAction: waiting?.1)
         }
 
         // Rows 10 and 11: another ready owner answers.
@@ -406,8 +556,7 @@ public enum WindowModel {
         }
 
         // Row 9: the child ended unexpectedly; the backoff or the clean-up is running.
-        if pending == nil, s.desired == "running", let launch = s.launch, launch.phase == "ended", launch.crashes > 0, launch.hold == nil,
-           s.view == "starting" || s.view == "one_moment" {
+        if CompanionPower.startsAgain(s) {
             return face("9", .pulsingOff, l("{name} stopped unexpectedly", "{name} si è fermato in modo inatteso"),
                         l("Starting it again…", "Riavvio in corso…"), press: .stop(instance: nil, confirmed: false))
         }
@@ -421,6 +570,10 @@ public enum WindowModel {
                             l("Finish it in the pairing window.", "Completalo nella finestra di abbinamento."))
             }
             if p.phase == "session" {
+                if power != nil {
+                    return face("25", .dimmed, l("Telegram pairing was not finished", "L'abbinamento di Telegram non è stato completato"),
+                                "", lineAction: Banner.Extra(label: l("Continue…", "Continua…"), action: .pair))
+                }
                 return face("25", .off, l("Telegram pairing was not finished", "L'abbinamento di Telegram non è stato completato"),
                             s.desired == "running" ? l("{name} stays off until you choose.", "{name} resta spento finché non scegli.")
                                                    : l("{name} is off.", "{name} è spento."),
@@ -454,13 +607,55 @@ public enum WindowModel {
         return face("16", .dimmed, l("Checking…", "Verifica…"), "")
     }
 
-    /// A waiting operation is part of the state, not a banner (plan §21.4).
-    static func waitingLine(_ pending: Snapshot.Pending?, _ l: L) -> (String, Banner.Extra)? {
+    static func hint(_ face: MainFace, _ s: Snapshot?, _ l: L) -> String? {
+        if face.row == "15" { return l("Turn Briglia on to make changes", "Accendi Briglia per fare modifiche") }
+        if ["5", "6"].contains(face.row) {
+            if waitingLine(s?.pending, l) != nil { return l("You can make changes after the restart", "Potrai fare modifiche dopo il riavvio") }
+            if s?.updates?.active != nil { return l("You can make changes after the update", "Potrai fare modifiche dopo l'aggiornamento") }
+            // Briglia says where its program really is.
+            if let s, s.ownerIsOwnChild, let real = s.owner?.updates?.executable, let ours = s.adoption?.executable,
+               !real.utf8.elementsEqual(ours.utf8) {
+                return l("Not possible while a symbolic link leads to Briglia's program",
+                         "Non è possibile finché un link simbolico porta al programma di Briglia")
+            }
+        }
+        return face.row == "10" ? l("To make changes, run {name} in the background", "Per fare modifiche, esegui {name} in background") : nil
+    }
+
+    /// The other assistants belong to an older Briglia or to a program that is not this app's.
+    /// Who is still open in a Terminal window of its own.
+    static func openLine(_ names: [String], _ l: L) -> String {
+        names.count == 1
+            ? l("\(names[0]) is still open in its own Terminal window.", "\(names[0]) è ancora in una sua finestra del Terminale.")
+            : l("Still open in Terminal windows: \(names.joined(separator: ", ")).",
+                "Ancora in finestre del Terminale: \(names.joined(separator: ", ")).")
+    }
+
+    static func runsTogether(_ l: L) -> String {
+        l("{name} runs together with your other assistants", "{name} è in esecuzione insieme agli altri tuoi assistenti")
+    }
+
+    static func startedOutside(_ l: L) -> String {
+        l("They were started outside this app. End them there, then turn {name} on here.",
+          "Sono stati avviati fuori da questa app. Terminali lì, poi accendi {name} da qui.")
+    }
+
+    static func otherRunner(_ l: L) -> String {
+        l("Your other assistants were not started by this app. Restart this Mac, then turn {name} on here.",
+          "Gli altri assistenti non sono stati avviati da questa app. Riavvia questo Mac, poi accendi {name} da qui.")
+    }
+
+    /// A waiting operation is part of the state, not a banner (plan §21.4). It waits only for the first assistant:
+    /// beside others, the line names it.
+    static func waitingLine(_ pending: Snapshot.Pending?, _ l: L, several: Bool = false) -> (String, Banner.Extra)? {
         guard let p = pending, p.whenIdle, p.decision == "busy" || p.decision == nil else { return nil }
         let cancel = Banner.Extra(label: l("Cancel", "Annulla"), action: .cancel(id: p.id))
         switch p.kind {
         case "move": return (l("Moves to the background when it is idle.", "Passerà in background quando sarà libero."), cancel)
+        case "restart" where several: return (l("{name} restarts when it is idle.", "{name} si riavvierà quando sarà libero."), cancel)
         case "restart": return (l("Restarts when it is idle.", "Si riavvierà quando sarà libero."), cancel)
+        case "switch" where several:
+            return (l("Switches to the new version of the app when {name} is idle.", "Passerà alla nuova versione dell'app quando {name} sarà libero."), cancel)
         case "switch": return (l("Switches to the new version of the app when it is idle.", "Passerà alla nuova versione dell'app quando sarà libero."), cancel)
         default: return nil
         }
@@ -528,8 +723,9 @@ public enum WindowModel {
         }
         switch (s.view, s.viewDetail) {
         case ("needs_attention", "not_ready"):
-            if input.documentsQuestionOpen { return documentsQuestion(l("{name} did not answer.", "{name} non ha risposto."), input, l) }
-            return banner(l("{name} did not start.", "{name} non si è avviato."), tryAgain, .retry)
+            let silent = l("{name} did not answer.", "{name} non ha risposto.")
+            if input.documentsQuestionOpen { return documentsQuestion(silent, input, l) }
+            return banner(s.launch?.answered == true ? silent : l("{name} did not start.", "{name} non si è avviato."), tryAgain, .retry)
         case ("needs_attention", "crash_loop"):
             return banner(l("{name} keeps stopping.", "{name} continua a fermarsi."), tryAgain, .retry)
         case ("needs_attention", "assistants"):
@@ -562,6 +758,8 @@ public enum WindowModel {
         default:
             break
         }
+        // A start that is tried again says so itself.
+        if CompanionPower.startsLater(s) { return nil }
         // A wait of rows 13 and 16 that has passed its bound.
         if input.sameViewFor >= waitBound, s.owner == nil, s.pending == nil, !s.ownerOutdated, s.view == "one_moment" || s.view == "not_known" {
             return banner(l("Briglia is not answering.", "Briglia non risponde."), l("Show details", "Mostra dettagli"), .showDetails)
@@ -641,6 +839,11 @@ public enum WindowModel {
                           button: l("Keep it awake", "Tienilo attivo"), action: .keepAwake(true))
         }
         return nil
+    }
+
+    public static func quitLabel(_ face: MainFace, _ l: L) -> String {
+        face.hasExtras ? l("Quit the app (the assistants keep running)", "Esci dall'app (gli assistenti restano in esecuzione)")
+            : l("Quit the app ({name} keeps running)", "Esci dall'app ({name} resta in esecuzione)")
     }
 
     /// The menu-bar item says the same as the window, in one line.

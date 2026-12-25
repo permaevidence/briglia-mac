@@ -23,6 +23,6 @@ let package = Package(
         .executableTarget(name: "FakeBriglia", dependencies: ["HostKit"]),
         .executableTarget(name: "ProcStandIn"),
         .testTarget(name: "HostKitTests", dependencies: ["HostKit", "ProcStandIn"], resources: [.copy("Resources")]),
-        .testTarget(name: "BrigliaUITests", dependencies: ["BrigliaUI"]),
+        .testTarget(name: "BrigliaUITests", dependencies: ["BrigliaUI", "ProcStandIn"]),
     ]
 )

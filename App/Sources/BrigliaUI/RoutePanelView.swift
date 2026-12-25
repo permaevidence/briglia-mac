@@ -55,21 +55,7 @@ struct RoutePanelView: View {
         }
     }
 
-    // Display translations only. The order, supported values and default
-    // always come from the selected model, including future effort IDs.
-    func effort(_ id: String) -> String {
-        switch id {
-        case "default": return l("Provider default", "Predefinito del fornitore")
-        case "none": return l("None", "Nessuno")
-        case "minimal": return l("Minimal", "Minimo")
-        case "low": return l("Low", "Basso")
-        case "medium": return l("Medium", "Medio")
-        case "high": return l("High", "Alto")
-        case "xhigh": return l("Extra high", "Molto alto")
-        case "max": return l("Maximum", "Massimo")
-        default: return id
-        }
-    }
+    func effort(_ id: String) -> String { l.effort(id) }
 
     private func options(_ field: RouteDraft.Field, _ draft: RouteDraft) -> [Option] {
         switch field {

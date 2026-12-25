@@ -15,7 +15,7 @@ final class UnifiedRowTests: XCTestCase {
     private let partial = ["Briglia's engine was updated, but Briglia for Mac couldn't be.",
                            "Il motore di Briglia è stato aggiornato, ma Briglia per Mac no."]
     private let checkFailed = ["Couldn't check for updates.", "Impossibile controllare gli aggiornamenti."]
-    private let waiting = ["Will finish when Bree is free.", "Si completerà quando Bree avrà finito il lavoro in corso."]
+    private let waiting = ["The update will finish when Bree is free.", "L'aggiornamento si completerà quando Bree avrà finito il lavoro in corso."]
     private let pending = ["Checking for an update…", "Controllo degli aggiornamenti…"]
     private let update = ["Update Briglia", "Aggiorna Briglia"]
     private let cancel = ["Cancel", "Annulla"]
@@ -30,11 +30,12 @@ final class UnifiedRowTests: XCTestCase {
     }
 
     private func intent(_ state: String, outcome: String? = nil, updated: Int = 10_000,
-                        extra: [[String: String]] = []) throws -> OwnerUpdates.Intent {
+                        extra: [[String: String]] = [], free: Bool? = nil) throws -> OwnerUpdates.Intent {
         let kind = ["wanted", "claimed", "authorized"].contains(state) ? "app" : "cli"
         var step = ["kind": kind, "state": state]
         step["outcome"] = outcome
-        var item: [String: Any] = ["id": "shown-id", "steps": [step] + extra, "updated": updated, "waiting_for": "free"]
+        var item: [String: Any] = ["id": "shown-id", "steps": [step] + extra, "updated": updated]
+        item["waiting_for"] = (free ?? (state != "accepted")) ? "free" : nil
         item["outcome"] = outcome
         return try XCTUnwrap(OwnerUpdates.parse(["schema": 1, "active": item] as [String: Any])?.active)
     }
@@ -56,6 +57,32 @@ final class UnifiedRowTests: XCTestCase {
         }
     }
 
+    func testWaitingForSeveralAssistantsNamesNone() throws {
+        var input = facts()
+        input.intent = try intent("waiting")
+        check(input, waiting, cancel)
+        input.waitsForAll = true
+        check(input, ["The update will finish when every assistant is free.",
+                      "L'aggiornamento si completerà quando tutti gli assistenti avranno finito il lavoro in corso."], cancel)
+    }
+
+    /// Downloaded and ready, but another assistant is still at work. Cancel works until the update is decided.
+    func testAReadyUpdateStillWaitsForTheOtherAssistants() throws {
+        let all = ["The update will finish when every assistant is free.",
+                   "L'aggiornamento si completerà quando tutti gli assistenti avranno finito il lavoro in corso."]
+        var input = facts()
+        input.intent = try intent("accepted", free: true)
+        check(input, all, cancel)
+        input.intent = try intent("accepted", extra: [["kind": "app", "state": "wanted"]], free: true)
+        check(input, all, cancel)
+        input.intent = try intent("accepted")
+        check(input, updating, cancel)
+        for state in ["deciding", "installing", "restart_pending"] {
+            input.intent = try intent(state, free: true)
+            check(input, updating)
+        }
+    }
+
     func testEveryStepAndTheWholeIntentCancellationBoundary() throws {
         var input = facts()
         for state in OwnerUpdates.State.allCases {
@@ -73,7 +100,7 @@ final class UnifiedRowTests: XCTestCase {
         input.intent = try intent("future_state")
         check(input, updating)
         input.intent = try intent("waiting")
-        XCTAssertEqual(input.row(L(.it, name: "Luna"))?.line, "Si completerà quando Luna avrà finito il lavoro in corso.")
+        XCTAssertEqual(input.row(L(.it, name: "Luna"))?.line, "L'aggiornamento si completerà quando Luna avrà finito il lavoro in corso.")
         input.intent?.waitingFor = .host
         check(input, updating, cancel)
         for state in ["deciding", "installing", "restart_pending", "authorized", "claimed", "wanted", "future"] {

@@ -85,8 +85,9 @@ public struct UpdateTransaction: Codable, Equatable, Sendable {
     public var restoreStarter: Bool?
     /// The restored window saw an enabled item and may already have unregistered it.
     public var registrationStarted: Bool?
-    /// The staging folder holding the other copy: its name in this installation's `update-staging`, its device and inode,
-    /// and the app's name inside its `unpacked` (round 1, finding 4). The other copy is only ever there.
+    /// The staging folder holding the other copy: its name in this installation's `update-staging`, its device (only
+    /// recorded, `UpdateStaging.disk`) and inode, and the app's name inside its `unpacked` (round 1, finding 4). The other
+    /// copy is only ever there.
     public var stagingName = ""
     public var stagingDevice: Int64 = -1
     public var stagingInode: UInt64 = 0
@@ -349,7 +350,7 @@ public final class UpdateSwapper: @unchecked Sendable {
     func prove(_ t: inout UpdateTransaction) -> Result {
         let app = URL(fileURLWithPath: t.installed)
         func isNew(_ record: UpdateTransaction) -> Bool {
-            if let damaged = record.replacement {
+            if let damaged = record.replaced {
                 guard let object = PlacementObject.at(app), object != damaged else { return false }
             }
             return identity(app) == .pair(record.new.pair)
@@ -374,7 +375,7 @@ public final class UpdateSwapper: @unchecked Sendable {
     /// installation's staging folder; repeated, a swap-back that finds the previous copy installed does nothing more.
     func swapBack(_ t: inout UpdateTransaction, reason: String) -> Result {
         let installed = URL(fileURLWithPath: t.installed)
-        if let damaged = t.replacement { return undoReplacement(&t, damaged, reason: reason) }
+        if let damaged = t.replaced { return undoReplacement(&t, damaged, reason: reason) }
         if UpdateIdentity.at(installed) == .pair(t.previous.pair) { return finishRollback(&t, reason: reason) }
         guard UpdateIdentity.at(installed) == .pair(t.new.pair), otherLook(t) == .pair(t.previous.pair) else {
             t.phase = .damaged
@@ -448,8 +449,8 @@ public final class UpdateSwapper: @unchecked Sendable {
     }
 
     /// This transaction's `unpacked`, inside its staging folder in this installation's `update-staging`: each step opened
-    /// through no link, the staging folder checked by its recorded device and inode (round 2, finding 4: identification
-    /// and the swap-back reach the other copy the same way).
+    /// through no link, the staging folder checked by its recorded inode and by being on the disk of `update-staging` (round 2,
+    /// finding 4: identification and the swap-back reach the other copy the same way).
     enum Unpacked { case open(Int32), absent, unknown }
     func openUnpacked(_ t: UpdateTransaction) -> Unpacked {
         guard !t.stagingName.isEmpty, !t.appName.isEmpty, !t.stagingName.contains("/"), !t.appName.contains("/") else { return .unknown }
@@ -465,7 +466,7 @@ public final class UpdateSwapper: @unchecked Sendable {
         guard folder >= 0 else { return errno == ENOENT ? .absent : .unknown }
         defer { close(folder) }
         var st = stat()
-        guard fstat(folder, &st) == 0, Int64(st.st_dev) == t.stagingDevice, UInt64(st.st_ino) == t.stagingInode else { return .unknown }
+        guard fstat(folder, &st) == 0, Int64(st.st_dev) == UpdateStaging.disk(of: root), UInt64(st.st_ino) == t.stagingInode else { return .unknown }
         let unpacked = openat(folder, "unpacked", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard unpacked >= 0 else { return errno == ENOENT ? .absent : .unknown }
         return .open(unpacked)
@@ -541,7 +542,8 @@ public final class UpdateSwapper: @unchecked Sendable {
         }
         guard let root = UpdateStaging.openRoot(paths, create: false) else { return }
         defer { close(root) }
-        _ = UpdateStaging.removeTree(root, t.stagingName, expect: (t.stagingDevice, t.stagingInode))
+        guard let disk = UpdateStaging.disk(of: root) else { return }
+        _ = UpdateStaging.removeTree(root, t.stagingName, expect: (disk, t.stagingInode))
     }
 }
 

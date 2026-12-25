@@ -32,20 +32,37 @@ final class TableTests: XCTestCase {
     }
 
     func testBackoffLadderIsCountedFromTheStoredTime() {
-        let ladder = [2, 5, 15, 60, 300]
+        let ladder = [2, 5, 15, 60]
         for n in 1...4 {
-            // n crashes so far, spread over more than ten minutes so that no hold applies.
-            let crashes = (0..<n).map { CrashEntry(nonce: "c\($0)", at: 1000 * $0) }
+            // n crashes within ten minutes.
+            let crashes = (0..<n).map { CrashEntry(nonce: "c\($0)", at: 100 * $0) }
             let last = crashes.last!
             let record = ended(nonce: last.nonce, counter: 7, crashes: crashes)
             XCTAssertEqual(decide(record, .absent, now: last.at + ladder[n - 1] - 1), .wait, "\(n) crashes")
             XCTAssertEqual(decide(record, .absent, now: last.at + ladder[n - 1]), .launch, "\(n) crashes")
         }
-        // Six crashes, never five within ten minutes: the last step of the ladder, no hold.
-        let slow = (0..<6).map { CrashEntry(nonce: "c\($0)", at: 700 * $0) }
-        let record = ended(nonce: "c5", counter: 7, crashes: slow)
-        XCTAssertEqual(decide(record, .absent, now: 3500 + 299), .wait)
-        XCTAssertEqual(decide(record, .absent, now: 3500 + 300), .launch)
+    }
+
+    /// Only the last ten minutes count: a crash weeks after the others is a first one, also over a record that still lists them all.
+    func testCrashesWeeksApartEachWaitTwoSeconds() {
+        let week = 7 * 86_400
+        let old = (0..<6).map { CrashEntry(nonce: "c\($0)", at: week * $0) }
+        let last = week * 5
+        let listed = ended(nonce: "c5", counter: 7, crashes: old)
+        XCTAssertEqual(decide(listed, .absent, now: last + 1), .wait)
+        XCTAssertEqual(decide(listed, .absent, now: last + 2), .launch)
+
+        // The next one is written without the old ones, so the list does not grow with the months.
+        let next = ended(nonce: "c6", counter: 7, crashes: old)
+        guard case .record(let written) = decide(next, .absent, now: week * 6) else { return XCTFail("the crash was not recorded") }
+        XCTAssertEqual(written.crashes, [CrashEntry(nonce: "c6", at: week * 6)])
+        XCTAssertEqual(decide(written, .absent, now: week * 6 + 2), .launch)
+
+        // One from nine minutes ago stays, and counts.
+        guard case .record(let close) = decide(ended(nonce: "c6", counter: 7, crashes: old), .absent, now: last + 540) else { return XCTFail() }
+        XCTAssertEqual(close.crashes.map(\.nonce), ["c5", "c6"])
+        XCTAssertEqual(decide(close, .absent, now: last + 540 + 4), .wait)
+        XCTAssertEqual(decide(close, .absent, now: last + 540 + 5), .launch)
     }
 
     func testFiveCrashesOutsideTenMinutesDoNotHold() {

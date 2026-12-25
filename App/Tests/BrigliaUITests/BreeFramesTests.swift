@@ -531,8 +531,7 @@ final class BreeFramesTests: XCTestCase {
                 for y in [top, top + side - 1] {
                     let paper = try rgb(window, x == left ? x - 1 : x + 1, y)
                     let corner = try rgb(window, x, y)
-                    // The original light video has a slight gradient.
-                    for (a, b) in zip(corner, paper) { XCTAssertLessThanOrEqual(abs(a - b), isDark ? 1 : 4) }
+                    for (a, b) in zip(corner, paper) { XCTAssertLessThanOrEqual(abs(a - b), 1) }
                 }
             }
         }

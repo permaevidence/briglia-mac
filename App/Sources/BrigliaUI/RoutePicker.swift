@@ -40,7 +40,8 @@ struct RoutePicker: Equatable, Sendable {
     // Ordinary status can contain noninteger numbers.
     static func decodeReply(_ data: Data, selector: Bool = false) -> [String: Any]? {
         guard var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
-        guard selector || object["route_picker"] != nil || object["settings_pending"] != nil else { return object }
+        guard selector || object["route_picker"] != nil || object["settings_pending"] != nil
+                || object["siwc_account_v1"] != nil else { return object }
         func members(_ value: Any) -> Int {
             if let map = value as? [String: Any] { return map.values.reduce(map.count) { $0 + members($1) } }
             if let list = value as? [Any] { return list.reduce(0) { $0 + members($1) } }
@@ -62,6 +63,8 @@ struct RoutePicker: Equatable, Sendable {
                 object.removeValue(forKey: "settings_pending")
             }
             object.removeValue(forKey: "route_picker")
+            // Never opt into account switching from ambiguous setup evidence.
+            object.removeValue(forKey: "siwc_account_v1")
         }
         return object
     }
@@ -124,7 +127,6 @@ struct RoutePicker: Equatable, Sendable {
               pending.allSatisfy({ ["waiting", "applying"].contains($0["state"] as? String ?? "") }),
               waiting.allSatisfy({ valid($0.ticket) }), Set(waiting.map(\.ticket)).count == waiting.count,
               let picker = json["route_picker"] as? Object,
-              Set(picker.keys).isSubset(of: ["basis", "active", "providers"]),
               let basis = picker["basis"] as? String, basis.utf8.count == 64,
               basis.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
               let list = picker["providers"] as? [Object] else { return nil }
@@ -139,9 +141,10 @@ struct RoutePicker: Equatable, Sendable {
         var providers: [Provider] = []
         var ids = Set<String>()
         for item in list {
-            guard Set(item.keys).isSubset(of: ["id", "model", "effort", "models", "profile_model", "profile_effort"]),
-                  let id = item["id"] as? String, valid(id), ids.insert(id).inserted,
-                  let row = status.rows.first(where: { $0.id.utf8.elementsEqual(id.utf8) }),
+            guard let id = item["id"] as? String, valid(id), ids.insert(id).inserted else { return nil }
+            // A kind of provider this app does not know has no row to compare with. It is not offered.
+            if !id.hasPrefix("server:"), !["openrouter", "chatgpt", "openai", "opencode", "custom", "local"].contains(id) { continue }
+            guard let row = status.rows.first(where: { $0.id.utf8.elementsEqual(id.utf8) }),
                   let model = item["model"] as? String, let effort = item["effort"] as? String,
                   let choices = item["models"] as? [Object] else { return nil }
             let name: String
@@ -171,7 +174,7 @@ struct RoutePicker: Equatable, Sendable {
             var models: [Model] = []
             var modelIDs = Set<String>()
             for option in choices {
-                guard option.count == 4, let key = option["id"] as? String, valid(key), modelIDs.insert(key).inserted,
+                guard let key = option["id"] as? String, valid(key), modelIDs.insert(key).inserted,
                       let label = option["label"] as? String, valid(label),
                       let efforts = option["efforts"] as? [String], efforts.allSatisfy(valid),
                       Set(efforts).count == efforts.count, let fallback = option["default_effort"] as? String,

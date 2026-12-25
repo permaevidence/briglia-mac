@@ -19,10 +19,14 @@ public struct LeaveFace: Equatable, Sendable {
     public var notSaved: Bool = false
     /// What is left, in words.
     public var left: [String] = []
+    /// There are several assistants, and the leave is about all of them.
+    public var others: Bool = false
+    /// The names of those that are still open in a Terminal window of their own.
+    var open: [String] = []
     public init(phase: LeaveRecord.Phase?, stuck: Bool = false, waitingForStarter: Bool = false, cannotTell: Bool = false,
-                notSaved: Bool = false, left: [String] = []) {
+                notSaved: Bool = false, left: [String] = [], others: Bool = false) {
         self.phase = phase; self.stuck = stuck; self.waitingForStarter = waitingForStarter; self.cannotTell = cannotTell
-        self.notSaved = notSaved; self.left = left
+        self.notSaved = notSaved; self.left = left; self.others = others
     }
 }
 
@@ -31,8 +35,12 @@ public struct LeaveChecks: Sendable {
     public var labelLoaded: @Sendable () -> Bool?
     public var starterRunning: @Sendable () -> Bool?
     public var brigliaRunning: @Sendable () -> Bool?
-    public init(labelLoaded: @escaping @Sendable () -> Bool?, starterRunning: @escaping @Sendable () -> Bool?, brigliaRunning: @escaping @Sendable () -> Bool?) {
+    /// An assistant besides the first one was positively found running.
+    public var othersRunning: @Sendable () -> Bool
+    public init(labelLoaded: @escaping @Sendable () -> Bool?, starterRunning: @escaping @Sendable () -> Bool?, brigliaRunning: @escaping @Sendable () -> Bool?,
+                othersRunning: @escaping @Sendable () -> Bool = { false }) {
         self.labelLoaded = labelLoaded; self.starterRunning = starterRunning; self.brigliaRunning = brigliaRunning
+        self.othersRunning = othersRunning
     }
 }
 
@@ -42,15 +50,23 @@ public struct LeaveProcessTable: Sendable {
     /// Whose a process is (`.gone` for a PID that is no process now).
     public var owner: @Sendable (Int32) -> Proc.Owner
     public var executable: @Sendable (Int32) -> String?
+    /// The name it was started under, which stays when its program's file does not (`.gone` for one that has ended).
+    public var command: @Sendable (Int32) -> Proc.Command
     /// The environment it started with; nil when it cannot be read (an empty one is hidden, not "without").
     public var environment: @Sendable (Int32) -> [String: String]?
+    /// The arguments it started with; nil when they cannot be read.
+    public var arguments: @Sendable (Int32) -> [String]?
     public var me: UInt32
     public init(pids: @escaping @Sendable () -> [Int32]?, owner: @escaping @Sendable (Int32) -> Proc.Owner,
-                executable: @escaping @Sendable (Int32) -> String?, environment: @escaping @Sendable (Int32) -> [String: String]?, me: UInt32) {
-        self.pids = pids; self.owner = owner; self.executable = executable; self.environment = environment; self.me = me
+                executable: @escaping @Sendable (Int32) -> String?, command: @escaping @Sendable (Int32) -> Proc.Command = { _ in .cannotTell },
+                environment: @escaping @Sendable (Int32) -> [String: String]?,
+                arguments: @escaping @Sendable (Int32) -> [String]? = { _ in nil }, me: UInt32) {
+        self.pids = pids; self.owner = owner; self.executable = executable; self.command = command; self.environment = environment
+        self.arguments = arguments; self.me = me
     }
     public static let real = LeaveProcessTable(pids: { Proc.allPIDs() }, owner: { Proc.owner(of: $0) }, executable: { Proc.executable(of: $0) },
-                                               environment: { Proc.environment(of: $0) }, me: getuid())
+                                               command: { Proc.command(of: $0) }, environment: { Proc.environment(of: $0) },
+                                               arguments: { Proc.startedWith($0)?.arguments }, me: getuid())
 }
 
 public enum LeaveRules {
@@ -124,19 +140,48 @@ public enum LeaveRules {
         return "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    /// The result sheet's lines, with the install's actual path, quoted as Terminal needs it.
-    public static func terminalLines(path: String, l: L) -> [String] {
+    /// Who goes on in a Terminal window of its own.
+    static func stillOpen(_ l: L, _ open: [String]) -> String? {
+        if open == ["?"] {
+            return l("An assistant may still be open in its own Terminal window.",
+                     "Un assistente potrebbe essere ancora in una sua finestra del Terminale.")
+        }
+        return open.isEmpty ? nil : WindowModel.openLine(open, l)
+    }
+
+    /// What came of the assistants. One in a Terminal window of its own goes on, and is named.
+    static func doneLine(_ l: L, others: Bool, open: [String]) -> String {
+        if let still = stillOpen(l, open) {
+            return still + " " + l("None of your assistants will start when you log in.", "Nessuno dei tuoi assistenti partirà quando accedi.")
+        }
+        return others ? l("Your assistants are off and won't start when you log in.", "I tuoi assistenti sono spenti e non partiranno quando accedi.")
+            : l("{name} is off and won't start when you log in.", "{name} è spento e non partirà quando accedi.")
+    }
+
+    /// How to go on in Terminal, with the install's actual path, quoted as Terminal needs it.
+    static func terminalCommands(path: String, l: L, others: Bool = false) -> [Question.Command] {
         let p = shellQuoted(path)
-        return [l("To use {name} in Terminal, open Terminal and type `\(p)` for a chat, or `\(p) daemon` to keep it listening.",
-                  "Per usare {name} nel Terminale, apri Terminale e scrivi `\(p)` per una chat, oppure `\(p) daemon` perché resti in ascolto."),
-                l("To remove this app, drag it to the Trash.", "Per rimuovere questa app, trascinala nel Cestino.")]
+        return [others ? .init(text: l("To keep all your assistants listening, type this in Terminal:",
+                                       "Per tenere in ascolto tutti i tuoi assistenti, scrivi questo nel Terminale:"), line: p + " daemon --all")
+                    : .init(text: l("To keep {name} listening, type this in Terminal:",
+                                    "Per tenere {name} in ascolto, scrivi questo nel Terminale:"), line: p + " daemon"),
+                .init(text: l("For a chat with {name}:", "Per una chat con {name}:"), line: p)]
     }
 
     /// Whether a process of this table runs `executable` (and, with `marker`, carries it in its start environment):
     /// true when one is positively found; nil when any candidate could not be told apart; false only when every
-    /// process was told apart. Another user's process, and a PID that is gone, are told apart.
+    /// process was told apart. Another user's process, and one that has ended, are told apart; so is a program whose
+    /// file is gone while it runs, by its name or its start environment.
     static func running(_ executable: String, marker: String?, in table: LeaveProcessTable) -> Bool? {
         guard let pids = table.pids() else { return nil }
+        let name = Proc.commandName(executable)
+        func another(_ pid: Int32, _ path: String?) -> Bool {
+            let command = table.command(pid)
+            // Ours under another file name was moved aside by an update while it runs. Any other path is another program's.
+            if let path, command != .name(name) || Proc.commandName(path) == name { return true }
+            return Proc.surelyAnother(than: executable, command: command,
+                                      carries: marker.flatMap { m in table.environment(pid).map { $0[m] != nil } })
+        }
         var unknown = false
         for pid in pids {
             switch table.owner(pid) {
@@ -145,18 +190,28 @@ public enum LeaveRules {
             case .cannotTell: unknown = true; continue
             case .uid: break
             }
-            guard let path = table.executable(pid) else {
-                // Our own process whose program cannot be read: unless it is gone by now, it is not told apart.
-                if case .gone = table.owner(pid) { continue }
-                unknown = true
+            let path = table.executable(pid)
+            guard path == executable else {
+                if !another(pid, path) { unknown = true }
                 continue
             }
-            guard path == executable else { continue }
             guard let marker else { return true }
             guard let env = table.environment(pid) else { unknown = true; continue }
             if env[marker] != nil { return true }
         }
         return unknown ? nil : false
+    }
+
+    /// Whether another assistant than the first one runs from `executable`. Only a positive find counts. Briglia's
+    /// runner starts each of them with a life of its own: without the app's marker, with its own, and by name.
+    static func othersRunning(_ executable: String, in table: LeaveProcessTable) -> Bool {
+        (table.pids() ?? []).contains { pid in
+            guard case .uid(table.me) = table.owner(pid), table.executable(pid) == executable,
+                  let env = table.environment(pid), env["BRIGLIA_SUPERVISED"] == "1" else { return false }
+            let arguments = table.arguments(pid) ?? []
+            let named = arguments.count > 2 && arguments[1] == "--profile" ? arguments[2] : env["BRIGLIA_PROFILE"]
+            return named?.isEmpty == false && named != "default"
+        }
     }
 
     /// `launchctl print`, bounded: 0 is a loaded service, 113 ("Could not find service") an unknown one; anything
@@ -182,6 +237,7 @@ public enum LeaveRules {
         let briglia = URL(fileURLWithPath: executable).resolvingSymlinksInPath().path
         return LeaveChecks(labelLoaded: { labelLoaded(Flavor.hostLabel) },
                            starterRunning: { running(starter, marker: nil, in: table) },
-                           brigliaRunning: { running(briglia, marker: "BRIGLIA_HOST", in: table) })
+                           brigliaRunning: { running(briglia, marker: "BRIGLIA_HOST", in: table) },
+                           othersRunning: { othersRunning(briglia, in: table) })
     }
 }

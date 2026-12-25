@@ -140,6 +140,8 @@ enum StopRules {
             if op.cancelling { return PassResult(cancel(attempt, target, c, &timers), .didNotAnswer) }
             // The recorded attempt is sent before the clock is looked at.
             let sending = send(op, attempt, target, c, &timers)
+            // Nobody is silent who has not been asked yet.
+            if c.obs.heldAttempt == attempt.id { timers.restart("silence:\(attempt.id)", now: c.now) }
             if timers.elapsed("silence:\(attempt.id)", now: c.now) >= Starter.silenceLimit {
                 if op.condition == .confirmed {
                     ending.forced = true

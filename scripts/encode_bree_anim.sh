@@ -27,7 +27,10 @@ encode() {
 encode 01-Start start 96
 encode 02-Typing-Loop-v3 typing 88
 encode 03-Return return 96
-"$ffmpeg" -nostdin -loglevel error -y -i "$src/01-Start.mp4" -map_metadata -1 -an -vf "$filter" \
-  -frames:v 1 -update 1 "$out/bree-still.png"
+# From the encoded film, its nearly white values moved to the window's paper as in BreeDecoder.light: any other
+# background shows as a square.
+paper() { print -rn -- "if(gt(val\\,$(($1 + 1)))+lt(val\\,$(($1 - 19)))\\,val\\,if(gte(val\\,$(($1 - 3)))\\,$1\\,val+floor((val-$(($1 - 19)))*3/16)))"; }
+"$ffmpeg" -nostdin -loglevel error -y -i "$out/bree-start.mp4" -map_metadata -1 -an -frames:v 1 -update 1 \
+  -vf "format=rgb24,lutrgb=r=$(paper 251):g=$(paper 250):b=$(paper 247)" -pix_fmt rgb24 "$out/bree-still.png"
 print "bree-still.png  $(stat -f %z "$out/bree-still.png") bytes"
 encode_dark

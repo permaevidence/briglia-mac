@@ -44,6 +44,8 @@ public enum SetupScreen: Equatable, Sendable {
     case checkingProviders
     case provider(ProviderStep)
     public enum ProviderStep: Equatable, Sendable { case key, skipWarning, choose, details }
+    /// The first assistant of a new installation: its character and name.
+    case assistant(Assistant)
     case email(Email)
     case move(busy: Bool, problem: String?)
     case done(Done)
@@ -142,6 +144,21 @@ public enum SetupScreen: Equatable, Sendable {
         }
     }
 
+    public struct Assistant: Equatable, Sendable {
+        public var character: AssistantCharacter
+        public var name: String
+        /// nil, `saving`, `failed`.
+        public var status: String?
+        public init(character: AssistantCharacter = .bree, name: String? = nil, status: String? = nil) {
+            self.character = character; self.name = name ?? character.suggestedName; self.status = status
+        }
+        /// What is saved, or nil while the name cannot be used.
+        var savedName: String? {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return AssistantCreationDraft.NameIssue.check(trimmed, taken: []) == nil ? trimmed : nil
+        }
+    }
+
     public struct Email: Equatable, Sendable {
         public var entering: Bool
         public var key: String
@@ -152,7 +169,8 @@ public enum SetupScreen: Equatable, Sendable {
     }
 
     public struct Done: Equatable, Sendable {
-        /// `on` (hosted and running), `moving` (the move was asked for and is not done), `terminal` (still in its Terminal window), `off`.
+        /// `on` (hosted and running), `moving` (the move was asked for and is not done), `terminal` (still in its Terminal window),
+        /// `supervised` (`daemon --all` runs it with the others), `other_runner` (another program does), `off`.
         public var state: String
         /// The saved choice; nil when it is not known (then the screen says nothing about sleep).
         public var keepAwake: Bool?
@@ -162,6 +180,18 @@ public enum SetupScreen: Equatable, Sendable {
         public var noChannel: Bool
         public init(state: String, keepAwake: Bool?, laptop: Bool, noChannel: Bool = false) {
             self.state = state; self.keepAwake = keepAwake; self.laptop = laptop; self.noChannel = noChannel
+        }
+
+        /// Where it runs, when this app does not run it. Beside others, the words of the main window.
+        func runsOutside(_ l: L) -> String? {
+            switch state {
+            case "terminal":
+                return l("{name} keeps running in its Terminal window and stops when that window closes. You can move it to the background from this app at any time.",
+                         "{name} resta in esecuzione nella finestra del Terminale e si ferma quando la chiudi. Puoi spostarlo in background da questa app quando vuoi.")
+            case "supervised": return WindowModel.runsTogether(l) + ". " + WindowModel.startedOutside(l)
+            case "other_runner": return WindowModel.runsTogether(l) + ". " + WindowModel.otherRunner(l)
+            default: return nil
+            }
         }
     }
 
@@ -178,6 +208,7 @@ public enum SetupScreen: Equatable, Sendable {
             case .choose: return "provider-choice"
             case .details: return "provider-details"
             }
+        case .assistant: return "assistant"
         case .email: return "email"
         case .move: return "move"
         case .done: return "done"
@@ -194,6 +225,7 @@ public enum SetupEvent: Equatable, Sendable {
     case allowDocuments, openDocumentsSettings
     case keepAwake(Bool), lessAccess, lessAccessConfirmed, lessAccessCancelled
     case provider(ProviderEvent), skipOpenRouter, deferProviderSetup, reselectProvider
+    case assistantCharacter(AssistantCharacter), assistantName(String), assistantSave, assistantSkip
     case emailYes, emailSkip, emailKey(String), emailSave, openAgentMail
     case moveNow, moveWhenIdle, notNow, finish
     /// The friendly reinstall screen (Beta B design §3.5); `toggleDetails` serves the Installing screen too.
@@ -225,6 +257,8 @@ extension SetupScreen {
         case .checkingProviders: return nil
         case .provider(.skipWarning): return Primary(event: .next, enabled: true)
         case .provider: return nil // The shared provider pages own their primary shortcuts.
+        case .assistant(let a):
+            return Primary(event: .assistantSave, enabled: a.status != "saving" && a.savedName != nil)
         case .email(let e):
             if !e.entering || e.status?.hasPrefix("saved") == true { return Primary(event: .emailSkip, enabled: true) }
             return Primary(event: .emailSave, enabled: e.key.count >= 8 && e.status != "checking" && e.status != "saving")
@@ -243,6 +277,7 @@ extension SetupScreen {
 
 public struct SetupView: View {
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorScheme) private var colorScheme
     @FocusState private var pageFocused: Bool
     var screen: SetupScreen
     var step: Int
@@ -320,6 +355,7 @@ public struct SetupView: View {
         case .checkingProviders:
             ProgressView(l("Checking…", "Verifica…")).controlSize(.small)
         case .provider(let step): providerPage(step)
+        case .assistant(let a): assistant(a)
         case .email(let e): email(e)
         case .move(let busy, let problem): move(busy, problem)
         case .done(let d): done(d)
@@ -363,7 +399,9 @@ public struct SetupView: View {
                         }
                     } else {
                         ProviderSheetView(sheet: sheet, status: providers.status, canRestart: providers.canRestart,
-                                          setupStep: step, signInRetry: providers.setupSignInRetry, lang: lang, name: name) { send(.provider($0)) }
+                                          setupStep: step, signInRetry: providers.setupSignInRetry,
+                                          signInAssistant: providers.signInAssistant, signInBlocked: providers.signInBlocked,
+                                          lang: lang, name: name) { send(.provider($0)) }
                         if step == .key, sheet.pendingRequest == nil, !sheet.ended {
                             Button(l.skipKey) { send(.skipOpenRouter) }.buttonStyle(LinkStyle()).disabled(sheet.busy)
                         }
@@ -870,7 +908,59 @@ public struct SetupView: View {
         }
     }
 
-    // MARK: 4 · Its own email address (AgentMail), optional
+    // MARK: 4 · The first assistant's character and name (new installations)
+
+    private func assistant(_ a: SetupScreen.Assistant) -> some View {
+        VStack(spacing: 0) {
+            Text(l("Choose your assistant", "Scegli il tuo assistente")).font(Theme.title(20)).foregroundStyle(Theme.ink)
+                .multilineTextAlignment(.center)
+            Text(l("Pick a character and a name. You can change both later.", "Scegli un personaggio e un nome. Potrai cambiarli in seguito."))
+                .font(Theme.body(12.5)).foregroundStyle(Theme.soft).multilineTextAlignment(.center).padding(.top, 10)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
+                ForEach(AssistantCharacter.allCases, id: \.self) { character(for: $0, selected: $0 == a.character) }
+            }
+            .padding(.top, 20)
+            Card(padding: 16) {
+                VStack(alignment: .leading, spacing: 9) {
+                    Text(l("Name", "Nome")).font(Theme.body(12.5, weight: .semibold)).foregroundStyle(Theme.ink)
+                    TextField(l("Name", "Nome"), text: Binding(get: { a.name }, set: { send(.assistantName($0)) }))
+                        .textFieldStyle(.roundedBorder)
+                    if a.status == "failed" {
+                        Text(l("This could not be saved. Try again, or skip it for now.", "Non è stato possibile salvare. Riprova, oppure salta per ora."))
+                            .font(Theme.body(11.5)).foregroundStyle(Theme.warn)
+                    } else if a.savedName == nil {
+                        Text(l("Write a name of up to 40 characters.", "Scrivi un nome di al massimo 40 caratteri."))
+                            .font(Theme.body(11.5)).foregroundStyle(Theme.warn)
+                    }
+                }
+            }
+            .padding(.top, 18)
+            Spacer(minLength: 10)
+            footer(primary: l("Continue", "Continua"), secondary: a.status == "saving" ? nil : (l("Skip", "Salta"), SetupEvent.assistantSkip))
+        }
+        .disabled(a.status == "saving")
+    }
+
+    private func character(for character: AssistantCharacter, selected: Bool) -> some View {
+        let still = character.resource(.still, dark: colorScheme == .dark)
+        return Button { send(.assistantCharacter(character)) } label: {
+            VStack(spacing: 4) {
+                if let image = Resources.image((still as NSString).deletingPathExtension) {
+                    Image(nsImage: image).resizable().interpolation(.high).frame(width: 76, height: 76).accessibilityHidden(true)
+                }
+                Text(verbatim: character.suggestedName).font(Theme.body(12, weight: .medium)).foregroundStyle(Theme.ink)
+            }
+            .padding(.vertical, 8).frame(maxWidth: .infinity)
+            // No fill: the pictures carry the window's own background and would show as a square on another colour.
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(selected ? Theme.chestnut : .clear, lineWidth: 1.5))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(verbatim: character.suggestedName))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    // MARK: 5 · Its own email address (AgentMail), optional
 
     private func email(_ e: SetupScreen.Email) -> some View {
         VStack(spacing: 0) {
@@ -932,7 +1022,7 @@ public struct SetupView: View {
         }
     }
 
-    // MARK: 5 · Run it in the background (a Briglia that runs in Terminal)
+    // MARK: 6 · Run it in the background (a Briglia that runs in Terminal)
 
     private func moveProblem(_ problem: String?) -> String? {
         switch problem {
@@ -941,6 +1031,7 @@ public struct SetupView: View {
                                   "{name} non ha ancora un telefono né Telegram con cui parlare. Abbinane uno dalle impostazioni complete; in background non c'è una finestra del Terminale in cui farlo.")
         case "not_known"?: return l("Briglia could not read its pairing data. Nothing was changed. Try again in a moment.", "Briglia non è riuscito a leggere i dati di abbinamento. Non è stato cambiato nulla. Riprova tra poco.")
         case "could_not_save"?: return l("Briglia could not save this. Nothing was changed. Try again.", "Briglia non è riuscito a salvare. Non è stato cambiato nulla. Riprova.")
+        case "supervised"?: return WindowModel.otherRunner(l)
         case "no_answer"?: return l("This app could not confirm whether the move was started. This window shows it as soon as it is known.",
                                     "Questa app non ha potuto confermare se lo spostamento è iniziato. Questa finestra lo mostra appena si sa.")
         default: return l("That did not work. Nothing was changed. Try again.", "Non ha funzionato. Non è stato cambiato nulla. Riprova.")
@@ -1042,7 +1133,7 @@ public struct SetupView: View {
 
     private func done(_ d: SetupScreen.Done) -> some View {
         VStack(spacing: 0) {
-            PowerButton(look: d.state == "on" ? .on : (d.state == "moving" ? .pulsingOn : (d.state == "terminal" ? .outlined : .off)), label: "", size: 84, defaultAction: false) {}
+            PowerButton(look: d.state == "on" ? .on : (d.state == "moving" ? .pulsingOn : (d.state == "off" ? .off : .outlined)), label: "", size: 84, defaultAction: false) {}
                 .allowsHitTesting(false).padding(.top, 14)
             Text(d.noChannel ? l("One step left", "Manca un passo")
                  : d.state == "off" ? l("{name} is ready", "{name} è pronto")
@@ -1055,9 +1146,8 @@ public struct SetupView: View {
                 .font(Theme.body(12.5)).foregroundStyle(Theme.soft).padding(.top, 8)
             Card(padding: 16) {
                 VStack(alignment: .leading, spacing: 11) {
-                    if d.state == "terminal" {
-                        tick(l("{name} keeps running in its Terminal window and stops when that window closes. You can move it to the background from this app at any time.",
-                               "{name} resta in esecuzione nella finestra del Terminale e si ferma quando la chiudi. Puoi spostarlo in background da questa app quando vuoi."))
+                    if let outside = d.runsOutside(l) {
+                        tick(outside)
                     } else {
                         tick(d.state == "on" ? l("It keeps working when you close this window.", "Continua a lavorare quando chiudi questa finestra.")
                                              : l("Once it is on, it keeps working when you close the window.", "Una volta acceso, continua a lavorare quando chiudi la finestra."))

@@ -1,0 +1,11 @@
+wait 240 transaction=complete
+wait 40 version=1.0.2
+wait 400 assistants=Vera:on,Work:on
+shot new-app-both-on
+wait 60 offers=stop
+press stop
+wait 120 assistants=Vera:off,Work:off
+press start
+wait 180 assistants=Vera:on,Work:on
+shot new-app-both-again
+quit

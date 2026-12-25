@@ -50,7 +50,7 @@ final class LabScript {
             switch page {
             case "email", "done":
                 if VMStory.holds("provider", "routerActive", on: model) { vmSetupTrace.append("routerActive") }
-            case "permissions", "openrouter-key", "openrouter-skip", "provider-choice", "provider-details", "move": break
+            case "permissions", "assistant", "openrouter-key", "openrouter-skip", "provider-choice", "provider-details", "move": break
             default: return
             }
             vmSetupTrace.append(page)
@@ -161,6 +161,18 @@ final class LabScript {
             if line == "vm showUpdateNotice" { photographedUpdate = VMStory.rowAction(model) }
             log("ok vm \(parts[1])")
             next()
+        case "hold":
+            guard let limit = Double(parts[1]) else { log("BAD \(line)"); return next() }
+            hold(parts[2], since: Date(), for: limit, line: line)
+        case "power":
+            // The first look comes before the press, and nothing is missed in between.
+            var power = VMPower(on: parts[2] == "start")
+            let says = power.look(at: model), face = model.face
+            log("before: " + (says ?? ""))
+            guard let limit = Double(parts[1]), pressable(face.press, expected: parts[2], what: "the button of row \(face.row)", line: line)
+            else { exit(65) }
+            model.perform(face.press)
+            watch(power, since: Date(), for: limit, line: line)
         #endif
         case "setup":
             guard parts.count > 1, let event = setupEvent(parts[1], parts.count > 2 ? parts[2] : nil) else { log("BAD \(line)"); return next() }
@@ -228,6 +240,13 @@ final class LabScript {
             log("vmSetupTrace " + vmSetupTrace.joined(separator: " "))
             #endif
             log("END")
+            #if DRIVER
+            // The same call as Quit in both menus. macOS refuses it while a page is open that doesn't allow it.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+                self?.log("BAD quit: still open after 10 s")
+                exit(66)
+            }
+            #endif
             NSApp.terminate(nil)
         default:
             log("BAD \(line)")
@@ -244,6 +263,8 @@ final class LabScript {
         case "lessAccess": return .lessAccess
         case "lessAccessConfirmed": return .lessAccessConfirmed
         case "keepAwake": return .keepAwake(value != "off")
+        case "assistantSave": return .assistantSave
+        case "assistantSkip": return .assistantSkip
         case "emailYes": return .emailYes
         case "emailSkip": return .emailSkip
         case "emailKey": return .emailKey(value ?? "")
@@ -324,6 +345,38 @@ final class LabScript {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.wait(until: deadline, condition: condition, line: line) }
     }
 
+    #if DRIVER
+    private func watch(_ power: VMPower, since start: Date, for limit: Double, line: String) {
+        var power = power
+        let passed = Date().timeIntervalSince(start)
+        if let says = power.look(at: model) { log(String(format: "after %.1f s: ", passed) + says) }
+        guard power.isOver || passed >= limit else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.watch(power, since: start, for: limit, line: line) }
+            return
+        }
+        guard power.isOver, power.faults == 0 else { log("BAD \(line): \(power.isOver ? "" : "not over, ")\(power.faults) faults"); exit(65) }
+        log("ok \(line): over")
+        run()
+    }
+
+    /// Unlike `wait`: true from now on until the time is over. Every change is logged, also an allowed one.
+    private func hold(_ condition: String, since start: Date, for limit: Double, line: String, faults: Int = 0, held: Bool = true, said: String? = nil) {
+        let field = String(condition.prefix(while: { $0 != "=" })), passed = Date().timeIntervalSince(start)
+        let says = VMStory.vmAssistantSays(field, on: model), fine = holds(condition)
+        if says != said || fine != held { log(String(format: "after %.1f s: ", passed) + field + "=" + says + (fine ? "" : " (a fault)")) }
+        let faults = faults + (held && !fine ? 1 : 0)
+        guard passed >= limit else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.hold(condition, since: start, for: limit, line: line, faults: faults, held: fine, said: says)
+            }
+            return
+        }
+        guard faults == 0 else { log("BAD \(line): \(faults) faults"); exit(65) }
+        log("ok \(line)")
+        run()
+    }
+    #endif
+
     static let openSettings = Notification.Name("briglia.lab.openSettings")
 
     /// The real window's own content, drawn by the app itself: no screen recording is involved.
@@ -340,7 +393,9 @@ final class LabScript {
         let wanted = name.hasPrefix("settings") ? Flavor.appName + " Settings" : Flavor.appName
         #endif
         let windows = NSApp.windows.filter { $0.isVisible && $0.contentView != nil && !($0 is NSPanel) && $0.title == wanted }
-        guard let view = windows.first?.contentView,
+        // "form-…" is the open form, which is a window of its own.
+        let window = name.hasPrefix("form-") ? windows.first?.attachedSheet : windows.first
+        guard let view = window?.contentView,
               let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return log("NO WINDOW for shot \(name)") }
         view.cacheDisplay(in: view.bounds, to: rep)
         #if DRIVER

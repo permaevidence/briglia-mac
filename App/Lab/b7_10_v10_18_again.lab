@@ -1,0 +1,109 @@
+# Every page about an assistant stays until somebody closes it, and says how it ended.
+wait 90 assistants=Vera:on
+wait 60 window=front
+wait 60 ready=newAssistant
+vm newAssistant
+wait 60 form=new
+vm typeName Work
+wait 20 press=create
+wait 120 form=done
+wait 120 page=ready
+hold 10 page=ready
+shot form-created
+vm formClose
+wait 120 assistants=Vera:on,Work:on
+# The last other assistant is deleted, and the next one is made right after that.
+wait 60 window=front
+wait 60 ready=Work
+vm openAssistant Work
+wait 60 form=settings
+vm passwordAccepted
+wait 20 press=delete
+wait 20 form=confirm
+wait 20 press=confirm
+wait 120 form=done
+hold 10 page=deleted
+shot form-deleted
+vm formClose
+wait 120 assistants=Vera:on
+wait 60 window=front
+wait 60 ready=newAssistant
+vm newAssistant
+wait 60 form=new
+vm typeName Work
+wait 20 press=create
+wait 120 form=done
+wait 120 page=ready
+hold 10 page=ready
+shot form-created-again
+vm formClose
+wait 120 assistants=Vera:on,Work:on
+# The same with Off and On in between.
+wait 60 window=front
+wait 60 ready=Work
+vm openAssistant Work
+wait 60 form=settings
+vm passwordAccepted
+wait 20 press=delete
+wait 20 form=confirm
+wait 20 press=confirm
+wait 120 form=done
+hold 10 page=deleted
+shot form-deleted-again
+vm formClose
+wait 120 assistants=Vera:on
+wait 60 offers=stop
+press stop
+wait 120 assistants=Vera:off
+press start
+wait 120 assistants=Vera:on
+wait 60 window=front
+wait 60 ready=newAssistant
+vm newAssistant
+wait 60 form=new
+vm typeName Work
+wait 20 press=create
+wait 120 form=done
+wait 120 page=ready
+hold 10 page=ready
+shot form-created-after-on
+vm formClose
+wait 120 assistants=Vera:on,Work:on
+# Off and On with two: each tile goes one way, and the window for one assistant never shows in between.
+wait 60 tiles=Vera:Ready,Work:Ready
+wait 60 offers=stop
+power 120 stop
+hold 10 tiles=Vera:Off,Work:Off
+shot two-off
+power 180 start
+# Five minutes in which nobody touches anything: no tile says anything else, not even for a moment.
+# Only an assistant that really works may say so, and the log has it.
+wait 60 tiles=Vera:Ready,Work:Ready
+hold 300 tiles=Vera:Ready,Work:Ready
+shot untouched
+# Three times while the window has just come to the front: the list is being read then, and the tiles stay all the same.
+wait 60 tiles=Vera:Ready,Work:Ready
+wait 60 offers=stop
+vm toFront
+wait 60 offers=stop
+power 120 stop
+wait 120 assistants=Vera:off,Work:off
+vm toFront
+power 180 start
+wait 60 tiles=Vera:Ready,Work:Ready
+wait 60 offers=stop
+vm toFront
+wait 60 offers=stop
+power 120 stop
+wait 120 assistants=Vera:off,Work:off
+vm toFront
+power 180 start
+wait 60 tiles=Vera:Ready,Work:Ready
+wait 60 offers=stop
+vm toFront
+wait 60 offers=stop
+power 120 stop
+wait 120 assistants=Vera:off,Work:off
+vm toFront
+power 180 start
+quit

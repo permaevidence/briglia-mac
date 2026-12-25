@@ -127,6 +127,101 @@ test("testAssemblyCopiesBothBreeStillsAndAllSixVideosIntoAppResources", () => {
   assert(app >= 0 && lines.indexOf(copy) > app);
 });
 
+const characters = ["bree", "ginger", "tofu", "domino", "rigatoni", "hugo", "mango", "verdi"];
+const characterBytes = file => readFileSync(new URL("../../../App/Resources/" + file, import.meta.url));
+
+test("assembly copies the seven additional sets from fixed names beside Bree", () => {
+  const assembly = read("../assemble_app.sh");
+  const lines = assembly.split("\n");
+  const app = lines.indexOf("cd $REPO/App");
+  const bree = lines.findIndex(line => line.startsWith("cp Resources/bree-"));
+  assert(app >= 0 && bree > app);
+  assert.deepEqual(lines.slice(bree + 1, bree + 4), [
+    "for character in " + characters.slice(1).join(" ") + "; do",
+    '  cp Resources/${character}-{start,typing,return}{,-dark}.mp4 Resources/${character}-still{,-dark}.png "$APP/Contents/Resources/"',
+    "done",
+  ]);
+  assert.doesNotMatch(assembly, /Resources\/[^\s]*[*?\[]/);
+});
+
+// These single-track exports use ordinary 32-bit MP4 boxes. Walk the
+// declared bounds so a matching string in compressed data cannot pass.
+function movieBox(parent, type) {
+  let found;
+  for (let offset = 0; offset < parent.length;) {
+    assert(offset + 8 <= parent.length, "short box header");
+    const size = parent.readUInt32BE(offset);
+    assert(size >= 8 && offset + size <= parent.length, "bad box size");
+    if (parent.toString("latin1", offset + 4, offset + 8) === type) {
+      assert(!found, "duplicate " + type);
+      found = parent.subarray(offset + 8, offset + size);
+    }
+    offset += size;
+  }
+  assert(found, "missing " + type);
+  return found;
+}
+
+function checkCharacterHeader(bytes, frames) {
+  if (frames === 1) {
+    assert.equal(bytes.toString("hex", 0, 16), "89504e470d0a1a0a0000000d49484452");
+    assert.equal(bytes.readUInt32BE(16), 288);
+    assert.equal(bytes.readUInt32BE(20), 288);
+    assert.equal(bytes.subarray(-12).toString("hex"), "0000000049454e44ae426082");
+    let data = false;
+    for (let offset = 33; offset < bytes.length - 12;) { // after IHDR, before IEND
+      const length = bytes.readUInt32BE(offset);
+      const type = bytes.toString("latin1", offset + 4, offset + 8);
+      assert.notEqual(type, "acTL", "expected a single still");
+      if (type === "IDAT" && length > 0) data = true;
+      offset += length + 12;
+      assert(offset <= bytes.length - 12, "invalid PNG chunk length");
+    }
+    assert(data, "missing PNG data");
+    return;
+  }
+  assert.equal(bytes.toString("latin1", 4, 12), "ftypisom");
+  const media = movieBox(movieBox(movieBox(bytes, "moov"), "trak"), "mdia");
+  const header = movieBox(media, "mdhd");
+  assert.equal(header[0], 0); // version 0 has 32-bit times
+  const table = movieBox(movieBox(media, "minf"), "stbl");
+  const sample = movieBox(movieBox(table, "stsd").subarray(8), "avc1");
+  assert.equal(sample.readUInt16BE(24), 288);
+  assert.equal(sample.readUInt16BE(26), 288);
+  const timing = movieBox(table, "stts");
+  assert.equal(timing.readUInt32BE(4), 1); // constant frame rate
+  assert.equal(timing.readUInt32BE(8), frames);
+  const delta = timing.readUInt32BE(12);
+  assert(delta > 0);
+  assert.equal(header.readUInt32BE(12), 24 * delta);
+  assert.equal(header.readUInt32BE(16), frames * delta);
+  const sizes = movieBox(table, "stsz");
+  assert.equal(sizes.readUInt32BE(8), frames);
+  assert.equal(sizes.length, 12 + frames * 4);
+  let total = 0;
+  for (let i = 0; i < frames; i++) {
+    const size = sizes.readUInt32BE(12 + i * 4);
+    assert(size > 0);
+    total += size;
+  }
+  assert.equal(movieBox(bytes, "mdat").length, total);
+}
+
+test("character headers reject truncated, mislabeled and wrong-sized resources", () => {
+  const still = characterBytes("tofu-still-dark.png");
+  const clip = characterBytes("ginger-typing.mp4");
+  assert.throws(() => checkCharacterHeader(still.subarray(0, 24), 1));
+  assert.throws(() => checkCharacterHeader(clip.subarray(0, -1), 88), /bad box size/);
+  assert.throws(() => checkCharacterHeader(still, 96));
+  assert.throws(() => checkCharacterHeader(clip, 1));
+  assert.throws(() => checkCharacterHeader(clip, 96));
+  still.writeUInt32BE(287, 16);
+  assert.throws(() => checkCharacterHeader(still, 1));
+  still.writeUInt32BE(288, 16);
+  still.write("acTL", 37);
+  assert.throws(() => checkCharacterHeader(still, 1), /expected a single still/);
+});
+
 test("testAssemblyIsTheBytesTheLocalSigningSigns", () => {
   const local = read("../build_app.sh"), assembly = read("../assemble_app.sh");
   assert.match(assembly, /shasum -a 256/);
@@ -209,6 +304,7 @@ test("testThePromotionRefusesAnUnreviewedShaAPathOffTheListOrRedCI", async t => 
   for (const path of ["scripts/hostkit_break_test.py", "scripts/startercore_break_test.py", "authority/tools/break-test.mjs",
     "scripts/release/test/planted-bug.mjs", "scripts/release/test/apple.test.mjs", "scripts/release/node-version",
     "scripts/vm/README.md", "scripts/encode_bree_anim.sh", "App/Resources/bree-still.png",
+    "App/Resources/mascot-head.png", "App/Resources/ginger-head.png", "App/Resources/verdi-head.png",
     "scripts/matte_bree_dark.py", "App/Resources/bree-still-dark.png", "App/Resources/bree-start-dark.mp4",
     "App/Resources/bree-typing-dark.mp4", "App/Resources/bree-return-dark.mp4",
     "App/Resources/bree-start.mp4", "App/Resources/bree-typing.mp4", "App/Resources/bree-return.mp4"]) {
@@ -222,6 +318,50 @@ test("testThePromotionRefusesAnUnreviewedShaAPathOffTheListOrRedCI", async t => 
     await assert.rejects(verify({ path }), /off-list/);
   }
   await assert.rejects(verify({ mode: "120000" }), /off-list/);
+});
+
+test("all 64 distinct character assets have the expected headers and pass the history scan", async () => {
+  const seen = new Set();
+  const localPath = /\/(?:Users|home|Desktop|\.cache|private\/tmp)\/|file:\/\/\//i;
+  assert.doesNotMatch(read("../assemble_app.sh"), localPath);
+  for (const character of characters) {
+    for (const suffix of ["", "-dark"]) {
+      for (const [segment, frames] of [["still", 1], ["start", 96], ["typing", 88], ["return", 96]]) {
+        const file = character + "-" + segment + suffix + (frames === 1 ? ".png" : ".mp4");
+        const path = "App/Resources/" + file;
+        const bytes = characterBytes(file);
+        assert(allowed(path), path);
+        assert.doesNotThrow(() => checkCharacterHeader(bytes, frames), file);
+        const digest = sha256(bytes);
+        assert(!seen.has(digest), "duplicate artwork at " + file);
+        seen.add(digest);
+        const blob = bytes.toString("utf8");
+        assert(!localPath.test(blob), "local path in " + file);
+        const git = history({ path, mode: "100644", blob });
+        assert.deepEqual(await guard({ ...candidate, git, api: { call: () => promotion } }), plan(sha, tag));
+      }
+    }
+  }
+  assert.equal(seen.size, 64);
+});
+
+test("character paths reject extra names, variants, nested files and links", async () => {
+  const verify = options => guard({ ...candidate, git: history(options), api: { call: () => promotion } });
+  for (const character of characters) {
+    for (const suffix of ["other.mp4", "start.png", "still.mp4", "still-dark-dark.png", "return-dark-dark.mp4",
+      "typing-light.mp4", "typing.MP4", "startxmp4", "stillxpng", "start.mp4.bak", "still-dark.png.json"]) {
+      const path = "App/Resources/" + character + "-" + suffix;
+      assert(!allowed(path), path);
+      await assert.rejects(verify({ path }), /off-list/);
+    }
+  }
+  for (const file of ["fox-start.mp4", "fox-head.png", "ginger-head-dark.png", "Ginger-start.mp4", "mango2-still.png", "sub/tofu-typing.mp4",
+    "../verdi-start.mp4", "hugo/still-dark.png", "rigatoni-start.mp4\n"]) {
+    assert(!allowed("App/Resources/" + file), file);
+  }
+  const path = "App/Resources/domino-return-dark.mp4";
+  await assert.rejects(verify({ path, mode: "120000" }), /off-list/);
+  await assert.rejects(verify({ path, blob: "binary\0" + ["private", "docs"].join("-") }), /forbidden content/);
 });
 
 const contractPath = "App/Tests/HostKitTests/Resources/c2_receiver_contract.json";

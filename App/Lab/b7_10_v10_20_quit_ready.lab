@@ -1,0 +1,13 @@
+# The same with the last page about a new assistant.
+wait 90 assistants=Vera:on
+wait 60 window=front
+wait 60 ready=newAssistant
+vm newAssistant
+wait 60 form=new
+vm typeName Work
+wait 20 press=create
+wait 120 form=done
+wait 120 page=ready
+hold 3 page=ready
+shot form-open
+quit

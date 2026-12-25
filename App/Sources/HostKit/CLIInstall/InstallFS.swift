@@ -138,7 +138,7 @@ enum InstallFS {
 
     /// The names in the folder `fd` (its descriptor is left open), read from its start; nil when the listing failed
     /// part way, so a partial listing never stands for a complete one (round 1, notes).
-    static func names(in fd: Int32) -> [String]? {
+    static func names(in fd: Int32, limit: Int = .max) -> [String]? {
         let copy = dup(fd)
         guard copy >= 0, let dir = fdopendir(copy) else { if copy >= 0 { close(copy) }; return nil }
         defer { closedir(dir) }
@@ -154,7 +154,10 @@ enum InstallFS {
             let name = withUnsafePointer(to: entry.pointee.d_name) {
                 $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
             }
-            if name != "." && name != ".." { names.append(name) }
+            if name != "." && name != ".." {
+                guard names.count < limit else { return nil }
+                names.append(name)
+            }
         }
         return names
     }

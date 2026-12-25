@@ -14,6 +14,9 @@ public struct DriverConfig: Sendable {
     public var starterExecutable: String
     public var socketLimit: Double = 2
     public var updaterConfigured = false
+    // Absent in unsupported builds and ordinary stand-in configurations.
+    var runnerParent: (@Sendable () -> Bool)?
+    var runnerPin: @Sendable (URL) -> String? = { Driver.verifiedRunnerPin($0) }
     public var openForUpdate: (@Sendable (@escaping (Bool) -> Void) -> Void)?
     public var forcedKillAfter: Double = 20
     /// How long one pass of the sweep waits for what it ended to be gone before it looks again.
@@ -35,6 +38,12 @@ public struct DriverConfig: Sendable {
         self.extraEnvironment = extraEnvironment; self.starterExecutable = starterExecutable; self.exitStarter = exitStarter
     }
 
+    static func liveStarter(_ path: String) -> Bool {
+        guard let image = Proc.image(of: getpid()),
+              Spawn.cdhash(of: image, runningFile: path) != nil else { return false }
+        return Proc.image(of: getpid()) == image
+    }
+
     /// The configuration of the real starter (and, in a lab build, of the lab's).
     public static func standard(starterExecutable: String, updatePolicy: UpdatePolicy? = nil) -> DriverConfig {
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -44,6 +53,7 @@ public struct DriverConfig: Sendable {
         config.expectedDataRoot = Flavor.expectedDataRoot(home: home)
         config.standardFolders = Flavor.addsStandardFolders
         config.readsShell = Flavor.readsShell
+        config.runnerParent = { liveStarter(starterExecutable) }
         if let policy = updatePolicy {
             config.updaterConfigured = !policy.releaseKeys.isEmpty && policy.bundleID == Flavor.bundleID && policy.starterID == Flavor.hostLabel
         }
@@ -59,18 +69,51 @@ public struct DriverConfig: Sendable {
 public final class Driver: @unchecked Sendable {
     public let config: DriverConfig
     public let queue = DispatchQueue(label: "briglia.host.driver")
+    // Never wait on runnerIO from the driver queue.
+    let runnerIO = DispatchQueue(label: "briglia.host.runner", qos: .utility)
+    var runnerInFlight = false
+    var extras = RunnerLifecycle()
+    var preparedRunner: RunnerLaunch?
+    // Only the starter that actually resumed this daemon can use its launch.
+    var resumedRunner: RunnerLaunch?
+    /// A start made to connect a phone. Once On is decided it goes on as the ordinary one.
+    var pairingRunner: String?
+    /// The launch that could not be told about other assistants: an older Briglia, or a check that failed just then.
+    private var launchedWithoutRunner: String?
+    /// The On such a launch was already made again for, and when its check is tried next.
+    var runnerRepair = (counter: 0, failures: 0, next: 0.0)
+    /// The runner that clearly refused First, or that is another one.
+    var rejectedRunner: RunnerContext?
+    var startTries = StartTries()
+    /// Each try starts a process and reads the program's fingerprint again. The last pause repeats.
+    var startPauses = [5.0, 10, 20, 30]
+    /// Whether the last runner request left this Mac app at all.
+    var runnerSent = false
+    /// Whether the last answer that counts came from a runner of another list of assistants.
+    var runnerNamesAnotherList = false
+    var extraRetry: Snapshot.ExtraRetry?
+    var runnerCapabilities: ([String: Any]) -> [String]? = { $0["capabilities"] as? [String] }
+    /// Tests configure the stand-in's next reply before starting the child.
+    var beforeRunner: ((RunnerAction) -> Void)?
+    /// Tests only: called on the worker once an answer is there, before it reaches the queue.
+    var afterRunner: ((RunnerAction) -> Void)?
 
     let updates: HostUpdates
     let engineChecks: EngineChecks
     private var timers = Timers()
+    private var offRequest: OffRequest?
     private var spawnedHere = Set<Int32>()
     private var forcedSince: [Int32: Date] = [:]
     private var exitSources: [Int32: DispatchSourceProcess] = [:]
-    private var shuttingDown = false
+    private(set) var shuttingDown = false
     private var lastError: String?
     private var sweepNotExamined = 0
     private var sweepFailedAt: Date?
-    private var discovered: (at: Date, value: Discovered?)?
+    var discovered: (at: Date, value: Discovered?)?
+    private(set) var discoveryAdoption: Adoption?
+    /// Looks at the stored facts in a row that got no answer.
+    private(set) var failedDiscoveries = 0
+    private var stoppedDiscovery: Intent?
     /// Remember failures too. Ordinary passes must never spin on a failed directory flush.
     private var promotionFlush: (executable: String, dataRoot: String, succeeded: Bool)?
     /// Tests can fail the final flush after the real rename.
@@ -84,6 +127,8 @@ public final class Driver: @unchecked Sendable {
     func noteSpawnedHere(_ pid: Int32) { spawnedHere.insert(pid) }
     /// The instance the current launch's child last answered `host_status` with (finding 4 of review round 2).
     private var ownAnswered: (nonce: String, instance: String)?
+    /// Who works, as the first assistant last told it, and when.
+    private var lastTold: (at: Double, activity: AssistantDisplayActivity)?
     /// When the app last said its pairing window is open, noted as the message arrives (any thread), so that a
     /// launch that is being prepared on the driver's queue can still see it.
     /// The latest `pairingAlive` per operation, stamped once on arrival from the monotonic clock (Beta B design §6.1 item 3).
@@ -146,7 +191,9 @@ public final class Driver: @unchecked Sendable {
 
     // MARK: reading
 
-    func now() -> Int { Int(Date().timeIntervalSince1970) }
+    /// Tests only: the time the rules go by.
+    var clock: (() -> Int)?
+    func now() -> Int { clock?() ?? Int(Date().timeIntervalSince1970) }
 
     func readRecords() -> Records {
         var adoption = JSONFile.read(Adoption.self, at: config.paths.adoption)
@@ -231,16 +278,25 @@ public final class Driver: @unchecked Sendable {
     }
 
     func hostStatus(_ root: DataRoot, connected: ((Int32) -> Bool)? = nil) -> OwnerStatus? {
+        readHostStatus(root, display: nil, connected: connected).owner
+    }
+
+    /// `asking`: who works is asked for also where nothing can be proven about it, for the window's words.
+    private func readHostStatus(_ root: DataRoot, display: AssistantDisplayObservation?, asking: Bool = false,
+                                connected: ((Int32) -> Bool)?)
+        -> (owner: OwnerStatus?, activity: AssistantDisplayActivity?, told: AssistantDisplayActivity?) {
         let ref = "hs-\(UInt32.random(in: 0 ..< .max))"
-        switch AppSocket.request(["type": "host_status"], on: root.socket, expecting: "host_status_result", ref: ref,
+        var request = AssistantDisplayObservation.request(display)
+        if asking { request["display_activity_api"] = 1 }
+        switch AppSocket.request(request, on: root.socket, expecting: "host_status_result", ref: ref,
                                  limit: config.socketLimit, verifyPeer: connected) {
         case .success(let reply):
             ownerOutdated = false
-            return OwnerStatus.decode(reply)
+            return (OwnerStatus.decode(reply), display?.read(reply), asking ? AssistantDisplayActivity(reply["display_activity"]) : nil)
         case .failure(let failure):
             // A Briglia that answers "I do not know this request" is running, and too old to be managed (plan §21.4 row 12).
             ownerOutdated = failure == .unsupported
-            return nil
+            return (nil, nil, nil)
         }
     }
 
@@ -263,7 +319,10 @@ public final class Driver: @unchecked Sendable {
     /// `setup-api discover`. A rule that will look at the facts gets an answer at most two seconds
     /// old; the window's own display is content with an older one.
     func discover(_ adoption: Adoption, fresh: Bool = false, maxAge: Double = 2) -> Discovered? {
-        if !fresh, let d = discovered, Date().timeIntervalSince(d.at) < maxAge { return d.value }
+        if discoveryAdoption != adoption { discovered = nil; discoveryAdoption = adoption; failedDiscoveries = 0 }
+        // The first looks without an answer are repeated soon.
+        let age = failedDiscoveries > 0 && failedDiscoveries < 3 ? min(maxAge, 2) : maxAge
+        if !fresh, let d = discovered, Date().timeIntervalSince(d.at) < age { return d.value }
         // An executable that breaks the path rules is never run, not even to be asked.
         if let problem = Finder.pathProblem(adoption.executable, home: config.home) {
             lastError = "executable:\(problem)"
@@ -274,6 +333,7 @@ public final class Driver: @unchecked Sendable {
         let result = Spawn.capture(executable: adoption.executable, arguments: ["setup-api", "discover"],
                                    environment: environment(for: adoption, nonce: nil), limit: 10)
         let value = result.flatMap { $0.status == 0 ? Discovered.decode($0.output) : nil }
+        failedDiscoveries = value == nil ? failedDiscoveries + 1 : 0
         discovered = (Date(), value)
         return value
     }
@@ -293,8 +353,13 @@ public final class Driver: @unchecked Sendable {
         var verifiedInstallation = false
         var reportAdoptionID: String?
         var ownerObservedAt: Double?
+        var displayActivity: (observation: AssistantDisplayObservation, value: AssistantDisplayActivity)?
+        var waitingActivity: AssistantDisplayActivity?
         var stored: Discovered?
         var storedAt: Date?
+        var extras: Snapshot.Extras?
+        /// This pass could look at the extras. Only then may it ask the runner for anything.
+        var extrasChecked = false
     }
 
     /// The next pass's number, taken as its observation begins.
@@ -305,18 +370,29 @@ public final class Driver: @unchecked Sendable {
         return passesBegun
     }
 
-    func observe(forRequest: Bool = false) -> Seen {
+    // Queue-local checks only. The existing observeExtras pass supplies the
+    // installation and process proof. Recheck the selected path at publication.
+    private var displayAvailable: Bool {
+        guard let scope = extras.scope, scope.standardContext != nil else { return false }
+        return !runnerInFlight && preparedRunner == nil && rejectedRunner == nil &&
+            forcedSince.isEmpty && lastError == nil && !ownerOutdated && !shuttingDown && !terminating
+    }
+
+    func observe(forRequest: Bool = false, observeActivity: Bool = false) -> Seen {
         let pass = beginPass()
         var records = readRecords()
         var obs = Observations(now: now(), shuttingDown: shuttingDown, boot: Proc.boot)
-        guard var adoption = records.adoption.value else { return Seen(pass: pass, records: records, obs: obs, owner: nil, stored: nil) }
+        obs.asleep = Self.asleepSeconds()
+        guard var adoption = records.adoption.value else {
+            return Seen(pass: pass, records: records, obs: obs, owner: nil, stored: nil)
+        }
         let root = DataRoot(adoption.dataRoot)
         obs.intent = IntentFile.read(root)
         obs.exit = JSONFile.read(ExitRecord.self, at: root.exit)
         if let launch = records.launch.value {
             if let p = launch.process {
                 obs.recorded = Proc.state(of: p)
-                obs.spawnedByThisStarter = spawnedHere.contains(p.pid)
+                obs.spawnedByThisStarter = ordinaryChild(p.pid)
             }
             if launch.phase == .launching { obs.suspended = listSuspended(nonce: launch.nonce, executable: adoption.executable) }
         }
@@ -325,12 +401,17 @@ public final class Driver: @unchecked Sendable {
             obs.heartbeatAge = heartbeatAge(pending.id)
             obs.withdrawn = isWithdrawn(pending.id)
             obs.acknowledgedInTime = acknowledgedInTime(pending.id, at: pending.at) == true
+            obs.heldAttempt = offRequest.flatMap { $0.held && !$0.asked ? $0.attempt : nil }
         }
         let ownAlive = records.launch.value?.phase == .running && obs.recorded?.isAlive == true
         let ownerObservedAt = Driver.monotonicSeconds()
+        let display = AssistantDisplayObservation(ordinary: observeActivity, forRequest: forRequest, pass: pass,
+            records: records, obs: obs, answered: ownAnswered, lifecycle: extras, now: ownerObservedAt,
+            available: displayAvailable)
         var peer: Proc.Info?
         var image: Proc.Image?
-        let owner = hostStatus(root) { fd in
+        let (owner, activity, told) = readHostStatus(root, display: display,
+                                                     asking: observeActivity && !forRequest && ownAlive && extras.scope != nil) { fd in
             peer = AppSocket.peer(fd)
             if let peer { image = Proc.image(of: peer.pid) }
             return true // Ordinary lifecycle observations retain their existing contract.
@@ -347,7 +428,10 @@ public final class Driver: @unchecked Sendable {
         }
         var reportAdoptionID: String?
         if !terminating {
-            if updates.prepareAdoption(&adoption, needsID: needsID), needsID {
+            let prepareRunner = config.runnerParent != nil && adoption.adoptionID == nil &&
+                obs.intent.value?.desired == .running && !ownAlive && owner == nil &&
+                discover(adoption)?.runner != nil && runnerAvailable()
+            if updates.prepareAdoption(&adoption, needsID: needsID || prepareRunner), needsID {
                 reportAdoptionID = adoption.adoptionID
             }
             records.adoption = .value(adoption)
@@ -364,6 +448,7 @@ public final class Driver: @unchecked Sendable {
         }
         var stored: Discovered?
         if let owner {
+            stoppedDiscovery = nil
             obs.leaseHeld = true
             // Whoever answers says whether a supervisor runs, now; what it could not read stays unknown.
             if let supervisor = owner.supervisor { obs.supervisor = supervisor } else { obs.supervisorNotKnown = true }
@@ -382,10 +467,18 @@ public final class Driver: @unchecked Sendable {
             // a request, a pending operation, a launch that may follow. For the window alone, rarely.
             let mayLaunch = obs.intent.value?.desired == .running && !ownAlive
             var fresh: Discovered?
-            if forRequest || records.pending.value != nil {
+            if config.runnerParent != nil, let intent = obs.intent.value, intent.desired == .stopped,
+               !ownAlive, stoppedDiscovery != intent {
+                stoppedDiscovery = intent
+                fresh = discover(adoption, fresh: true)
+            } else if forRequest || records.pending.value != nil {
                 fresh = discover(adoption)
             } else if mayLaunch {
                 fresh = discover(adoption, maxAge: records.launch.value?.hold == nil ? 5 : 60)
+            } else if config.runnerParent != nil, obs.intent.value?.desired == .stopped,
+                      discovered == nil || discoveryAdoption != adoption ||
+                      (extras.requiresCheck && extras.scope != nil && !extras.exhausted && extras.reply?.confirmedDown != true) {
+                fresh = discover(adoption, maxAge: 15)
             } else if Date().timeIntervalSince(lastAppContact) < 3 {
                 fresh = discover(adoption, maxAge: 15)
             } else if let d = discovered, Date().timeIntervalSince(d.at) < 60 {
@@ -398,9 +491,30 @@ public final class Driver: @unchecked Sendable {
         }
         let storedAt = stored == nil ? nil : discovered?.at
         afterLook?()
-        return Seen(pass: pass, records: records, obs: obs, owner: owner, peerImage: sameInstall ? image : nil,
+        if sameInstall, let owner, owner.ownerKind == "host", owner.runner?.mainGeneration != nil,
+           owner.runner?.hasExtras != nil, owner.hostAPI == 1,
+           owner.capabilities?.contains("unified_updates") == true,
+           let p = records.launch.value?.process, ownAlive, owner.core.isProcess(p),
+           case .found(let info) = Proc.info(p.pid), info.ppid == 1, info.startTime == p.startTime,
+           runnerAvailable(), isThisLaunch(p), records == readRecords() {
+            obs.inheritedHost = true
+        }
+        var seen = Seen(pass: pass, records: records, obs: obs, owner: owner, peerImage: sameInstall ? image : nil,
                     verifiedInstallation: sameInstall, reportAdoptionID: reportAdoptionID, ownerObservedAt: ownerObservedAt,
                     stored: stored, storedAt: storedAt)
+        observeExtras(&seen)
+        if let display, let activity, displayAvailable, display.matchesPeer(peer, parent: getpid()),
+           display.accepts(activity, seen: seen, lifecycle: extras, now: Self.monotonicSeconds()) {
+            seen.displayActivity = (display, activity)
+        }
+        if let told { lastTold = (ownerObservedAt, told) }
+        // One answer that leaves it out changes nothing.
+        if sameInstall, let owner, records.pending.value?.whenIdle == true || owner.updates.map({ $0.explicitlyIdle != true }) == true,
+           let last = lastTold, last.activity.mainGeneration == owner.runner?.mainGeneration,
+           AssistantDisplayActivity.fresh(last.at, now: ownerObservedAt) {
+            seen.waitingActivity = last.activity
+        }
+        return seen
     }
 
     func makeFresh(_ adoption: Adoption?) -> Fresh {
@@ -412,6 +526,12 @@ public final class Driver: @unchecked Sendable {
     // MARK: one pass
 
     public func tick() {
+        // Control requests and runner callbacks also drive immediate passes.
+        // Only the ordinary polling path opts into display observations.
+        tick(observeActivity: false)
+    }
+
+    private func tick(observeActivity: Bool) {
         dispatchPrecondition(condition: .onQueue(queue))
         // A lab or tester build acts on nothing while its root, or a folder it uses, has become a link (a restore
         // during a run): no record is read, no socket asked, nothing launched or signalled.
@@ -437,11 +557,12 @@ public final class Driver: @unchecked Sendable {
         if lastError == "root" { lastError = nil; log("acting again: the root is plain") }
         if terminating { return }
         settleWithdrawals()
-        completePass(observe())
+        completePass(observe(observeActivity: observeActivity))
     }
 
     private func completePass(_ seen: Seen) {
-        let result = Starter.pass(seen.records, seen.obs, timers: &timers, fresh: makeFresh(seen.records.adoption.value))
+        let fresh = makeFresh(seen.records.adoption.value)
+        let result = Starter.pass(seen.records, seen.obs, timers: &timers, fresh: fresh)
         // The window already records a leave before asking for Stop. Observe
         // that record here, before any quit or signal, including after a crash.
         var updateFacts = updateSnapshot(seen, view: result.view.code.name)
@@ -456,7 +577,10 @@ public final class Driver: @unchecked Sendable {
                         updates.steps.dispatch(updateFacts, connected: Date().timeIntervalSince(lastAppContact) < 5,
                                                now: Self.monotonicSeconds())
                     }
-                    if result.effects.isEmpty { recoverParentage(seen, snapshot: updateFacts) }
+                    if result.effects.isEmpty {
+                        recoverParentage(seen, snapshot: updateFacts)
+                        restartForRunner(seen, snapshot: updateFacts)
+                    }
                 }
             } else if updateFacts.adoptionAbsent == true || leave.value != nil {
                 updates.invalidate()
@@ -481,6 +605,7 @@ public final class Driver: @unchecked Sendable {
                                            targetOwned: before.target?.owned, targetInstance: before.target?.instanceID,
                                            condition: before.condition?.rawValue, view: code.name, detail: code.detail, at: now())
         }
+        reconcileExtras(seen, idle: result.effects.isEmpty && !failed, watching: Date().timeIntervalSince(lastAppContact) < 5)
         publish(view: result.view, seen: seen, updateFacts: updateFacts)
         reschedule(busy: !result.effects.isEmpty)
     }
@@ -495,6 +620,17 @@ public final class Driver: @unchecked Sendable {
         return promotionFlush?.succeeded == true ? nil : previous
     }
 
+    // Called synchronously only after publication has matched this scope
+    // to the original observation. Include the local recheck in its age.
+    private func resumedForDisplay(_ display: AssistantDisplayObservation) -> Bool {
+        guard let scope = extras.scope, scope == display.prior.scope,
+              let current = scope.standardContext, current.ordinary,
+              runnerLocal(current.adoption, intent: current.intent) == scope.local,
+              matchesResumedRunner(current, local: scope.local) else { return false }
+        let now = Self.monotonicSeconds()
+        return !terminating && now < extras.nextCheck && AssistantDisplayActivity.fresh(display.observedAt, now: now)
+    }
+
     private func publish(view: WindowState, seen: Seen, updateFacts: Snapshot) {
         // What is shown is what is stored now, after the pass's effects.
         let records = readRecords()
@@ -504,12 +640,14 @@ public final class Driver: @unchecked Sendable {
         s.view = code.name
         s.viewDetail = code.detail
         var intentReadable = !seen.obs.intent.isNotKnown
+        var currentIntent: Stored<Intent> = .absent
         if let a = records.adoption.value {
             s.adoption = .init(executable: a.executable, dataRoot: a.dataRoot, hostedConsent: a.hostedConsent,
                                hostedEstablished: a.hostedEstablished, permissionsPassed: a.permissionsPassed,
                                cliVersion: seen.owner?.version ?? seen.stored?.version)
             s.adoption?.unconfirmedPromotionFrom = unconfirmedPromotion(from: a)
-            let intent = Driver.intentFacts(observed: seen.obs.intent, now: IntentFile.read(DataRoot(a.dataRoot)))
+            currentIntent = IntentFile.read(DataRoot(a.dataRoot))
+            let intent = Driver.intentFacts(observed: seen.obs.intent, now: currentIntent)
             s.desired = intent.desired
             s.intentCounter = intent.counter
             intentReadable = intent.readable
@@ -525,7 +663,8 @@ public final class Driver: @unchecked Sendable {
             s.observed = false
         }
         if let l = records.launch.value {
-            s.launch = .init(phase: l.phase.rawValue, purpose: l.purpose.rawValue, hold: l.hold?.rawValue, crashes: l.crashes.count)
+            s.launch = .init(phase: l.phase.rawValue, purpose: l.purpose.rawValue, hold: l.hold?.rawValue, crashes: l.crashes.count,
+                             answered: l.answered)
             if let owner = seen.owner, let p = l.process, l.phase == .running { s.ownerIsOwnChild = owner.core.isProcess(p) }
         }
         if let p = records.pending.value {
@@ -536,6 +675,20 @@ public final class Driver: @unchecked Sendable {
                               acknowledged: p.acknowledged == true, baselineTaken: p.phoneBaseline != nil)
         }
         if s.observed == true {
+            if records == seen.records, intentReadable, s.intentCounter == seen.obs.intent.value?.counter {
+                s.extras = seen.extras
+            } else if seen.extras != nil {
+                // Something was recorded after the look. What is known of the others still stands.
+                if extras.scope != nil {
+                    s.extras = extras.snapshot(stopping: currentIntent.value?.desired == .stopped, busy: true, checked: false)
+                }
+                if s.view == "off" { s.view = "not_known" }
+            }
+            s.extraRetry = extraRetry
+            if seen.owner == nil, records.pending.value.map({ $0.kind == .start }) ?? true, startsLater(currentIntent.value) {
+                // While the runner says nothing at all, no new try is made. Then the looks without an answer count.
+                s.startTries = max(startTries.count, extras.failures)
+            }
             s.ownerParentedHere = updateFacts.ownerParentedHere
             s.lastGeneration = updateFacts.lastGeneration
             s.engineSubmissionID = updateFacts.engineSubmissionID
@@ -546,6 +699,7 @@ public final class Driver: @unchecked Sendable {
         }
         s.owner = seen.owner
         s.ownerObservedAt = seen.ownerObservedAt
+        s.waitingActivity = seen.waitingActivity
         engineChecks.observe(&s, verified: seen.verifiedInstallation)
         s.leaseHeld = seen.obs.leaseHeld
         s.leaseLabel = seen.obs.leaseLabel
@@ -560,6 +714,14 @@ public final class Driver: @unchecked Sendable {
         s.leaseNotKnown = seen.obs.leaseNotKnown
         s.ownerOutdated = ownerOutdated
         s.shuttingDown = shuttingDown || terminating
+        if let (display, activity) = seen.displayActivity, displayAvailable, let report = display.context.owner {
+            var displaySnapshot = s
+            displaySnapshot.starter = starterID
+            s.displayActivity = display.publication(activity, seen: seen, snapshot: displaySnapshot, records: records,
+                intent: currentIntent, lifecycle: extras, now: Self.monotonicSeconds(),
+                confirmed: updates.confirmedRunnerReport(display.context.adoption, process: display.process, owner: report),
+                resumed: resumedForDisplay(display))
+        }
         snapshotLock.lock()
         published = s
         snapshotLock.unlock()
@@ -576,15 +738,25 @@ public final class Driver: @unchecked Sendable {
     /// from any thread; it marks the app as looking.
     public func snapshot() -> Snapshot {
         snapshotLock.lock()
-        defer { snapshotLock.unlock() }
         var s = published
         s.starter = starterID
         s.begun = passesBegun
+        snapshotLock.unlock()
+        if s.displayActivity != nil, terminating || s.displayActivity(at: Self.monotonicSeconds()) == nil {
+            s.displayActivity = nil
+        }
         return s
     }
 
     /// Seconds on a clock that keeps counting during sleep and is never set (an app asleep is an app silent).
     public static func monotonicSeconds() -> Double { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000 }
+
+    /// How long this Mac has slept since it started: one clock counts during sleep, the other stands still.
+    static func asleepSeconds() -> Double {
+        let awake = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let all = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+        return Double(all > awake ? all - awake : 0) / 1_000_000_000
+    }
 
     /// The app's pairing window is open (design §7.3). Safe from any thread: the starter notes it as the
     /// message arrives, before the request waits its turn on the driver's queue, and keeps that arrival time.
@@ -709,7 +881,7 @@ public final class Driver: @unchecked Sendable {
         queue.async {
             let idle = Date().timeIntervalSince(self.lastAppContact) >= 5
             self.lastAppContact = Date()
-            if idle, !self.shuttingDown { self.tick() }
+            if idle, !self.shuttingDown { self.tick(observeActivity: true) }
         }
     }
 
@@ -727,7 +899,7 @@ public final class Driver: @unchecked Sendable {
         guard !shuttingDown else { return }
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + seconds)
-        t.setEventHandler { [weak self] in self?.tick() }
+        t.setEventHandler { [weak self] in self?.tick(observeActivity: true) }
         t.resume()
         timer = t
     }
@@ -741,7 +913,7 @@ public final class Driver: @unchecked Sendable {
             || records.launch.value.map({ $0.phase != .ended || $0.owesSweep }) == true && published.view != "running"
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + (watching || inProgress ? 1 : 5))
-        t.setEventHandler { [weak self] in self?.tick() }
+        t.setEventHandler { [weak self] in self?.tick(observeActivity: true) }
         t.resume()
         timer = t
     }
@@ -766,6 +938,10 @@ public final class Driver: @unchecked Sendable {
         if lastError != what { log("effect failed: \(what)") }
         lastError = what
         return false
+    }
+
+    private func ordinaryChild(_ pid: Int32) -> Bool {
+        spawnedHere.contains(pid)
     }
 
     func execute(_ effect: Effect) -> Bool {
@@ -806,6 +982,8 @@ public final class Driver: @unchecked Sendable {
                 if lastError == "could_not_save" { lastError = nil }
                 // Off is saved: a start that waited for the tool folders waits no more, and its message goes with it.
                 if desired == .stopped, lastError == "tool_folders" { lastError = nil }
+                // The new phone may have asked for the assistants before On was decided. It asks again after a report.
+                if promotion { updates.reportAgain() }
                 return true
             case .notKnown:
                 return fail("could_not_save")
@@ -813,11 +991,12 @@ public final class Driver: @unchecked Sendable {
         case .launch(let purpose, let op, let nonce, let counter, let crashes):
             return launch(purpose: purpose, op: op, nonce: nonce, counter: counter, crashes: crashes)
         case .resume(let p):
-            guard spawnedHere.contains(p.pid), Proc.state(of: p) == .alive(stopped: true) else { return false }
+            guard ordinaryChild(p.pid), Proc.state(of: p) == .alive(stopped: true) else { return false }
             // A child left suspended (its resume failed, or the starter was interrupted) is let run only through
             // the same last look as any launch: a Stop decided since, or a pairing window closed since, ends it.
-            guard let records = Optional(readRecords()), let adoption = records.adoption.value, var record = records.launch.value,
-                  record.process == p else { return false }
+            let records = readRecords()
+            guard let adoption = records.adoption.value, let record = records.launch.value,
+                  record.process == p, record.phase == .spawned, !record.neverRan else { return false }
             // What is already decided comes first: an Off that can be read ends the child now, whatever else
             // is not known. Only a launch that is still wanted asks about a supervisor (design §11: one may
             // have appeared since the launch was prepared); not known, the child stays suspended and the
@@ -826,31 +1005,41 @@ public final class Driver: @unchecked Sendable {
                 launchStillWanted(adoption, purpose: record.purpose, op: record.op, counter: record.intentCounter) && !terminating
             }
             var wanted = stillWanted()
-            var supervisor: Bool? = false
             if wanted {
-                supervisor = discover(adoption, fresh: true)?.supervisor
-                if supervisor == nil { return false }
-                // That look can take seconds: an Off saved meanwhile, or the starter told to end, is seen
-                // again here, right before the child is let run.
+                if preparedRunner != nil && runnerInFlight { return false }
                 beforeResume?()
+                if let plan = preparedRunner {
+                    if validSuspension(plan, process: p, record: record),
+                       let current = discover(adoption, fresh: true),
+                       checkedRunnerLaunch(adoption, intent: plan.intent, nonce: record.nonce, discovery: current,
+                                           suspended: p, expected: plan.instance) == plan {
+                        if plan.instance != nil {
+                            challengeSuspended(plan, process: p, record: record)
+                            return false
+                        }
+                        if resumeApproved(plan, process: p, record: record) { preparedRunner = nil; return true }
+                    }
+                    if plan.instance != nil { startLater(record.intentCounter) }
+                    wanted = false
+                } else {
+                    guard let supervisor = discover(adoption, fresh: true)?.supervisor else { return false }
+                    let features = Proc.environment(of: p.pid)?["BRIGLIA_HOST_FEATURES"]
+                    // Connecting a phone runs no other assistants yet, so it needs no plan.
+                    wanted = !supervisor && (record.purpose == .pairing || features?.split(separator: ",").contains("runner_v1") != true)
+                }
             }
             // The last look and the resume are one step against a withdrawal (`actionGate`), as for a launch.
             actionGate.lock()
             if wanted { wanted = stillWanted() }
-            if wanted, supervisor == false {
+            if wanted, readRecords().launch == .value(record) {
                 afterLastCheck?()
                 let resumed = signalRecorded(p, SIGCONT)
                 actionGate.unlock()
                 return resumed
             }
             actionGate.unlock()
-            signalRecorded(p, SIGKILL)
-            record.neverRan = true
-            JSONFile.write(record, to: config.paths.launch)
-            if Proc.waitGone(p, seconds: 3) {
-                record.phase = .ended
-                JSONFile.write(record, to: config.paths.launch)
-            }
+            preparedRunner = nil
+            rejectSuspended(record)
             return false
         case .killSuspended(let p):
             // Only ever a child that has not run one instruction.
@@ -873,8 +1062,7 @@ public final class Driver: @unchecked Sendable {
             }
             let update = !stop && target.owned && records.pending.value?.attempt?.id == attempt.id &&
                 records.pending.value?.updateHandover == true
-            send(["type": "quit", "attempt": attempt.id, "seq": attempt.seq, "instance_id": target.instanceID,
-                  "intent": stop ? "stop" : "handover", "condition": condition.rawValue],
+            send(Self.quitBody(attempt, target: target, stop: stop, condition: condition),
                  expecting: "quit_result", attempt: attempt, target: target, toCancel: false, pairing: pairing, update: update)
             return true
         case .sendQuitCancel(let attempt, let target):
@@ -890,6 +1078,32 @@ public final class Driver: @unchecked Sendable {
         }
     }
 
+    func rejectSuspended(_ original: LaunchRecord) {
+        guard let p = original.process, Proc.state(of: p) == .alive(stopped: true),
+              readRecords().launch == .value(original) else { return }
+        signalRecorded(p, SIGKILL)
+        var record = original
+        record.neverRan = true
+        JSONFile.write(record, to: config.paths.launch)
+        if Proc.waitGone(p, seconds: 3) {
+            record.phase = .ended
+            JSONFile.write(record, to: config.paths.launch)
+        }
+    }
+
+    func resumeApproved(_ plan: RunnerLaunch, process: ProcessIdentity, record: LaunchRecord) -> Bool {
+        actionGate.lock()
+        defer { actionGate.unlock() }
+        afterLastCheck?()
+        guard preparedRunner == plan, ordinaryChild(process.pid),
+              validSuspension(plan, process: process, record: record),
+              plan.local.records.pending.value?.kind != .stop, !terminating else { return false }
+        guard signalRecorded(process, SIGCONT) else { return false }
+        resumedRunner = plan
+        startTries = StartTries()
+        return true
+    }
+
     /// Design §5.2, steps 1 to 6.
     private func launch(purpose: LaunchPurpose, op: String?, nonce: String, counter: Int, crashes: [CrashEntry]) -> Bool {
         let records = readRecords()
@@ -902,7 +1116,6 @@ public final class Driver: @unchecked Sendable {
             guard let p = records.pending.value, p.kind == .pairing, p.phase == .launching, p.id == op, !p.cancelling,
                   intent.value?.desired != .running, !intent.isNotKnown, !IntentRules.newerDecided(intent, than: p) else { return false }
         }
-        func stillWanted() -> Bool { launchStillWanted(adoption, purpose: purpose, op: op, counter: counter) }
         if let l = records.launch.value, l.phase != .ended { return false }
         if let problem = Finder.pathProblem(adoption.executable, home: config.home) { return fail("executable:\(problem)") }
         // The user's tool folders are part of what is launched: an unreadable record is not "none".
@@ -916,12 +1129,24 @@ public final class Driver: @unchecked Sendable {
             stored = storedToolFolders()
             if stored.isNotKnown { return fail("tool_folders") }
         }
-        let env = environment(for: adoption, nonce: nonce, folders: stored.value ?? ToolFolders())
+        var env = environment(for: adoption, nonce: nonce, folders: stored.value ?? ToolFolders())
         guard let version = Finder.version(of: adoption.executable, environment: environment(for: adoption, nonce: nil)),
               Finder.isAtLeast(version, config.minimumVersion) else { return fail("executable:version") }
-        // Design §11 at the decision itself: nothing is launched unless it is known, now, that no supervisor runs.
         guard let current = discover(adoption, fresh: true) else { return fail("discover") }
-        guard current.supervisor == false else { return false }
+        var plan: RunnerLaunch?
+        if purpose == .ordinary, let intent = intent.value, current.runner != nil,
+           current.version.utf8.elementsEqual(version.utf8),
+           current.supervisor == false || records.pending == .absent || records.pending.value?.kind == .start {
+            plan = checkedRunnerLaunch(adoption, intent: intent, nonce: nonce, discovery: current)
+        }
+        guard current.supervisor == false || plan?.instance != nil else {
+            // The runner had just answered, or this launch wasn't decided. The check can fail for a moment.
+            if current.supervisor == true, purpose == .ordinary, extras.instance != nil { startLater(counter) }
+            return false
+        }
+        guard readRecords() == records, config.rootCheck?() == nil else { return false }
+        let pairs = purpose == .pairing && current.runner != nil && runnerAvailable()
+        if plan != nil || pairs { env["BRIGLIA_HOST_FEATURES"]?.append(",runner_v1") }
         if lastError == "discover" || lastError == "tool_folders" { lastError = nil }
         if terminating { return false }
 
@@ -958,24 +1183,19 @@ public final class Driver: @unchecked Sendable {
             guard JSONFile.write(record, to: config.paths.launch) else { return neverRuns("could_not_save") }
             // The starter was told to end while this launch was being prepared: nothing is resumed.
             if terminating { return neverRuns(nil) }
-            // Preparing took time (the version check, the fresh look for a supervisor): a Stop pressed in the
-            // browser, a closed pairing window or a cancel meanwhile withdraws the launch before it runs anything.
-            beforeResume?()
-            // The last look and the resume are one step against a withdrawal (`actionGate`): one that arrives during it is
-            // ordered after the resume, and the next pass ends the child.
-            actionGate.lock()
-            // That look may have waited for the intent's lock: the starter may have been told to end meanwhile.
-            guard stillWanted(), !terminating else { actionGate.unlock(); return neverRuns(nil) }
-            afterLastCheck?()
-            let resumed = signalRecorded(identity, SIGCONT)
-            actionGate.unlock()
-            guard resumed else { return fail("resume") }
+            plan?.local.records.launch = .value(record)
+            preparedRunner = plan
+            guard execute(.resume(identity)) else { return false }
             record.phase = .running
             guard JSONFile.write(record, to: config.paths.launch) else { return fail("could_not_save") }
             #if DRIVER && B7_GUEST && V9_GUEST
             V9Interruption.launched(record)
             #endif
             if lastError?.hasPrefix("executable") == true || lastError?.hasPrefix("spawn") == true { lastError = nil }
+            startTries = StartTries()
+            pairingRunner = pairs ? nonce : nil
+            launchedWithoutRunner = plan == nil && !pairs ? nonce : nil
+            runnerRepair = (plan == nil ? runnerRepair.counter : 0, 0, 0)
             log("launched pid \(identity.pid) purpose \(purpose.rawValue)")
             return true
         }
@@ -988,7 +1208,8 @@ public final class Driver: @unchecked Sendable {
         let records = readRecords()
         // An Off that is recorded and has not written `stopped` yet is a decision already: nothing is let run under it.
         // A record that cannot be read may be one: nothing is let run on "cannot tell" either.
-        if records.pending.isNotKnown || records.pending.value?.kind == .stop { return false }
+        if records.adoption != .value(adoption) || config.rootCheck?() != nil ||
+            records.pending.isNotKnown || records.pending.value?.kind == .stop { return false }
         let intent = IntentFile.read(DataRoot(adoption.dataRoot))
         switch purpose {
         case .ordinary:
@@ -1054,20 +1275,91 @@ public final class Driver: @unchecked Sendable {
         return JSONFile.write(launch, to: config.paths.launch) || fail("could_not_save")
     }
 
+    static func quitBody(_ attempt: Attempt, target: Target, stop: Bool, condition: StopCondition) -> [String: Any] {
+        ["type": "quit", "attempt": attempt.id, "seq": attempt.seq, "instance_id": target.instanceID,
+         "intent": stop ? "stop" : "handover", "condition": condition.rawValue]
+    }
+
+    // Transport correlation and peer checks belong to the caller.
+    static func quitDecision(_ reply: [String: Any], attempt: Attempt) -> QuitDecision? {
+        guard reply["attempt"] as? String == attempt.id else { return nil }
+        return QuitWire.decision(reply)
+    }
+
+    /// The request of an Off to our own first assistant. It waits until the other assistants' runner has been
+    /// looked at, but not for long: a first assistant that answers must be asked, not ended by force.
+    private struct OffRequest {
+        let attempt: String
+        /// Since when only the look itself has been waited for.
+        var since: Double?
+        var held = false
+        var asked = false
+    }
+    static let offWaits = 10.0
+
+    private func waitsForRunner(_ attempt: Attempt) -> Bool {
+        var request = offRequest.flatMap { $0.attempt == attempt.id ? $0 : nil } ?? OffRequest(attempt: attempt.id)
+        defer { offRequest = request }
+        let now = Self.monotonicSeconds()
+        // A command that is on its way ends by itself.
+        if !runnerInFlight, request.since == nil { request.since = now }
+        request.held = runnerInFlight || (!extras.exhausted && now - (request.since ?? now) < Self.offWaits)
+        return request.held
+    }
+
     /// `pairing`: the pairing start whose hand-over this `quit` is. Its last check (a withdrawal that has arrived, a window
     /// not heard from within the limit) comes after the look for a supervisor, and the gate (`actionGate`) is held from that
     /// check through the request: a withdrawal that arrives meanwhile is ordered after it, and the hand-over step then
     /// cancels what was asked (`quit_cancel`).
     private func send(_ body: [String: Any], expecting type: String, attempt: Attempt, target: Target, toCancel: Bool,
-                      pairing: String? = nil, update: Bool = false) {
-        guard let adoption = readRecords().adoption.value, Proc.state(of: target.process).isAlive else { return }
+                      pairing: String? = nil, update: Bool = false, challenged: RunnerLifecycle.Scope? = nil) {
+        let records = readRecords()
+        guard let adoption = records.adoption.value, Proc.state(of: target.process).isAlive else { return }
+        let root = DataRoot(adoption.dataRoot)
+        let intent = IntentFile.read(root)
+        let image = Proc.image(of: target.process.pid)
+        func sameTarget(_ owner: OwnerStatus) -> Bool {
+            owner.instanceID == target.instanceID && owner.core.isProcess(target.process) && owner.ownerKind != "supervised"
+        }
+        let off = target.owned && !toCancel && !update && body["intent"] as? String == "stop"
+        if off, offRequest?.attempt == attempt.id { offRequest?.held = false }
+        var unchecked = false
         // Design §11 at the decision itself: a quit goes to a Briglia the starter did not launch only when it is
         // known, now, that no supervisor runs the assistants. Whoever answers says it; otherwise it is asked afresh.
         if !target.owned, !toCancel {
-            let said = hostStatus(DataRoot(adoption.dataRoot))?.supervisor ?? discover(adoption, fresh: true)?.supervisor
-            guard said == false else { return }
+            guard let owner = hostStatus(root), sameTarget(owner), owner.supervisor == false else { return }
+            afterSupervisorLook?()
+            guard discover(adoption, fresh: true)?.supervisor == false,
+                  let latest = hostStatus(root), sameTarget(latest), latest.supervisor == false else { return }
+        } else if target.owned, !toCancel, challenged == nil, config.runnerParent != nil,
+                  let owner = hostStatus(root), owner.supervisor != false {
+            guard sameTarget(owner), owner.ownerKind == "host", isThisLaunch(target.process),
+                  records.launch.value?.process == target.process,
+                  case .found(let info) = Proc.info(target.process.pid) else { return }
+            unchecked = off && !waitsForRunner(attempt)
+            guard unchecked || (owner.supervisor == true && owner.runner?.mainGeneration != nil) else { return }
+            // A reparented daemon cannot participate in runner control.
+            // Recover only this recorded daemon, then probe with a free lease.
+            if info.ppid != 1, !unchecked {
+                guard info.ppid == getpid(), !runnerInFlight, !extras.exhausted, let scope = extras.scope,
+                      let context = scope.standardContext, scope.local.records == records, context.supervisor == true,
+                      !update || RunnerContext.Owner.reported(owner, now: now()),
+                      context.owner == RunnerContext.Owner(owner), context.intent == intent.value,
+                      runnerBinding(context)?.local == scope.local else { return }
+                runner(.status(), for: context) { [weak self] answer in
+                    guard let self, self.runnerBinding(context)?.local == scope.local,
+                          self.extras.scope == scope else { return }
+                    switch answer {
+                    case .running, .stopping: break
+                    // Asked again with the next attempt, as long as it takes.
+                    default: return self.extras.receive(answer, action: .status(), now: Self.monotonicSeconds())
+                    }
+                    self.send(body, expecting: type, attempt: attempt, target: target, toCancel: false,
+                              pairing: pairing, update: update, challenged: scope)
+                }
+                return
+            }
         }
-        if pairing != nil { afterSupervisorLook?() }
         let gated = pairing != nil
         if gated { actionGate.lock() }
         defer { if gated { actionGate.unlock() } }
@@ -1075,10 +1367,56 @@ public final class Driver: @unchecked Sendable {
             guard !isWithdrawn(pairing), pairingAlive(pairing) else { return }
             afterLastCheck?()
         }
-        let root = DataRoot(adoption.dataRoot)
         func ask(_ object: UpdateWire.Object) -> Result<UpdateWire.Object, AppSocket.Failure> {
-            AppSocket.request(object, on: root.socket, expecting: type,
-                              ref: "q-\(UInt32.random(in: 0 ..< .max))", limit: config.socketLimit)
+            if !toCancel && target.owned {
+                if let challenged {
+                    guard let context = challenged.standardContext,
+                          case .hosted(_, let peerImage, let process, let nonce) = challenged.local.primary,
+                          process == target.process, peerImage == image,
+                          case .success(let raw) = AppSocket.request(["type": "host_status"], on: root.socket,
+                              expecting: "host_status_result", ref: UpdateNotice.freshID(), limit: config.socketLimit,
+                              verifyPeer: { fd in
+                                  guard let peer = AppSocket.peer(fd), peer.pid == process.pid,
+                                        peer.startTime == process.startTime, peer.ppid == getpid() else { return false }
+                                  return Proc.image(of: peer.pid) == peerImage
+                              }),
+                          (raw["owner"] as? [String: Any])?["nonce"] as? String == nonce,
+                          let latest = OwnerStatus.decode(raw), sameTarget(latest), latest.supervisor == true,
+                          latest.runner?.mainGeneration == context.mainGeneration,
+                          latest.runner?.hasExtras == context.hasExtras,
+                          latest.hostAPI == 1, latest.registry == true,
+                          latest.capabilities?.contains("unified_updates") == true,
+                          latest.dataRoot?.utf8.elementsEqual(adoption.dataRoot.utf8) == true,
+                          latest.updates?.executable?.utf8.elementsEqual(adoption.executable.utf8) == true,
+                          latest.intentCounter == context.intent.counter,
+                          context.ordinaryVersion.map({ latest.version.utf8.elementsEqual($0.utf8) }) ?? true,
+                          (context.ordinary && !update) || RunnerContext.Owner.reported(latest, now: now()),
+                          latest.ownerKind == "host", RunnerContext.Owner(latest) == context.owner,
+                          runnerBinding(context)?.local == challenged.local else { return .failure(.wrongPeer) }
+                } else if config.runnerParent != nil {
+                    if let latest = hostStatus(root) {
+                        guard sameTarget(latest), latest.ownerKind == "host",
+                              unchecked || latest.supervisor == false || (latest.supervisor == true &&
+                                latest.runner?.mainGeneration != nil && inherited(target, records: records))
+                        else { return .failure(.wrongPeer) }
+                    } else if update || extrasOutstanding(adoption) { return .failure(.wrongPeer) }
+                }
+            }
+            if off {
+                if offRequest?.attempt != attempt.id { offRequest = OffRequest(attempt: attempt.id) }
+                offRequest?.asked = true
+            }
+            return AppSocket.request(object, on: root.socket, expecting: type,
+                              ref: "q-\(UInt32.random(in: 0 ..< .max))", limit: config.socketLimit) { fd in
+                guard let peer = AppSocket.peer(fd), peer.pid == target.process.pid, peer.startTime == target.process.startTime,
+                      image != nil, Proc.image(of: peer.pid) == image, self.readRecords() == records,
+                      self.config.rootCheck?() == nil, !self.terminating else { return false }
+                if let challenged {
+                    guard let context = challenged.standardContext, peer.ppid == getpid(),
+                          self.runnerBinding(context)?.local == challenged.local else { return false }
+                }
+                return toCancel || (!intent.isNotKnown && IntentFile.read(root) == intent)
+            }
         }
         let answer: Result<UpdateWire.Object, AppSocket.Failure>
         if update {
@@ -1088,12 +1426,17 @@ public final class Driver: @unchecked Sendable {
                   readRecords().launch.value?.process == target.process, isThisLaunch(target.process) else { return }
             answer = Self.updateQuit(body, capable: owner.capabilities?.contains("unified_updates") == true, ask: ask)
         } else { answer = ask(body) }
-        guard case .success(let reply) = answer,
-              reply["attempt"] as? String == attempt.id, let decision = QuitWire.decision(reply) else { return }
+        guard case .success(let reply) = answer, let decision = Self.quitDecision(reply, attempt: attempt) else { return }
         // The answer is stored against the operation as it is now.
         guard let op = readRecords().pending.value else { return }
         let next = Requests.decision(decision, attempt: attempt.id, toCancel: toCancel, op)
         if next != op { JSONFile.write(next, to: config.paths.pending) }
+    }
+
+    private func inherited(_ target: Target, records: Records) -> Bool {
+        guard target.owned, records.launch.value?.process == target.process, isThisLaunch(target.process),
+              case .found(let info) = Proc.info(target.process.pid) else { return false }
+        return info.ppid == 1 && info.startTime == target.process.startTime
     }
 
     /// Design §1.1, source 1a: the `PATH` of that one process, nothing else. False when the hand-over
@@ -1172,6 +1515,8 @@ public final class Driver: @unchecked Sendable {
             case .record(let op):
                 guard JSONFile.write(op, to: config.paths.pending) else { return HostReply(code: "error", refusal: "could_not_save", snapshot: snapshot()) }
                 tick()
+                // A saved cancel was carried out, whatever state the operation ended in.
+                if op.cancelling { return HostReply(code: "recorded", snapshot: snapshot()) }
                 // The first pass may already have ended it with a reason the user must see now.
                 let refusals: Set<String> = ["needs", "another_owner", "supervised", "stale", "busy_ask", "could_not_save", "not_known"]
                 if let outcome = lastOutcome, outcome.id == op.id, refusals.contains(outcome.view) {
@@ -1192,6 +1537,10 @@ public final class Driver: @unchecked Sendable {
         }
         switch request {
         case .snapshot:
+            return HostReply(code: "ok", snapshot: snapshot())
+        case .lookAtOthers:
+            // As long as they aren't all off, they are looked at anyway.
+            if extras.settledOff { extras.lookWanted = true }
             return HostReply(code: "ok", snapshot: snapshot())
         case .claimAppStep, .authorizeAppStep:
             return handleStep(request, claimant: claimant)
@@ -1222,6 +1571,13 @@ public final class Driver: @unchecked Sendable {
             }
             return apply(result)
         case .retry:
+            // Only the pause is over: the window goes on saying that First is started, with Off.
+            (startTries.count, startTries.next) = (min(1, startTries.count), 0)
+            if !runnerInFlight && (extras.exhausted || !extras.answered || extras.scope == nil) {
+                rejectedRunner = nil
+                extras.lookAgain()
+                discovered = nil
+            }
             let seen = observe(forRequest: true)
             lastError = nil
             sweepFailedAt = nil
@@ -1231,8 +1587,17 @@ public final class Driver: @unchecked Sendable {
                 return HostReply(code: "error", refusal: "tool_folders", snapshot: snapshot())
             }
             return apply(again)
+        case .retryExtra:
+            return retryExtra(request)
         case .stop(let instance, let confirmed):
             let seen = observe(forRequest: true)
+            if instance == nil, seen.owner == nil, seen.obs.intent.value?.desired == .stopped,
+               seen.obs.extrasStop == .incomplete, !runnerInFlight {
+                extras.lookAgain()
+                discovered = nil
+                tick()
+                return HostReply(code: "recorded", snapshot: snapshot())
+            }
             return apply(Requests.stop(instance: instance, condition: confirmed ? .confirmed : .idle, seen.records, seen.obs,
                                        fresh: makeFresh(seen.records.adoption.value)))
         case .stopAnyway(let id):
@@ -1391,7 +1756,7 @@ public final class Driver: @unchecked Sendable {
             }
             // Nothing of the adopted install may be unfinished: no launch in flight, no sweep owed.
             let unfinished = records.launch.value.map { $0.phase != .ended || $0.owesSweep } ?? false
-            guard replace, !unfinished, records.pending == .absent else {
+            guard replace, !unfinished, records.pending == .absent, !extrasOutstanding(existing) else {
                 return HostReply(code: "refused", refusal: "another_owner", refusalDetail: "adopted", snapshot: snapshot())
             }
         }
@@ -1485,6 +1850,11 @@ extension Driver {
         s.observed = true
         s.owner = seen.owner
         s.view = view
+        if view == "off", seen.obs.extrasStop == .incomplete || seen.obs.extrasStop == .checking ||
+           (seen.extras != nil && (seen.obs.supervised || seen.obs.supervisorNotKnown ||
+                                    seen.obs.intent != IntentFile.read(DataRoot(a.dataRoot)))) {
+            s.view = "not_known"
+        }
         s.desired = seen.obs.intent.value?.desired.rawValue
         s.recordsReadable = !seen.obs.intent.isNotKnown && !seen.records.launch.isNotKnown && !seen.records.pending.isNotKnown
             && !records.launch.isNotKnown && !records.pending.isNotKnown
@@ -1580,6 +1950,31 @@ extension Driver {
             V9Interruption.persisted(op, seen: seen)
             #endif
         }
+    }
+
+    /// A start that couldn't be told about other assistants is made again when Briglia is idle, as soon as it can be: an
+    /// updated Briglia knows about them, or a check that failed then works now. Asked for once after each On: the person
+    /// can cancel it, and Off and On does the same.
+    private func restartForRunner(_ seen: Seen, snapshot s: Snapshot) {
+        let time = Self.monotonicSeconds()
+        guard let nonce = launchedWithoutRunner, let launch = seen.records.launch.value, launch.nonce == nonce,
+              launch.purpose == .ordinary, time >= runnerRepair.next, let intent = seen.obs.intent.value,
+              runnerRepair.counter != intent.counter, let adoption = seen.records.adoption.value,
+              s.ownerIsOwnChild, s.ownerParentedHere == true, let owner = s.owner,
+              owner.runnerAdvertised == true, owner.capabilities?.contains("unified_updates") == true, runnerAvailable(),
+              owner.updates?.explicitlyIdle == true, owner.updates?.appStepWanted == nil,
+              s.appStepInProgress == nil, s.engineSubmissionID == nil,
+              case .record(let op) = Requests.beginRestart(instance: owner.instanceID, whenIdle: true, seen.records,
+                                                          seen.obs, fresh: makeFresh(adoption)) else { return }
+        // Without this, the new start would only be like the old one. It reads the whole program: rarer each time.
+        guard runnerCheckWorks(adoption, intent: intent, owner: owner) else {
+            runnerRepair.next = Self.monotonicSeconds() + min(300, 10 * pow(2, Double(runnerRepair.failures)))
+            runnerRepair.failures += 1
+            return
+        }
+        guard readRecords().pending == .absent, JSONFile.write(op, to: config.paths.pending) else { return }
+        launchedWithoutRunner = nil
+        runnerRepair.counter = intent.counter
     }
 
     static func updateQuit(_ ordinary: UpdateWire.Object, capable: Bool,

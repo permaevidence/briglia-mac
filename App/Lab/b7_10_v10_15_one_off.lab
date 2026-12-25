@@ -1,0 +1,10 @@
+# Turned off in the browser menu, Lab stays off when the others start.
+wait 120 assistants=Vera:on,Work:on,Lab:off
+shot two-on-one-off
+wait 60 offers=stop
+press stop
+wait 120 assistants=Vera:off,Work:off,Lab:off
+press start
+wait 180 assistants=Vera:on,Work:on,Lab:off
+shot one-still-off
+quit

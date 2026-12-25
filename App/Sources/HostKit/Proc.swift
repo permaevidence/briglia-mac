@@ -98,6 +98,24 @@ public enum Proc {
         return name.isEmpty ? .cannotTell : .name(name)
     }
 
+    /// The name the kernel gives a process that is started from `program`: the file's own, also when it is started
+    /// through a link, cut to 16 bytes. It stays when the file is renamed, replaced or deleted (measured on macOS 27).
+    public static func commandName(_ program: String) -> String {
+        String(decoding: (program as NSString).lastPathComponent.utf8.prefix(16), as: UTF8.self)
+    }
+
+    /// Whether a live process without a path is surely not `program` started by us. A program whose file was deleted or
+    /// replaced while it runs has no path any more, as a browser after its update; one that has ended has none either.
+    /// Another name is another program's, also with our mark: the tools that Briglia starts inherit it.
+    /// `carries`: whether it started with our mark; nil when that cannot be read, or there is none to look for.
+    public static func surelyAnother(than program: String, command: Command, carries: Bool?) -> Bool {
+        switch command {
+        case .gone: return true
+        case .name(let name) where name != commandName(program): return true
+        default: return carries == false
+        }
+    }
+
     /// The state of a recorded process: alive only with the same start time, in this boot. A boot whose id could not be
     /// read, now or when it was recorded, tells nothing either way (B3b round 2, finding 4).
     public static func state(of identity: ProcessIdentity) -> ProcessState {

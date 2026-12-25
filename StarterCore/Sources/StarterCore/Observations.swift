@@ -98,6 +98,20 @@ public struct Observations: Equatable, Sendable {
     public var leaseNotKnown: Bool
     /// The supervisor's lock could not be looked at: neither "one runs" nor "none runs" is known.
     public var supervisorNotKnown: Bool
+    /// Proof for this pass only. Never applies to a Terminal handover or
+    /// pairing launch, or to an answering supervised primary.
+    public var ownedExtras = false
+    public var checkingSupervisor = false
+    /// Only the recorded, orphaned host daemon may be asked to hand over.
+    /// This never proves anything about a supervisor.
+    public var inheritedHost = false
+    public var extrasStop: ExtrasStop = .unneeded
+    public enum ExtrasStop: Sendable { case unneeded, checking, incomplete, confirmed }
+
+    public var primaryBlocked: Bool {
+        supervised && !(ownedExtras && supervisor && !supervisorNotKnown &&
+            (answering == nil || answering?.ownerKind == .host))
+    }
     /// Seconds since the latest `pairingAlive` for the pending operation reached this starter process, counted from its
     /// arrival on the monotonic clock (Beta B design §6.1 item 3). nil: none has arrived in this process.
     public var heartbeatAge: Int?
@@ -108,6 +122,10 @@ public struct Observations: Equatable, Sendable {
     /// monotonic clock from when this starter process first saw the operation; the queue may not have written the
     /// acknowledgement yet.
     public var acknowledgedInTime: Bool
+    /// The attempt whose request has not gone out yet, because the other assistants' runner is looked at first.
+    public var heldAttempt: String?
+    /// Seconds this Mac has slept since it started.
+    public var asleep = 0.0
 
     public init(now: Int, shuttingDown: Bool = false, intent: Stored<Intent> = .absent, exit: Stored<ExitRecord> = .absent,
                 recorded: ProcessState? = nil, spawnedByThisStarter: Bool = false, suspended: SuspendedListing? = nil,
@@ -136,7 +154,15 @@ public struct Observations: Equatable, Sendable {
 /// key is asked for.
 public struct Timers: Equatable, Sendable {
     public private(set) var firstSeen: [String: Int] = [:]
+    private var asleep = 0.0
     public init() {}
+
+    /// Nobody can answer while the Mac sleeps, so every limit starts again afterwards.
+    mutating func wake(asleep seconds: Double, now: Int) {
+        guard seconds > asleep + 1 else { return }
+        asleep = seconds
+        for key in firstSeen.keys { firstSeen[key] = now }
+    }
 
     public mutating func elapsed(_ key: String, now: Int) -> Int {
         if let t = firstSeen[key] { return now - t }

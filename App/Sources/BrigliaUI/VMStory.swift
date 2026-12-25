@@ -23,6 +23,8 @@ public enum VMStory {
             || (words.count == 2 && ["updateRow=v9-both", "updateRow=v9-off", "updateRow=v9-partial",
                                        "updateRow=v9-waiting"].contains(name))
         case "wait": return words.count == 3 && seconds(name) && words[2].contains("=")
+        case "hold": return words.count == 3 && seconds(name) && ["form", "page", "tiles"].contains { words[2].hasPrefix($0 + "=") }
+        case "power": return words.count == 3 && seconds(name) && ["stop", "start"].contains(words[2])
         case "sleep": return words.count == 2 && seconds(name)
         case "shot": return words.count == 2 && LabPaths.plainName(name)
         case "answer": return words == ["answer", "no"] || (words.count == 3 && name == "yes")
@@ -32,7 +34,7 @@ public enum VMStory {
         case "setup":
             if name == "keepAwake" { return words.count == 3 && ["on", "off"].contains(words[2]) }
             return words.count == 2 && ["acceptTerms", "understood", "next", "back", "lessAccess", "lessAccessConfirmed",
-                "emailSkip", "moveNow", "moveWhenIdle", "notNow", "finish"].contains(name)
+                "assistantSave", "assistantSkip", "emailSkip", "moveNow", "moveWhenIdle", "notNow", "finish"].contains(name)
         case "vm": return allowed(Array(words.dropFirst()))
         default: return false
         }
@@ -45,6 +47,7 @@ public enum VMStory {
 
     private static func allowed(_ args: [String]) -> Bool {
         guard let verb = args.first else { return false }
+        if vmAssistantAccepts(args) { return true }
         if args.count == 2 {
             switch verb {
             case "routerFile": return args[1] == VMRun.root.appendingPathComponent("router").path
@@ -106,10 +109,8 @@ public enum VMStory {
 
     static func terminalCommand(_ question: Question?) -> String? {
         guard let question, question.action == .leaveQuit else { return nil }
-        let parts = question.text.components(separatedBy: "`")
         let path = "/Users/bri/.local/bin/briglia"
-        guard parts.count == 5, parts[1] == path, parts[3] == path + " daemon" else { return nil }
-        return parts[1]
+        return question.commands.map(\.line) == [path + " daemon", path] ? path : nil
     }
 
     /// Existing driver stories pause to photograph the offer before clicking.
@@ -260,7 +261,7 @@ public enum VMStory {
         case "terminalCommand":
             guard model.settings.leaving == "done", let command = terminalCommand(model.question) else { return false }
             return savePrivate(command, "terminal-command")
-        default: return false
+        default: return vmAssistantPerform(args, on: model)
         }
         return true
     }
@@ -323,7 +324,7 @@ public enum VMStory {
             guard original, let intent = updates.active, intent.waitingFor == .free,
                   intent.steps.map(\.state) == [.waiting, .wanted], intent.canCancel,
                   let button = row?.button, !button.disabled, button.command == .cancel(id: intent.id) else { return false }
-            return row?.line == l("Will finish when {name} is free.", "Si completerà quando {name} avrà finito il lavoro in corso.")
+            return row?.line == l("The update will finish when {name} is free.", "L'aggiornamento si completerà quando {name} avrà finito il lavoro in corso.")
         case "updateRow=v9-partial":
             guard upgraded, updates.explicitlyIdle == true, let intent = snapshot.settledUpdate,
                   intent.outcome == .partial, intent.steps.map(\.state) == [.done, .failed],
@@ -405,7 +406,8 @@ public enum VMStory {
             if ["guest=v9-provider-busy", "guest=v9-resumed"].contains(field + "=" + value) {
                 return FileManager.default.fileExists(atPath: VMRun.root.appendingPathComponent(value).path)
             }
-            guard ["reinstalled", "answered", "awakeBeforeOffChecked", "awakeOffChecked"].contains(value) else { return false }
+            guard ["reinstalled", "answered", "awakeBeforeOffChecked", "awakeOffChecked"].contains(value) ||
+                vmAssistantMarks.contains(value) else { return false }
             return FileManager.default.fileExists(atPath: VMRun.root.appendingPathComponent(value).path)
         case "leave": return model.settings.leaving == value
         case "offer": return model.updateOffered()?.version == value && rowAction(model) != nil
@@ -448,7 +450,7 @@ public enum VMStory {
         case "action": return (model.question?.action ?? rowAction(model))?.kind == value
         case "transaction":
             return UpdateTransactionFile.read(model.installPaths).value?.phase.rawValue == value
-        default: return false
+        default: return vmAssistantHolds(field, value, on: model)
         }
     }
 

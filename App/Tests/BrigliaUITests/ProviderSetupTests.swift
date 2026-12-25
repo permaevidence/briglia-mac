@@ -95,6 +95,68 @@ extension InstallScreenTests {
         }
     }
 
+    private func assistantStatus(isNew: Bool?) -> [String: Any] {
+        var status = ProvidersTests.status(rows: true, active: "openrouter")
+        if let isNew { status["identity"] = ["assistant_name": "Bree", "assistant_new": isNew] as [String: Any] }
+        return status
+    }
+
+    func testANewInstallationChoosesItsFirstAssistantBeforeEmail() async {
+        var saves: [[String: Any]] = []
+        var answer: [String: Any]?
+        var outside = providerOutside(clean: false)
+        let status = assistantStatus(isNew: true)
+        outside.cli = { body, operation, reply in
+            if operation == "status" { return reply(status) }
+            XCTAssertEqual(operation, "apply")
+            saves.append(body)
+            reply(answer)
+        }
+        let m = AppModel(outside: outside)
+        await reachPermissions(m, clean: false)
+        m.setup(.next)
+        XCTAssertEqual(m.setup, .assistant(.init(character: .bree, name: "Bree")), "Bree is already chosen")
+        XCTAssertEqual(m.setupSteps, 6)
+        XCTAssertEqual(m.setupStep, 3)
+        m.setup(.assistantCharacter(.ginger))
+        XCTAssertEqual(m.setup, .assistant(.init(character: .ginger, name: "Ginger")), "a character fills in its name")
+        m.setup(.assistantName("  "))
+        m.setup(.assistantSave)
+        XCTAssertTrue(saves.isEmpty, "a name that cannot be used is not sent")
+        m.setup(.assistantName(" Zenzero "))
+        m.setup(.assistantSave)
+        XCTAssertEqual(m.setup, .assistant(.init(character: .ginger, name: " Zenzero ", status: "failed")))
+        answer = ["ok": true]
+        m.setup(.assistantSave)
+        XCTAssertEqual(m.setup, .email(.init()))
+        XCTAssertEqual(m.setupStep, 4)
+        XCTAssertEqual(saves.count, 2)
+        XCTAssertEqual(saves.last?["assistant"] as? [String: String], ["name": "Zenzero", "character": "ginger"])
+        m.setup(.back)
+        XCTAssertEqual(m.setup, .assistant(.init(character: .ginger, name: " Zenzero ")))
+        m.setup(.back)
+        XCTAssertEqual(m.setup.name, "permissions")
+    }
+
+    func testSkippingSavesNothingAndExistingOrOlderInstallationsAreNotAsked() async {
+        for isNew in [true, false, nil] as [Bool?] {
+            var operations: [String] = []
+            var outside = providerOutside(clean: false)
+            let status = assistantStatus(isNew: isNew)
+            outside.cli = { _, operation, reply in operations.append(operation); reply(status) }
+            let m = AppModel(outside: outside)
+            await reachPermissions(m, clean: false)
+            m.setup(.next)
+            if isNew == true {
+                XCTAssertEqual(m.setup.name, "assistant")
+                m.setup(.assistantSkip)
+            }
+            XCTAssertEqual(m.setup, .email(.init()))
+            XCTAssertEqual(m.setupSteps, isNew == true ? 6 : 5)
+            XCTAssertFalse(operations.contains("apply"))
+        }
+    }
+
     func testRepairChecksTheProviderEvenForTheAppsOwnInstall() async {
         for configured in [false, true] {
             var outside = providerOutside(clean: true)

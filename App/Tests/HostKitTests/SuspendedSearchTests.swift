@@ -11,6 +11,7 @@ final class SuspendedSearchTests: XCTestCase {
         var info: Proc.Lookup
         var exe: String? = "/b/briglia"
         var env: [String: String]? = ["BRIGLIA_HOST_NONCE": "n1"]
+        var command: Proc.Command = .name("briglia")
     }
     static func stopped(_ pid: Int32, uid: UInt32 = 501) -> Proc.Lookup {
         .found(Proc.Info(pid: pid, startTime: 7000 + Int(pid), stopped: true, zombie: false, uid: uid, pgid: pid, ppid: 1))
@@ -18,7 +19,7 @@ final class SuspendedSearchTests: XCTestCase {
     func search(_ procs: [Int32: P]) -> SuspendedListing {
         let table = SuspendedSearch.Table(uid: 501, pids: { procs.keys.sorted() }, ownerOf: { procs[$0]?.owner ?? .gone },
                                           info: { procs[$0]?.info ?? .gone }, executableOf: { procs[$0]?.exe },
-                                          environmentOf: { procs[$0]?.env }, boot: "b1")
+                                          commandOf: { procs[$0]?.command ?? .gone }, environmentOf: { procs[$0]?.env }, boot: "b1")
         return SuspendedSearch.list(nonce: "n1", executables: ["/b/briglia"], table: table)
     }
     let child = ProcessIdentity(pid: 300, startTime: 7300, boot: "b1")
@@ -33,6 +34,22 @@ final class SuspendedSearchTests: XCTestCase {
         // This user's own, stopped, with an executable or an environment that cannot be read.
         XCTAssertEqual(search([310: P(info: Self.stopped(310), exe: nil)]), .incomplete)
         XCTAssertEqual(search([310: P(info: Self.stopped(310), env: nil)]), .incomplete)
+    }
+
+    /// Suspended with Ctrl-Z in Terminal, and its program updated since: it must not keep Briglia from starting.
+    func testAnotherSuspendedProgramWhoseFileIsGoneIsPassedOver() {
+        func other(_ env: [String: String]?, _ command: Proc.Command) -> SuspendedListing {
+            search([300: P(info: Self.stopped(300)), 310: P(info: Self.stopped(310), exe: nil, env: env, command: command)])
+        }
+        XCTAssertEqual(other(["HOME": "/h"], .name("vim")), .complete([child]))
+        XCTAssertEqual(other(["BRIGLIA_HOST_NONCE": "n0"], .name("briglia")), .complete([child]), "of another launch")
+        XCTAssertEqual(other(nil, .name("vim")), .complete([child]))
+        XCTAssertEqual(other(["BRIGLIA_HOST_NONCE": "n1"], .name("vim")), .complete([child]), "started by Briglia")
+        XCTAssertEqual(other(nil, .gone), .complete([child]))
+        // It may be the child: its marker, its name, or nothing that tells.
+        XCTAssertEqual(other(["BRIGLIA_HOST_NONCE": "n1"], .name("briglia")), .incomplete)
+        XCTAssertEqual(other(nil, .name("briglia")), .incomplete)
+        XCTAssertEqual(other(nil, .cannotTell), .incomplete)
     }
 
     func testAnOwnerThatCannotBeReadLeavesTheSearchIncompleteAndAGoneProcessDoesNot() {

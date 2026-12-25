@@ -68,6 +68,8 @@ public struct LaunchRecord: Codable, Equatable, Sendable {
     public var unique: UInt64?
     /// When a pass found the daemon gone. Nothing that started later can be of its own process group.
     public var endedAt: Int?
+    /// Written with `hold: not_ready`: it had answered before, so it did start.
+    public var answered: Bool?
 
     public init(nonce: String, phase: LaunchPhase, purpose: LaunchPurpose = .ordinary, op: String? = nil,
                 process: ProcessIdentity? = nil, intentCounter: Int, neverRan: Bool = false,
@@ -78,7 +80,7 @@ public struct LaunchRecord: Codable, Equatable, Sendable {
     }
     enum CodingKeys: String, CodingKey {
         case schema, nonce, phase, purpose, op, process, intentCounter = "intent_counter"
-        case neverRan = "never_ran", swept, hold, crashes, unique, endedAt = "ended_at"
+        case neverRan = "never_ran", swept, hold, crashes, unique, endedAt = "ended_at", answered
     }
 
     /// An ended launch whose containment has not completed (§9).

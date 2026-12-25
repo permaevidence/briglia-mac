@@ -22,6 +22,10 @@ public struct EngineCheckBoundary: Codable, Equatable, Sendable {
         }
 
         var name: String {
+            Self.name(executable: executable, dataRoot: dataRoot, instance: instance, pid: pid, start: start, image: image)
+        }
+
+        static func name(executable: String, dataRoot: String, instance: String, pid: Int32, start: Int, image: Int?) -> String {
             let key = [executable, dataRoot, instance, String(pid), String(start), image.map(String.init) ?? "-"]
             return "engine-check-" + AdoptionDigest.of(key.joined(separator: "\0")) + ".json"
         }

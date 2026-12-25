@@ -1,0 +1,13 @@
+# The CLI is current already: app 0.1.5 offers and installs the new app alone.
+wait 120 row=6
+wait 120 updateRow=v9-installed
+wait 90 updateCheck=ready
+vm checkForUpdates
+wait 90 updateCheck=ready
+wait 90 offer=1.0.2
+vm showUpdateNotice
+shot app-offered
+answer yes installUpdate
+wait 720 transaction=verified
+sleep 10
+quit

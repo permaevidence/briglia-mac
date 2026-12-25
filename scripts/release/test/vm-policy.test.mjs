@@ -116,7 +116,9 @@ test("release refuses real stories and standalone commands without VM policy tex
     check(appPath, Buffer.from("setupAwake", "utf16le"), 1, '"setupAwake"');
     for (const story of ["14_look.lab", "b7_1_v4a_01_install.lab", "b7_4_v2_03_crash.lab",
       "b7_5_v1_05_latest.lab", "b7_9_v9f_01_legacy.lab", "b7_9_v9f_02_install.lab", "b7_9_v9f_03_recover.lab",
-      "b7_8_v8_nokey.lab", "b7_8_v8_haskey.lab", "b7_8_v8_reinstall.lab"]) {
+      "b7_8_v8_nokey.lab", "b7_8_v8_haskey.lab", "b7_8_v8_reinstall.lab",
+      "b7_10_v10_02_add.lab", "b7_10_v10_04_crash.lab", "b7_10_v10_07_delete.lab", "b7_10_v10_13_app_update.lab",
+      "b7_10_v10_17_restart_asked.lab"]) {
       const contents = readFileSync(new URL("../../../App/Lab/" + story, import.meta.url));
       check(resource, contents, 1, '"story command"');
     }
@@ -165,6 +167,12 @@ test("release refuses standalone VM conditions while allowing shared production 
   scratch(dir => {
     const check = fixture(dir, "release");
     check(resource, Buffer.from("reinstalled\0answered\0earlier\0manifest:not_current\0ready\0clean\0off"), 0, "release-config check:");
+    // Functions of the ordinary app that share a name with a guest helper or a driver command.
+    check(appPath, Buffer.from("observeTurn\0sameIntent\0terminalCommands"), 0, "release-config check:");
+    for (const symbol of ["$s9BrigliaUI10BreeMotionV11observeTurnyy", "$s7HostKit15DisplayActivityV10sameIntentySb",
+      "$s9BrigliaUI10LeaveRulesO16terminalCommandsySay"]) {
+      check(null, null, 0, "release-config check:", symbol);
+    }
     check(resource, Buffer.from("restoredStarter=off", "utf16le"), 1, '"story command"');
     check(resource, Buffer.from("provider=routerSelected", "utf16le"), 1, '"story command"');
     check(resource, Buffer.from("updateRow=legacy", "utf16le"), 1, '"story command"');
@@ -184,7 +192,7 @@ test("release refuses standalone VM conditions while allowing shared production 
 test("release refuses VM driver names independently in resources and symbols", () => {
   for (const type of ["VMStory", "VMRun", "vmRecoveryNoticeIsClean", "vmSetupTrace", "vmRouterKeyMounted",
     "vmSocketCategory", "vmSocketRecord",
-    "vmRouterPickerMounted", "vmRouterModelFieldMounted", "vmRouterDefault", "localActive"]) {
+    "vmRouterPickerMounted", "vmRouterModelFieldMounted", "vmRouterDefault", "localActive", "15terminalCommand"]) {
     scratch(dir => {
       const check = fixture(dir, "release");
       check("Contents/Resources/en.lproj/nested/fixture.bin", Buffer.from(type), 1, '"' + type + '"');
@@ -252,7 +260,7 @@ for (const flavor of ["release", "tester"]) {
         "providerAdd", "providerClose", "serverSave", "routerSave", "voiceKey", "routerKeyRendered",
         "chooserRendered", "routerSelected", "localActive", "routerActive", "vmLocalBinding", "interruptChild",
         "pasteCallback", "iphoneContinue", "simulateScan", "pairedDone", "pairing-consent", "telegramBegin",
-        "telegramStart", "telegramAccept", "telegramReject", "telegramWait", "telegramPaired", "terminalCommand",
+        "telegramStart", "telegramAccept", "telegramReject", "telegramWait", "telegramPaired", "15terminalCommand",
         "setupAwake", "awakeBeforeOffChecked", "awakeOffChecked"]) {
         check(resource, Buffer.from(mark), 1, failure(mark));
       }
@@ -272,7 +280,9 @@ for (const flavor of ["release", "tester"]) {
         "setup=openrouter-skip", "vm-cli-socket.log", "slash-upgrade", "vm-v9f-record-sockets",
         "b7-cli-", "STAGED.json", "cli-latest.json", "cli-socket.log", "latest-installed", "legacy-after",
         "shot legacy", "b7_5_v1_05_latest", "b7_9_v9f_", "v1_latest", "legacy_cli", "legacy_socket",
-        "legacyOwner", "cliFile", "stage_cli.mjs", "cli.mjs", "B7_CLI_ID", "B7_CLI_PUBLIC_HEX"]) {
+        "legacyOwner", "cliFile", "stage_cli.mjs", "cli.mjs", "B7_CLI_ID", "B7_CLI_PUBLIC_HEX",
+        "10_v10_", "several.sh", "several.mjs", "v10-engines", "workMended", "passwordAccepted", "vmAssistant",
+        "vmPasswordAccepted"]) {
         check(resource, Buffer.from(mark), 1, failure(mark));
       }
       check(resource, Buffer.from("updateRow=legacy", "utf16le"), 1, failure("updateRow"));
@@ -392,8 +402,8 @@ const v9Runs = [["V9a", "both"], ["V9b", "busy"], ["V9c", "phone"], ["V9c", "sta
   ["V9c", "daemon_ended"], ["V9d", "off"], ["V9e", "partial"]];
 const v9Helpers = ["V9Interruption", "V9InterruptionTests", "V9Tests", "V9_GUEST", "B7_V9_DAEMON_SHA256",
   "observe_busy", "v9Clock", "v9Reply", "check_v9_observations", "observeInterruption", "phoneExecution",
-  "phoneAudit", "busyArtifact", "beforeBusyArtifact", "observeBusy", "observeTurn", "turnRequest", "idleSpan",
-  "sameIntent", "beforeMac", "v9Downloads", "v9PublicEvidence", "v9Write", "v9_payload", "v9_public_files",
+  "phoneAudit", "busyArtifact", "beforeBusyArtifact", "observeBusy", "function observeTurn", "turnRequest", "idleSpan",
+  "function sameIntent", "beforeMac", "v9Downloads", "v9PublicEvidence", "v9Write", "v9_payload", "v9_public_files",
   "v9_transfer", "test_v9_", "testV9", "testVMStoryV9", "v9ChannelChecks", "v9InterruptionChecks", "v9ExportChecks"];
 const v9Private = ["launch", "cut", "once", "interrupted", "restart", "ended", "accepted", "turn-end",
   "checking", "clock-error", "artifact", "public"].map(name => "v9-" + name);

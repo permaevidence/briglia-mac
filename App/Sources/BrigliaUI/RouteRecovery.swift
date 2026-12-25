@@ -116,7 +116,7 @@ extension ProviderRequest {
         if reply["admission_closed"] != nil {
             guard result, ok, state == "unknown", RouteRequestID.valid(id),
                   reply["request_id"] as? String == id, JSONValue.bool(reply["admission_closed"]) == true,
-                  Set(reply.keys).isSubset(of: ["ok", "schema", "responder_cdhash", "request_id", "state", "admission_closed"])
+                  ["ticket", "in_flight", "error", "code", "applied"].allSatisfy({ reply[$0] == nil })
             else { return .noAnswer }
             return .notConfirmed
         }

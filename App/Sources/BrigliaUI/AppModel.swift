@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 import ServiceManagement
 import IOKit.pwr_mgt
 import HostKit
@@ -429,6 +430,17 @@ struct ProviderEvidence {
 public final class AppModel: ObservableObject {
     @Published public var snapshot: Snapshot? {
         didSet {
+            lastAnswer.take(snapshot)
+            noteOthers()
+            settings.providers.signInAssistant = signInAssistant
+            revalidateAssistantGrid()
+            settleRetryNotice()
+            if oldValue?.extras != nil || snapshot?.extras != nil {
+                let time = companionClock
+                if AssistantRetryBasis(oldValue, now: time) != AssistantRetryBasis(snapshot, now: time) {
+                    retryEpoch += 1
+                }
+            }
             if oldValue?.adoption != snapshot?.adoption {
                 routeAdoptionGeneration += 1
                 settings.providers.routeStatusCurrent = false
@@ -436,21 +448,115 @@ public final class AppModel: ObservableObject {
             }
         }
     }
-    @Published public var background: BackgroundItem = .unknown
-    @Published public var question: Question? {
-        didSet { if question != nil { routeSession = nil } }
+    /// A pass that could not check everything changes nothing that is open. Whether something
+    /// can be pressed still depends on the time of the last full answer.
+    private var lastAnswer = CheckedAnswer()
+    private var checkedSnapshot: Snapshot? { lastAnswer.held ?? snapshot }
+    /// The last full answer while the app only waits for the next one, then the newest pass as it is.
+    private var shownSnapshot: Snapshot? {
+        let now = companionClock
+        guard let held = lastAnswer.held, BreeObservation.isShown(observedAt: held.ownerObservedAt, now: now) else { return snapshot }
+        // Once it is no longer fresh, a newer pass that says by itself that all is on counts more.
+        if !BreeObservation.isFresh(observedAt: held.ownerObservedAt, now: now), let s = snapshot,
+           CompanionPower.resolve(s, enabled: background == .enabled, now: now) == .running { return s }
+        return held
     }
+    @Published public var background: BackgroundItem = .unknown {
+        didSet {
+            if background != oldValue { retryEpoch += 1 }
+            revalidateAssistantGrid()
+        }
+    }
+    @Published public var question: Question? {
+        didSet {
+            localEntry?.revalidate()
+            gridPublication?.revalidate()
+            if question != nil {
+                routeSession = nil
+                retryEpoch += 1
+                if question?.action.isPowerRequest == true {
+                    questionTarget = (CompanionTarget(shownSnapshot), snapshot?.extras != nil)
+                } else {
+                    questionTarget = nil
+                }
+            } else {
+                questionTarget = nil
+                resumeWindowDisplay()
+                if unprovenChange {
+                    unprovenChange = false
+                    refreshWindowDisplay(.focus)
+                }
+            }
+        }
+    }
+    /// A form went away while its change was still on the way. Another question
+    /// comes first. After either one the list is read again, to show what happened.
+    func askAboutUnprovenChange() {
+        unprovenChange = true
+        if question == nil && !gridQuitting { question = Questions.unproven(l) }
+    }
+    private var unprovenChange = false
+
+    /// A page about the assistants closed by itself. What the person opened instead needs no explanation.
+    func sayPageClosed(of row: AssistantGridSnapshot.Row?, unchanged: Bool) {
+        guard !windowIsNeeded else { return }
+        question = Questions.pageClosed(L(lang, name: row?.name ?? name), gone: row.map { isGone($0.id) } == true,
+                                        updating: isUpdating, unchanged: unchanged)
+    }
+
+    /// A question or something the person opened comes before a page about the assistants.
+    var windowIsNeeded: Bool {
+        question != nil || routeSession != nil || pairingWanted || pairingFlow != nil || settingsWanted || mailBusy ||
+            settings.providers.sheet != nil || gridQuitting || showsLeave
+    }
+
+    /// The last full answer no longer names this assistant. What can't be read just now is not gone.
+    func isGone(_ id: AssistantTarget) -> Bool {
+        guard id.profileID != "default", let s = checkedSnapshot else { return false }
+        if s.owner?.runner?.hasExtras == false { return true }
+        guard let extras = s.extras, extras.state == .running || extras.state == .down else { return false }
+        return !extras.rows.contains { $0.profile == id.profileID && $0.generation == id.generation }
+    }
+
+    /// Something is really being updated, beyond a look for news.
+    var isUpdating: Bool {
+        installing || reopening || cancellingUpdate || stepInFlight || updatingStep != nil || updateOperation != nil ||
+            updateDamaged || snapshot?.owner?.updates?.active != nil || snapshot?.engineSubmissionID != nil ||
+            snapshot?.appStepInProgress != nil
+    }
+    private var questionTarget: (target: CompanionTarget?, hadExtras: Bool)?
+    private var retryEpoch = 0
+    private var cancellingOperation: String?
+    private var submittedRevisions = Set<String>()
+    /// The last "Try again" for one assistant, until it is running or another Briglia answers.
+    @Published private var retryNotice: (target: CompanionTarget, worker: AssistantTarget, revision: String,
+                                         state: Snapshot.ExtraRetry.State)?
+    @Published private var companionRequest: HostRequest?
+    private var submittedPowerPass: (starter: String, pass: Int, request: HostRequest)?
+    private var awaitingPower: Bool {
+        if companionRequest != nil { return true }
+        guard let last = submittedPowerPass, let s = snapshot, s.extras != nil,
+              s.starter == last.starter, let pass = s.pass else { return false }
+        return pass <= last.pass
+    }
+    private var companionClock: Double { outside.updates?.monotonic() ?? Driver.monotonicSeconds() }
     @Published public var lang: Lang
-    @Published public var onboarding: Onboarding
+    @Published public var onboarding: Onboarding {
+        didSet { revalidateAssistantGrid() }
+    }
     @Published public var setup: SetupScreen = .welcome(accepted: false)
-    @Published public var settings = SettingsState(pane: .general, name: "Briglia")
+    @Published public var settings = SettingsState(pane: .general, name: "Briglia") {
+        didSet { if settings.providers.sheet != nil || mailBusy { localEntry?.revalidate() } }
+    }
     @Published public var notice: String?
     /// The last update check's result (Beta B design §8.5), the starter's or the window's own.
     @Published public private(set) var updateNotice: UpdateNotice?
     /// A plain update check of the window's is under way.
     @Published public private(set) var updateChecking = false
     @Published private(set) var updateAnswer: UpdateAnswer?
-    @Published private var cancellingUpdate = false
+    @Published private var cancellingUpdate = false {
+        didSet { localEntry?.revalidate() }
+    }
     private var supersededShown: String?
     private var updateReplyPass: (starter: String, pass: Int)?
     // Admission ids are chosen by the starter. Until an active id appears,
@@ -478,7 +584,9 @@ public final class AppModel: ObservableObject {
             return settled.id != previousSettlement
         }
     }
-    private var updateOperation: UpdateOperation?
+    private var updateOperation: UpdateOperation? {
+        didSet { localEntry?.revalidate() }
+    }
     private var explicitAppCheckFailed = false
     private var explicitAppCheckSerial: Int?
     private struct EngineCheckBoundary: Codable, Equatable, Sendable {
@@ -554,9 +662,13 @@ public final class AppModel: ObservableObject {
         return l.updateMessage(updateAnswer, route: selection.route, saved: saved)
     }
     /// An [Update] is under way, from its first bound check through the exchange.
-    @Published public private(set) var updateInstalling = false
+    @Published public private(set) var updateInstalling = false {
+        didSet { localEntry?.revalidate() }
+    }
     /// Drives the main window even if the app was running only in the menu bar.
-    @Published public private(set) var updatingStep: OwnerUpdates.Wanted?
+    @Published public private(set) var updatingStep: OwnerUpdates.Wanted? {
+        didSet { localEntry?.revalidate() }
+    }
     private var presentUpdateWindow: (() -> Void)?
 
     private static let showAfterUpdate = "--show-update-window"
@@ -570,17 +682,23 @@ public final class AppModel: ObservableObject {
         if updatingStep != nil || arguments.contains(Self.showAfterUpdate) { presentUpdateWindow?() }
     }
 
-    private(set) var stepInFlight = false
+    private(set) var stepInFlight = false {
+        didSet { localEntry?.revalidate() }
+    }
     private var stepWork: StepWork?
     private var finishedStep: OwnerUpdates.Wanted?
     private var pendingClaim: OwnerUpdates.Wanted?
-    @Published private var switchingUpdate = false
+    @Published private var switchingUpdate = false {
+        didSet { localEntry?.revalidate() }
+    }
     private var switchInFlight = false
     private var nextSwitchPass = Date.distantPast
     private var switchBackground: BackgroundItem?
     private var updateDamaged = false
     private enum InstalledCopy: Equatable { case updated, updatedStep, restored, placed(URL) }
-    @Published public private(set) var placing = false
+    @Published public private(set) var placing = false {
+        didSet { revalidateAssistantGrid() }
+    }
     @Published public private(set) var placement: PlacementResult?
     private var placementStarted = false
     private var retryPlacementAt: Date?
@@ -652,7 +770,9 @@ public final class AppModel: ObservableObject {
     private var viewSince = Date()
     private var lastView = ""
     private var probe: AccessProbe.Report?
-    @Published private(set) var mainWindowVisible = false
+    @Published private(set) var mainWindowVisible = false {
+        didSet { if !mainWindowVisible { revalidateAssistantGrid() } }
+    }
     private var returningFromAccess = false
     private var accessReturnQueued = false
     private var accessCheckWanted = false
@@ -701,9 +821,13 @@ public final class AppModel: ObservableObject {
     let live: Bool
 
     // "Stop using the app" (Beta B design §7.1): one recorded operation, its phase in `leave.json`.
-    @Published public private(set) var leave: LeaveRecord?
+    @Published public private(set) var leave: LeaveRecord? {
+        didSet { revalidateAssistantGrid() }
+    }
     /// `leave.json` exists and cannot be read: nothing more is done until it can.
-    @Published public private(set) var leaveNotKnown = false
+    @Published public private(set) var leaveNotKnown = false {
+        didSet { revalidateAssistantGrid() }
+    }
     /// The next step could not be saved: nothing more is done until [Try again].
     private var leaveNotSaved = false
     /// A Stop request of the leave is on its way.
@@ -720,6 +844,10 @@ public final class AppModel: ObservableObject {
     /// a higher number decides. No clock decides anything.
     private var leaveAsked = 0
     private var leaveBegun: [String: Int] = [:]
+    /// The others count as off only by a look that began after this.
+    private var leaveSince = 0.0
+    /// All were off, and that look was waited for from this moment on (bounded by `leaveVerifyBound`).
+    private var leaveLookStarted: Date?
     let leaveFile: URL
     /// How long verification waits for launchd and the processes before it names what is left.
     var leaveVerifyBound = LeaveRules.verifyBound
@@ -728,10 +856,20 @@ public final class AppModel: ObservableObject {
 
     public convenience init() {
         self.init(outside: AppOutside(), live: true)
+        #if !TESTER
+        if Bundle.main.bundleIdentifier == Flavor.bundleID, !CommandLine.arguments.contains("--screenshots") {
+            windowRead = { $0.readDisplay(computer: $1) }
+            localEntry = AssistantLocalEntry(model: self, creation: AssistantLocalCreation())
+        }
+        #endif
         documentsCheck = { DocumentsAccess.ask(home: $0) }
         // Give access can also leave from Settings, with the main window closed.
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.becameActive() }
+        }
+        // The menu says it too when one is still open in Terminal.
+        NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.menuOpened() }
         }
         // However the app ends (Quit, a logout): what pairing left open is closed first (Beta B design §6.2).
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
@@ -797,7 +935,33 @@ public final class AppModel: ObservableObject {
                                 registrationExpected: onboarding.setupCompleted && leave == nil && !leaveNotKnown,
                                 leave: leaveFace, pairingWindowOpen: pairingFlow != nil, toolsNotMarked: toolsSetup == "marker_failed")
         input.update = unifiedUpdate
-        return WindowModel.face(input, lang: lang)
+        input.othersRunning = othersRunning
+        if snapshot?.extras != nil { input.monotonicNow = companionClock }
+        input.openInTerminal = openInTerminal
+        input.turning = turning
+        var result = WindowModel.face(input, lang: lang)
+        // The message above the assistants stays meanwhile, so that they don't move.
+        if turning != nil, result.banner == nil, let s = input.snapshot { result.banner = WindowModel.banners(s, input, l, terminal: false) }
+        if let notice = retryNotice, notice.target == CompanionTarget(shownSnapshot), !showsLeave {
+            let outcome = snapshot?.extraRetry
+            let state = outcome?.revision == notice.revision ? outcome?.state : notice.state
+            if let state, let text = Self.retryMessage(state, lang: lang) {
+                if let banner = result.banner { result.banner?.text = banner.text + " " + text }
+                else { result.banner = Banner(icon: .warning, text: text, action: .none) }
+            }
+        }
+        if awaitingPower, result.press.isPowerRequest {
+            result.press = .none
+            result.buttonLabel = ""
+        }
+        return result
+    }
+
+    /// Who is open in a Terminal window of its own. While the app is being left, the list with the names is gone.
+    private var openInTerminal: [String] {
+        snapshot?.extras?.rows.filter { $0.state == "elsewhere" }.map { row in
+            assistantGridInput?.snapshot.rows.first { $0.id.profileID == row.profile }?.name ?? leave?.names[row.profile] ?? row.profile
+        } ?? []
     }
 
     /// Full access, as the last access probe found it: it covers the Documents folder.
@@ -984,7 +1148,8 @@ public final class AppModel: ObservableObject {
                              checkNowFailed: checkNowFailed,
                              checksCurrent: current,
                              now: Int(now().timeIntervalSince1970),
-                             changedAlreadyShown: supersededShown != nil && supersededShown == intent?.id)
+                             changedAlreadyShown: supersededShown != nil && supersededShown == intent?.id,
+                             waitsForAll: snapshot?.othersMayWork == true)
     }
 
     // The request can return a newer intent alongside the last published
@@ -1827,17 +1992,66 @@ public final class AppModel: ObservableObject {
         guard background == .enabled else {
             // Without its background item the starter does not run: what it last said is no longer evidence.
             if snapshot != nil { take(nil) }
+            lookForOthers()
             tickSetup()
             advanceLeave()
             return
         }
+        if othersRunning { othersRunning = false }
         sendToStarter(.snapshot) { [weak self] reply, asked in
             guard let self else { return }
             self.take(reply?.snapshot, asked: asked)
             self.advanceLeave()
         }
+        if windowOnScreen { lookAtOthers(every: 30) }
         tickSetup()
         advanceLeave()
+    }
+
+    private var windowOnScreen: Bool { mainWindowVisible && localEntry?.onScreen != false }
+
+    /// Without the window on screen, one look when a menu opens is enough.
+    func menuOpened() {
+        if !windowOnScreen { lookAtOthers(every: 5) }
+    }
+
+    /// With all of them off, the starter looks at the others only when it is asked. Meanwhile one can be opened or closed
+    /// in a Terminal of its own.
+    private var othersAskedAt: Double?
+    private func lookAtOthers(every seconds: Double) {
+        guard snapshot?.extras?.state == .down else { return }
+        let now = companionClock
+        if let othersAskedAt, now - othersAskedAt < seconds { return }
+        othersAskedAt = now
+        sendToStarter(.lookAtOthers) { _, _ in }
+    }
+
+    /// Turned off in System Settings, the background part ends with the first assistant. The others may go on, and only
+    /// a look at the processes can tell. The first one, still ending, is not one of them.
+    @Published private(set) var othersRunning = false
+    private var lookingForOthers = false
+    private func lookForOthers() {
+        guard background == .requiresApproval, !lookingForOthers,
+              let executable = JSONFile.read(Adoption.self, at: installPaths.adoption).value?.executable else { return }
+        lookingForOthers = true
+        let look = processChecks(executable).othersRunning
+        DispatchQueue.global().async { [weak self] in
+            let found = look()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.lookingForOthers = false
+                let others = found && self.background == .requiresApproval
+                if self.othersRunning != others { self.othersRunning = others }
+            }
+        }
+    }
+
+    /// Only the app itself looks at launchd and the process table; a model without stand-ins learns nothing ("not known").
+    private func processChecks(_ executable: String) -> LeaveChecks {
+        if let made = outside.leaveChecks { return made }
+        guard live else { return LeaveChecks(labelLoaded: { nil }, starterRunning: { nil }, brigliaRunning: { nil }) }
+        reached.insert("processes")
+        return LeaveRules.live(executable: executable)
     }
 
     /// Every request to the starter goes through here, and gets the next number as it is sent.
@@ -1915,6 +2129,7 @@ public final class AppModel: ObservableObject {
         if updateAnswer == .saved, new?.engineSubmissionID == nil,
            snapshot?.engineSubmissionID != nil || new?.engineSubmissionRefused == true { updateAnswer = nil }
         snapshot = new
+        noteSaidOfOthers(new)
         if needsSetup, providerEvidence.lastLoss != lastLoss, currentProviderStatus?.hasSetupProvider == true {
             settings.providers.stale = true
             // The chooser needs an actionable list. Elsewhere recheck at the
@@ -1924,25 +2139,764 @@ public final class AppModel: ObservableObject {
         refreshSettings()
         reactToView()
         checkAccessIfWanted()
+        refreshWindowDisplay(firstAIChanged() ? .focus : .observation)
     }
 
+    /// Whether the first assistant's AI is another one than its last status said,
+    /// for example because it was changed on the phone. The list names it too.
+    private func firstAIChanged() -> Bool {
+        guard windowWork == nil, question == nil, localEntry?.deletion == nil, localEntry?.picker == nil,
+              let display = snapshot?.owner?.display, let provider = display.provider, let model = display.model
+        else { return false }
+        let last = firstAI
+        firstAI = [provider, model]
+        return last != nil && last != firstAI
+    }
+    private var firstAI: [String]?
+
     func request(_ r: HostRequest, then: ((HostReply?) -> Void)? = nil) {
+        let conflict: Bool
+        switch r {
+        case .beginRestart, .beginMove, .beginPairing, .beginTelegram, .beginSwitch: conflict = localEntry != nil
+        default: conflict = localEntry != nil && r.isCompanionOperation
+        }
+        if conflict {
+            localPowerRequests += 1
+            if let starter = snapshot?.starter, let pass = snapshot?.pass {
+                localActionPass = (starter, pass)
+            }
+            localEntry?.revalidate()
+        }
+        let track = snapshot?.extras != nil && r.isCompanionOperation
+        let starter = snapshot?.starter
+        let pass = snapshot?.pass
+        if track {
+            companionRequest = r
+            noteOthers()
+            retryEpoch += 1
+        }
         sendToStarter(r) { [weak self] reply, asked in
             if let s = reply?.snapshot { self?.take(s, asked: asked) }
+            if track, let self, self.companionRequest == r {
+                self.companionRequest = nil
+                if reply?.code == "recorded" || reply?.code == "nothing" || reply == nil, let starter, let pass,
+                   self.snapshot?.starter == starter, self.snapshot?.pass == pass {
+                    // A reply may carry the last publication from before
+                    // the request. Do not spend the same press twice.
+                    self.submittedPowerPass = (starter, pass, r)
+                }
+            }
+            if conflict { self?.localPowerRequests -= 1 }
             then?(reply)
         }
     }
 
     // MARK: the main window
 
+    private(set) var localEntry: AssistantLocalEntry?
+    private var localPowerRequests = 0
+    private var localActionPass: (starter: String, pass: Int)?
+
+    /// What an open form and its buttons go by.
+    var localCreationSnapshot: Snapshot? { forLocalForms(checkedSnapshot) }
+    /// The newest pass as it is. A deletion shows there first.
+    var latestCreationSnapshot: Snapshot? { forLocalForms(snapshot) }
+
+    private func forLocalForms(_ shown: Snapshot?) -> Snapshot? {
+        // Even a solo Stop can return the pass from before the request.
+        if let last = localActionPass, shown?.starter == last.starter,
+           let pass = shown?.pass, pass <= last.pass { return nil }
+        guard !gridQuitting, !placing, !needsSetup, !showsLeave, background == .enabled,
+              question == nil, routeSession == nil, !pairingWanted, pairingFlow == nil, snapshot?.owner?.pairingOpen != true,
+              !settingsWanted, !mailBusy, settings.providers.sheet == nil, providerInFlight.isEmpty,
+              !awaitingPower, localPowerRequests == 0,
+              !installing, !reopening, !cancellingUpdate, !stepInFlight,
+              updatingStep == nil, updateOperation == nil, !updateDamaged,
+              gridPublication == nil || gridPublication === windowPublication else { return nil }
+        return shown
+    }
+
+    package var newAssistantMenuAction: (@MainActor (() -> Void) -> Void)? {
+        // With eight there is no room for another.
+        guard (snapshot?.extras?.rows.count ?? 0) + 1 < AssistantGridSnapshot.capacity,
+              let start = localEntry?.action() else { return nil }
+        guard needsNewerBriglia else { return start }
+        return { [weak self] show in
+            show()
+            guard let self, self.question == nil else { return }
+            self.question = Questions.updateFirst(self.l)
+        }
+    }
+
+    /// The same as it is pressed: when the status is only a moment too old, the page opens with the next one.
+    package var newAssistantPress: (@MainActor (() -> Void) -> Void)? {
+        guard (snapshot?.extras?.rows.count ?? 0) + 1 < AssistantGridSnapshot.capacity, localEntry?.onlyOld != nil else { return nil }
+        let ready = newAssistantMenuAction
+        return { [weak self] show in
+            if let ready { ready(show) } else if let start = self?.newAssistantMenuAction { return start(show) }
+            guard let entry = self?.localEntry, entry.tooOld else { return }
+            show()
+            entry.create { [weak self] in
+                guard let start = self?.newAssistantMenuAction else { return false }
+                start({})
+                return true
+            }
+        }
+    }
+
+    /// Why "New assistant" is grey in the menu bar. nil: the state at the top of the menu says it.
+    package var newAssistantHint: String? {
+        guard newAssistantPress == nil else { return nil }
+        if (snapshot?.extras?.rows.count ?? 0) + 1 >= AssistantGridSnapshot.capacity { return l("8 of 8 assistants", "8 assistenti su 8") }
+        if question != nil || routeSession != nil || pairingFlow != nil || settings.providers.sheet != nil ||
+            localEntry?.panel != nil || localEntry?.deletion != nil || localEntry?.picker != nil {
+            return l("First finish what is open", "Prima completa ciò che è aperto")
+        }
+        return face.hint
+    }
+
+    /// A Briglia from before several assistants answers.
+    var needsNewerBriglia: Bool {
+        guard let owner = checkedSnapshot?.owner else { return false }
+        return owner.runner == nil && owner.runnerAdvertised != true
+    }
+
+    /// Whether the one-assistant window shows the button at all: the last reading allows it. A Briglia that is too old
+    /// for it says so when it is pressed. An old reading or an open form only disables it, so the window does not jump.
+    var offersNewAssistant: Bool {
+        guard localEntry != nil, let s = checkedSnapshot, s.owner?.runner != nil || needsNewerBriglia,
+              let time = s.ownerObservedAt else { return false }
+        return AssistantCreationHost.Primary(s, now: time) != nil
+    }
+
+    func newAssistantFooter(for input: AssistantGridInput) -> (() -> Void)? {
+        let shown = input.snapshot.publication
+        guard localEntry?.visible == true, let owner = windowPublication, owner.current, gridInput?.snapshot.publication === shown,
+              let start = newAssistantPress else { return nil }
+        return { [weak self, weak owner] in
+            guard let self, self.localEntry?.visible == true, let owner, owner.current, self.windowPublication === owner,
+                  self.gridInput?.snapshot.publication === shown else { return }
+            start({})
+        }
+    }
+
+    // The automatic display keeps its revision private. Its activity join only
+    // projects a sample onto the raw rows for an exact ordered revision match.
+    // This is a display precondition. Only the socket supplies a write basis.
+    // Without a time, it says whether the last full answer still shows this list.
+    func deletionRevision(for shown: AssistantGridSnapshot, now: Double? = nil) -> Int? {
+        guard windowPublication?.current == true, let input = gridInput,
+              input.snapshot.publication === shown.publication, shown.rows.count > 1,
+              let s = localCreationSnapshot, let now = now ?? s.ownerObservedAt, let activity = s.displayActivity(at: now),
+              input.snapshot.rows.allSatisfy({ $0.state == .unavailable }),
+              input.projectingWindowActivity(from: s, now: now).snapshot.rows.contains(where: {
+                  $0.state.observedAt != nil
+              }) else { return nil }
+        return activity.revision
+    }
+
+    func refreshAfterDeletion(of shown: AssistantGridSnapshot, primary: AssistantCreationHost.Primary,
+                              now: @escaping @Sendable () -> Double) {
+        guard let owner = windowPublication, owner.current, gridInput?.snapshot.publication === shown.publication,
+              mainWindowVisible, !gridQuitting else { return }
+        refreshAfterCreation { [weak self, weak owner] in
+            guard let self, let owner, owner.current, self.windowPublication === owner,
+                  let s = self.localCreationSnapshot, primary.matches(s, now: now()) else { return false }
+            return self.gridInput?.snapshot.publication === shown.publication
+        }
+        refreshWindowDisplay(.focus)
+    }
+
+    /// The AI panel has closed. The list names each assistant's AI, so read it again.
+    func refreshAfterPicker(of shown: AssistantGridSnapshot) {
+        guard windowPublication?.current == true, gridInput?.snapshot.publication === shown.publication,
+              mainWindowVisible, !gridQuitting else { return }
+        refreshWindowDisplay(.focus)
+    }
+
+    func refreshAfterCreation(whileCurrent: @escaping @MainActor () -> Bool) {
+        sendToStarter(.snapshot) { [weak self] reply, asked in
+            guard let self, asked > self.shownAsk, whileCurrent(), reply?.code == "ok",
+                  let next = reply?.snapshot else { return }
+            self.take(next, asked: asked)
+        }
+    }
+
+    #if DEBUG
+    // No onboarding, recovery or file reads for the synthetic window.
+    init(localCreationReply: @escaping AssistantCreationHost.Reply, now: @escaping @Sendable () -> Double,
+         send: @escaping (HostRequest, @escaping (HostReply?) -> Void) -> Void) {
+        live = false
+        outside = AppOutside(send: send).inertWhereMissing()
+        let support = URL(fileURLWithPath: "/synthetic", isDirectory: true)
+        supportFolder = support
+        onboardingFile = support.appendingPathComponent("onboarding", isDirectory: false)
+        leaveFile = support.appendingPathComponent("leave", isDirectory: false)
+        onboarding = Onboarding()
+        lang = .en
+        localEntry = AssistantLocalEntry(model: self, creation: .init(now: now, testing: localCreationReply), now: now)
+        localEntry?.testingReply = localCreationReply
+    }
+
+    /// In a joint run: the window's pages, with Briglia's own connection.
+    func opensPagesForTesting() { localEntry = AssistantLocalEntry(model: self, creation: AssistantLocalCreation()) }
+    #endif
+
+    private func permitsCompanionAction(_ action: Action) -> Bool {
+        let current = face
+        switch action {
+        case .stop(let instance, true):
+            // Both the busy question and channel removal can confirm a
+            // primary stop. Neither can upgrade it to another instance.
+            guard let instance, shownSnapshot?.owner?.instanceID == instance else { return false }
+            return current.press == .askBusy(instance: instance) ||
+                current.press == .stop(instance: instance, confirmed: false)
+        case .turnOffAnyway:
+            return current.banner?.action == action
+        case .retry:
+            return current.press == action || current.banner?.action == action ||
+                current.banner?.secondary.contains { $0.1 == action } == true
+        default:
+            return current.press == action
+        }
+    }
+
+    private var retryBasis: AssistantRetryBasis? {
+        guard !placing, !needsSetup, !showsLeave, background == .enabled,
+              question == nil, routeSession == nil, pairingFlow == nil, !awaitingPower,
+              !installing, !reopening, !updateChecking, !cancellingUpdate, !stepInFlight,
+              updatingStep == nil, updateOperation == nil, !updateDamaged else { return nil }
+        return AssistantRetryBasis(snapshot, now: companionClock)
+    }
+
+    private func settleRetryNotice() {
+        guard let notice = retryNotice, let current = CompanionTarget(snapshot),
+              current.intent != nil, current.instance != nil, current.main != nil else { return }
+        let parked = snapshot?.extras?.rows.contains {
+            $0.profile == notice.worker.profileID && $0.generation == notice.worker.generation && $0.enabled && $0.state == "parked"
+        } == true
+        if current != notice.target || (snapshot?.extras?.state == .running && !parked) { retryNotice = nil }
+    }
+
+    static func retryMessage(_ state: Snapshot.ExtraRetry.State, lang: Lang) -> String? {
+        let l = L(lang)
+        switch state {
+        case .checking, .delivered: return nil
+        case .notSent:
+            return l("The retry wasn’t sent. Try again when the button returns.",
+                     "La richiesta non è stata inviata. Riprova quando ricompare il pulsante.")
+        case .uncertain:
+            return l("Briglia couldn’t confirm the retry. Check the assistant’s status.",
+                     "Briglia non ha potuto confermare il nuovo tentativo. Controlla lo stato dell’assistente.")
+        }
+    }
+
+    /// Bind when rendering the grid. The caller must independently verify a
+    /// complete, main-first roster for the supplied pass and installation
+    /// on both reads. Neither runner rows nor the updater's optional binary
+    /// identity establish computer membership. No roster means no handler.
+    public func assistantRetryHandler(installationID: String, revision: String,
+                                      currentRoster: @escaping (Snapshot) -> AssistantGridSnapshot?) -> ((AssistantGridAction) -> Void)? {
+        let epoch = retryEpoch
+        guard let shown = retryBasis, let s = snapshot, !submittedRevisions.contains(revision),
+              let grid = currentRoster(s), shown.matches(grid, installationID: installationID, revision: revision)
+        else { return nil }
+        return { [weak self] action in
+            guard let self, case .retry(let id) = action, grid.allows(action),
+                  id.installationID.utf8.elementsEqual(installationID.utf8),
+                  self.retryEpoch == epoch, self.retryBasis == shown,
+                  let s = self.snapshot, let current = currentRoster(s), current.allows(action),
+                  current.rows.first?.id == grid.rows.first?.id,
+                  shown.matches(current, installationID: installationID, revision: revision),
+                  shown.extras.rows.contains(where: {
+                      $0.profile == id.profileID && $0.generation == id.generation &&
+                      $0.enabled && $0.state == "parked" && $0.canRetry
+                  }) else { return }
+            let request = HostRequest.retryExtra(profile: id.profileID, generation: id.generation, revision: revision)
+            // The caller's roster lookup may itself publish a new snapshot.
+            guard request.withinBounds, self.retryEpoch == epoch, self.retryBasis == shown,
+                  self.submittedRevisions.insert(revision).inserted else { return }
+            self.retryNotice = (shown.target, id, revision, .checking)
+            self.request(request) { [weak self] reply in
+                guard let self, self.retryNotice?.revision == revision, reply?.code != "recorded" else { return }
+                self.retryNotice?.state = reply == nil ? .uncertain : .notSent
+            }
+        }
+    }
+
+    /// "Try again" in the automatic list. The list on screen is the roster.
+    func windowRetry(for input: AssistantGridInput) -> ((AssistantGridAction) -> Void)? {
+        let shown = input.snapshot
+        guard let revision = snapshot?.extras?.revision else { return nil }
+        return assistantRetryHandler(installationID: shown.installationID, revision: revision) { [weak self] _ in
+            guard let grid = self?.assistantGridInput?.snapshot, grid.publication === shown.publication else { return nil }
+            return grid
+        }
+    }
+
     private var canRecheckAccess: Bool { !placing && !needsSetup && !showsLeave }
 
+    /// The others as last known: whether there are any, and which of them have no part in an On or Off.
+    private var othersKnown = false
+    private var apart: [String: AssistantGridSnapshot.State] = [:]
+    private func noteOthers() {
+        let rows = snapshot?.extras?.rows ?? []
+        othersKnown = (snapshot?.owner?.runner ?? snapshot?.stored?.runner)?.hasExtras ?? (othersKnown || !rows.isEmpty)
+        if !rows.isEmpty {
+            apart = [:]
+            for row in rows {
+                apart[row.generation] = row.state == "elsewhere" ? .terminal : row.state == "parked" ? .failed : row.enabled ? nil : .off
+            }
+        }
+        guard let s = checkedSnapshot else { return }
+        if let at = s.ownerObservedAt, s.displayActivity(at: at) != nil { told = s }
+        if gridInput != nil || closedGrid == nil {
+            unevenSince = told.flatMap { gridInput?.isUneven(with: $0) } == true ? unevenSince ?? companionClock : nil
+        }
+        if let on = powerAsked(s) {
+            turned = (on, companionClock + Double(WindowModel.waitBound), false)
+        } else if s.extras != nil, let last = turned {
+            // Refused or taken back: nothing is on its way. One status can still be from before the press.
+            if last.done, s.desired == (last.on ? "stopped" : "running") { turned = nil }
+            else {
+                // Worked out first: `turning` reads `turned`, and Swift ends the app when that happens during the change.
+                let done = turning == nil || powerShown(s) == .running
+                turned?.done = done
+            }
+        }
+    }
+
+    /// Several assistants are on their way: on (true) or off (false). It only says what is shown.
+    private var turning: Bool? {
+        guard othersKnown, !showsLeave, checkedSnapshot?.waits != true else { return nil }
+        guard let s = checkedSnapshot, s.extras != nil else {
+            // Nothing could be read just now. What was going on a moment ago still is.
+            guard let turned, !turned.done, companionClock < turned.until, background == .enabled, !needsNewerBriglia else { return nil }
+            return turned.on
+        }
+        if let on = powerAsked(s) { return on }
+        // Then each one has a while to say its own word. The runner is asked every ten seconds.
+        guard let turned, companionClock < turned.until, s.pending == nil,
+              s.desired == (turned.on ? "running" : "stopped") else { return nil }
+        return (turned.on ? s.ownerIsOwnChild : [.stopping, .checking].contains(powerShown(s))) ? turned.on : nil
+    }
+    private var turned: (on: Bool, until: Double, done: Bool)?
+
+    /// On or Off is under way, or was a moment ago.
+    private var powerMoves: Bool {
+        turning != nil || (othersKnown && turned.map { companionClock < $0.until } == true)
+    }
+
+    /// An On or Off that isn't done yet. The first one alone, after a crash or beside the others, isn't meant.
+    private func powerAsked(_ s: Snapshot) -> Bool? {
+        guard !CompanionPower.startsAgain(s), !CompanionPower.startsBeside(s) else { return nil }
+        switch companionRequest ?? (awaitingPower ? submittedPowerPass?.request : nil) {
+        case .start: return true
+        case .stop, .stopAnyway: return false
+        default: break
+        }
+        if let pending = s.pending { return ["start": true, "stop": false][pending.kind] }
+        if s.desired == "stopped" { return s.view == "turning_off" ? false : nil }
+        return s.desired == "running" && s.owner == nil && s.view == "starting" ? true : nil
+    }
+
+    private func powerShown(_ s: Snapshot) -> CompanionPower? {
+        CompanionPower.resolve(s, enabled: background == .enabled, now: BreeObservation.shownAt(s.ownerObservedAt, now: companionClock))
+    }
+
+    private var gridInput: AssistantGridInput?
+    /// Since when the list and the status don't fit together, because one was changed, added or deleted. For a while the
+    /// tiles keep their words then.
+    private var unevenSince: Double?
+    /// The last status that said how each one is.
+    private var told: Snapshot?
+    /// When each one that is new in the list came into it.
+    private var joined: [AssistantTarget: Double] = [:]
+
+    private func accept(_ input: AssistantGridInput) {
+        if let before = gridInput?.snapshot ?? closedGrid?.list {
+            for row in input.snapshot.rows where !before.rows.contains(where: { $0.id == row.id }) { joined[row.id] = companionClock }
+        }
+        closedGrid = nil
+        gridInput = input
+    }
+
+    /// The list and the status don't fit together just now, and one of them is read again. The tiles keep their words then,
+    /// and a press on a gear waits.
+    var isListUneven: Bool {
+        guard BreeObservation.isShown(observedAt: unevenSince ?? companionClock, now: companionClock) else { return false }
+        guard let gridInput else { return closedGrid != nil && unevenSince != nil }
+        return told.map { gridInput.isUneven(with: $0) } == true
+    }
+
+    /// After one was added, no status says how they are until their runner is asked again, which can take 10 seconds. The
+    /// last one that did counts until then, for as long as it is shown.
+    private func projectingWords(_ list: AssistantGridInput, from status: Snapshot, now: Double) -> AssistantGridInput {
+        let clock = companionClock
+        let kept = BreeObservation.isShown(observedAt: unevenSince ?? clock, now: clock)
+        var (source, time) = (status, now)
+        if kept, status.extras?.state == .running, status.displayActivity(at: now) == nil, let told, let at = told.ownerObservedAt,
+           BreeObservation.isShown(observedAt: at, now: clock), list.isUneven(with: told) { (source, time) = (told, at) }
+        return list.projectingWindowActivity(from: source, now: time, newest: snapshot, kept: kept)
+            .startingAtFirst { [joined] id in joined[id].map { clock - $0 < Double(WindowModel.waitBound) } == true }
+    }
+    public var assistantGridInput: AssistantGridInput? {
+        guard let turning else { return readGrid }
+        return readGrid?.turning(turning, first: snapshot?.owner == nil ? checkedSnapshot : snapshot, apart: apart, now: companionClock)
+    }
+
+    private var readGrid: AssistantGridInput? {
+        // current checks the exact adoption and window eligibility. Keep the
+        // accepted roster untouched so each poll stands on its own evidence.
+        guard let publication = gridPublication, publication.current, let gridInput else { return reopenedGrid }
+        if publication === windowPublication, question == nil, routeSession == nil, let s = startsBeside {
+            return gridInput.projectingWindowStart(from: s)
+        }
+        guard let (status, now, power) = windowDisplaySource(for: publication) else { return gridInput }
+        switch power {
+        case .running:
+            return status.waits && status.extras?.state != .leaving ? gridInput.projectingWindowWaiting(from: status, now: now, said: saidOfOthers ?? [:])
+                : projectingWords(gridInput, from: status, now: now)
+        case .off: return gridInput.projectingWindowDown(from: status, now: now)
+        // "Can't check the other assistants. First is on.": its tile says so too.
+        default:
+            return status.extras?.state == .unavailable && CompanionPower.offPossible(status, enabled: background == .enabled, now: now)
+                ? gridInput.projectingWindowFirst(from: status, now: now) : gridInput
+        }
+    }
+
+    /// The first assistant's last word about each other one while something waits. It falls silent before the wait ends.
+    private var saidOfOthers: [String: AssistantDisplayActivity.State]?
+    private func noteSaidOfOthers(_ s: Snapshot?) {
+        guard let s else { return }
+        // Only an answer says that the wait is over.
+        guard s.waits else { if s.owner != nil { saidOfOthers = nil }; return }
+        var said = saidOfOthers ?? [:]
+        for one in s.waitingActivity?.extras ?? [] where one.state != .unknown { said[one.generation] = one.state }
+        saidOfOthers = said
+    }
+
+    /// An answer is missing while something waits: the list stays as last known until it has been read again, but
+    /// not longer than until the window says that Briglia is not answering.
+    private var silentUntil = 0.0
+    private func keepSilentList() {
+        guard let gridInput, let publication = windowPublication else { return }
+        if powerMoves || startsBeside != nil {
+            closedGrid = (publication.adoption, gridInput.snapshot, powerMoves)
+            return
+        }
+        guard let s = snapshot else { return }
+        guard s.owner == nil, let said = saidOfOthers else {
+            // Another one was created: like in a reopened window, the list stays until the new one is read.
+            if matchesGridAdoption(publication.adoption), windowHints?.main == gridInput.snapshot.rows.first?.id.generation {
+                closedGrid = (publication.adoption, gridInput.snapshot, false)
+                unevenSince = unevenSince ?? companionClock
+                silentUntil = 0
+            }
+            return
+        }
+        let now = companionClock
+        silentUntil = now + Double(WindowModel.waitBound)
+        closedGrid = (publication.adoption, gridInput.projectingWindowWaiting(from: s, now: now, said: said).snapshot, false)
+    }
+
+    /// The first assistant is started while the others go on: the list stays however long that takes.
+    private var startsBeside: Snapshot? { checkedSnapshot.flatMap { CompanionPower.startsBeside($0) ? $0 : nil } }
+
+    /// The list of the window that was closed. The reopened one shows it as being checked until its own first read.
+    /// `turned`: it had to be read again during an On or Off, and stays until that is done or failed.
+    private var closedGrid: (adoption: Snapshot.AdoptionFacts, list: AssistantGridSnapshot, turned: Bool)?
+    private var reopenedGrid: AssistantGridInput? { reopenedList ?? heldList }
+
+    /// The last known list. One that is just being taken away still counts.
+    private var keptGrid: (adoption: Snapshot.AdoptionFacts, list: AssistantGridSnapshot, turned: Bool)? {
+        if let closedGrid { return closedGrid }
+        guard powerMoves, let publication = windowPublication, let gridInput else { return nil }
+        return (publication.adoption, gridInput.snapshot, true)
+    }
+
+    /// The rule for On and Off: whatever takes the list away, the last known one stays, with nothing on it to press.
+    /// Only another installation, someone else who runs them or a deletion ends that.
+    private var heldList: AssistantGridInput? {
+        let s = snapshot
+        guard powerMoves, showsGrid, let kept = keptGrid,
+              s?.adoption.map({ kept.adoption.sameInstallation(as: $0) }) ?? (s?.adoptionAbsent != true),
+              windowHints?.main.map({ $0 == kept.list.rows.first?.id.generation }) ?? true,
+              s?.extras?.state != .foreign, s?.view != "supervised", s?.view != "another_owner", !needsNewerBriglia
+        else { return nil }
+        return kept.list.beingChecked { !isGone($0) }
+    }
+
+    private var reopenedList: AssistantGridInput? {
+        if let closedGrid = keptGrid, mainWindowVisible, gridPublication === windowPublication,
+           let s = snapshot, closedGrid.adoption.sameInstallation(as: s.adoption) {
+            // Each one has its own word after On, also while the list is read again.
+            if turning ?? closedGrid.turned, let (status, now, shown) = windowDisplaySource(for: windowPublication), shown == .running {
+                return closedGrid.list.beingChecked { !isGone($0) }?
+                    .projectingWindowActivity(from: status, now: now, newest: s, kept: true)
+            }
+            let list = closedGrid.list.beingChecked(asKnown: true) { !isGone($0) }
+            let power = turning == nil && closedGrid.turned ? powerShown(s) : nil
+            if power == .incomplete { return list }
+            if power == .off { return list?.projectingWindowDown(from: s, now: companionClock) }
+        }
+        guard let closedGrid, gridPublication === windowPublication, let adoption = gridAdoption,
+              GridDestination(executable: adoption.executable, dataRoot: adoption.dataRoot).matches(closedGrid.adoption)
+        else { return nil }
+        if let s = startsBeside, s.stored?.runner?.mainGeneration.map({ $0 == closedGrid.list.rows.first?.id.generation }) ?? true {
+            return closedGrid.list.beingChecked(asKnown: true) { _ in true }?.projectingWindowStart(from: s)
+        }
+        if companionClock < silentUntil, snapshot?.desired == "running" { return closedGrid.list.beingChecked(asKnown: true) { _ in true } }
+        guard let hints = windowHints, hints.main == nil || hints.main == closedGrid.list.rows.first?.id.generation,
+              let extras = snapshot?.extras else { return nil }
+        let listed = extras.state == .running || extras.state == .down
+        let checking = closedGrid.list.beingChecked { id in
+            !listed || hints.rows.contains(.init(profile: id.profileID, generation: id.generation))
+        }
+        // Only another list is being read. In a window that was closed, nothing is known yet.
+        guard let list = checking, unevenSince != nil, let (status, now, power) = windowDisplaySource(for: windowPublication),
+              power == .running, !status.waits else { return checking }
+        return projectingWords(list, from: status, now: now)
+    }
+
+    private func windowDisplaySource(for publication: AssistantGridPublication?) -> (Snapshot, Double, CompanionPower)? {
+        guard publication === windowPublication, question == nil, routeSession == nil,
+              !awaitingPower, let shown = checkedSnapshot, shown.pending == nil || shown.waits else { return nil }
+        // For the words only. What can be pressed on a tile goes by the real age.
+        let now = BreeObservation.shownAt(shown.ownerObservedAt, now: companionClock)
+        guard let power = CompanionPower.resolve(shown, enabled: background == .enabled, now: now) else { return nil }
+        return (shown, now, power)
+    }
+    private var gridPublication: AssistantGridPublication?
+    private var gridQuitting = false
+
+    struct GridDestination {
+        let executable: String
+        let dataRoot: String
+
+        func matches(_ adoption: Snapshot.AdoptionFacts) -> Bool {
+            executable.utf8.elementsEqual(adoption.executable.utf8) &&
+                dataRoot.utf8.elementsEqual(adoption.dataRoot.utf8)
+        }
+    }
+
+    // Only the destination survives revocation.
+    private var gridDestination: GridDestination?
+
+    private var showsGrid: Bool {
+        mainWindowVisible && !gridQuitting && !placing && !needsSetup && !showsLeave && background == .enabled
+    }
+
+    // Eligibility only. The updater's optional installation ID and the
+    // runner's rows cannot identify or authorize the grid's membership.
+    private var gridAdoption: Snapshot.AdoptionFacts? {
+        guard showsGrid, let s = checkedSnapshot, s.recordsReadable, s.observed == true, !s.shuttingDown, s.adoptionAbsent != true,
+              s.owner?.mode != "setup", s.owner?.admissionOpen != false,
+              let adoption = s.adoption, !adoption.executable.isEmpty, !adoption.dataRoot.isEmpty else { return nil }
+        return adoption
+    }
+
+    private func matchesGridAdoption(_ expected: Snapshot.AdoptionFacts) -> Bool {
+        guard let adoption = gridAdoption, adoption == expected else { return false }
+        return GridDestination(executable: expected.executable, dataRoot: expected.dataRoot).matches(adoption)
+    }
+
+    private func revalidateAssistantGrid() {
+        localEntry?.revalidate()
+        if let attempt = windowAttempt,
+           !matchesGridAdoption(attempt.adoption) || !attempt.hints.stands(through: windowHints) {
+            windowAttempt = nil
+            keepSilentList()
+            windowPublication?.revoke()
+        }
+        gridPublication?.revalidate()
+    }
+
+    // Runner observations can invalidate a display, never populate it.
+    private struct WindowHints: Equatable {
+        struct Row: Hashable {
+            let profile: String
+            let generation: String
+        }
+        let main: String?
+        let rows: Set<Row>
+
+        /// A pass that got no answer about the assistants, and names no other ones, changes nothing.
+        func stands(through new: Self?) -> Bool {
+            guard let new else { return false }
+            return new == self || (new.main == nil && (new.rows.isEmpty || new.rows == rows))
+        }
+    }
+
+    private var windowHints: WindowHints? {
+        guard let s = checkedSnapshot, let a = s.adoption, a.hostedConsent, a.hostedEstablished,
+              let extras = s.extras, extras.state != .foreign,
+              !s.ownerOutdated, !s.leaseNotKnown, s.view != "supervised", s.view != "another_owner",
+              (s.owner?.supervisor != true && s.stored?.supervisor != true) || extras.ownedSupervisor ||
+                (extras.state == .checking && !extras.rows.isEmpty)
+        else { return nil }
+        if let owner = s.owner {
+            guard s.ownerIsOwnChild, owner.ownerKind == "host" else { return nil }
+        } else if s.leaseHeld { return nil }
+        return WindowHints(main: s.owner?.runner?.mainGeneration ?? s.stored?.runner?.mainGeneration,
+                           rows: Set(extras.rows.map { .init(profile: $0.profile, generation: $0.generation) }))
+    }
+
+    private var windowRead: (@MainActor (AssistantGridPublication, String) -> Task<Bool, Never>?)?
+    private weak var windowPublication: AssistantGridPublication?
+    private var deferredWindowInput: AssistantGridInput?
+    // Remember even a rejected discovery. Only a new observation or focus, and
+    // one repeat after a while, can spend another attempt. The worker outlives
+    // a closed reservation.
+    private var windowAttempt: (adoption: Snapshot.AdoptionFacts, hints: WindowHints, computer: String)?
+    private var highestWindowRevisionAttempt = 0
+    /// A read brought no list: when to read once more by itself, on the poll of the open window.
+    private var windowReadAgainAt: Double?
+    static let windowReadAgainAfter = 30.0
+    private var windowWork: Task<Void, Never>?
+
+    #if DEBUG
+    func enableWindowDisplayForTesting(acquire: @escaping @Sendable () -> (any AssistantDisplayRead.Origin)?,
+                                       capture: @escaping AssistantDisplayCapture.Capture) {
+        guard !live, windowRead == nil else { return }
+        windowRead = { $0.readDisplayForTesting(computer: $1, acquire: acquire, capture: capture) }
+    }
+
+    var windowWorkForTesting: Task<Void, Never>? { windowWork }
+    #endif
+
+    private enum WindowRefresh { case initial, observation, focus }
+
+    private func refreshWindowDisplay(_ reason: WindowRefresh = .initial) {
+        guard let read = windowRead, windowWork == nil, question == nil, routeSession == nil,
+              gridPublication == nil || gridPublication === windowPublication else { return }
+        var again = false
+        if windowAttempt != nil, reason == .observation, gridInput == nil, let at = windowReadAgainAt {
+            guard companionClock >= at else { return }
+            again = true
+        } else if windowAttempt != nil, reason != .focus {
+            // Spend a hint once, even if the checked read fails or falls short.
+            // A newer hint during a read must qualify again on a later poll.
+            guard reason == .observation, let gridInput, let publication = gridPublication, publication.current,
+                  let (status, now, power) = windowDisplaySource(for: publication), power == .running,
+                  BreeObservation.isFresh(observedAt: status.ownerObservedAt, now: companionClock),
+                  let revision = gridInput.newerWindowRevision(from: status, now: now),
+                  revision > highestWindowRevisionAttempt else { return }
+            highestWindowRevisionAttempt = revision
+        }
+        guard let owner = reserveWindowDisplay(), let computer = windowAttempt?.computer,
+              let work = read(owner, computer) else { return }
+        windowReadAgainAt = nil
+        windowWork = Task { @MainActor [weak self, again] in
+            _ = await work.value
+            guard let self else { return }
+            self.windowWork = nil
+            // A replacement or reopened window may now need its first read.
+            self.refreshWindowDisplay()
+            if !again, self.windowWork == nil, self.windowAttempt != nil, self.gridInput == nil, self.deferredWindowInput == nil {
+                self.windowReadAgainAt = self.companionClock + Self.windowReadAgainAfter
+            }
+            // Without an answer, nothing is said to be checked any longer.
+            if self.mainWindowVisible, self.closedGrid != nil, self.startsBeside == nil, !self.powerMoves, self.windowWork == nil, self.deferredWindowInput == nil {
+                self.closedGrid = nil
+                self.objectWillChange.send()
+            }
+        }
+    }
+
+    func reserveWindowDisplay() -> AssistantGridPublication? {
+        guard gridPublication == nil || gridPublication === windowPublication,
+              let adoption = gridAdoption, let hints = windowHints,
+              let owner = gridPublication ?? beginAssistantGrid(), owner.current else { return nil }
+        let computer = windowAttempt?.computer ?? l("This Mac", "Questo Mac")
+        windowPublication = owner
+        windowAttempt = (adoption, hints, computer)
+        return owner
+    }
+
+    private func resumeWindowDisplay() {
+        guard let input = deferredWindowInput, question == nil, routeSession == nil,
+              windowPublication?.current == true else { return }
+        deferredWindowInput = nil
+        accept(input)
+    }
+
+    /// The first reservation pins both paths. Even at that same destination
+    /// a replacement or reacquisition needs a distinct publication.
+    func beginAssistantGrid() -> AssistantGridPublication? {
+        guard let adoption = gridAdoption, gridDestination?.matches(adoption) != false else { return nil }
+        gridPublication?.revoke()
+        // Revocation can synchronously notify observers.
+        guard gridPublication == nil, matchesGridAdoption(adoption),
+              gridDestination?.matches(adoption) != false else { return nil }
+        if gridDestination == nil {
+            gridDestination = GridDestination(executable: adoption.executable, dataRoot: adoption.dataRoot)
+        }
+        return reserveAssistantGrid(adoption)
+    }
+
+    private func reserveAssistantGrid(_ adoption: Snapshot.AdoptionFacts) -> AssistantGridPublication {
+        let publication = AssistantGridPublication(model: self, adoption: adoption) { [weak self] owner, input in
+            guard let self, self.gridPublication === owner else { return }
+            guard let input else {
+                // Every loss of the list comes through here. Off, for one, writes into the record that a read relies on,
+                // which ends one that is under way. The list is kept and read again as soon as possible.
+                if self.windowPublication === owner, self.gridInput != nil, self.powerMoves {
+                    self.keepSilentList()
+                    self.windowAttempt = nil
+                }
+                self.gridPublication = nil
+                self.windowPublication = nil
+                self.highestWindowRevisionAttempt = 0
+                self.deferredWindowInput = nil
+                self.gridInput = nil
+                self.localEntry?.deletion?.revalidate()
+                self.localEntry?.revalidatePicker()
+                self.objectWillChange.send()
+                return
+            }
+            // An observer can close, replace or publish synchronously. A
+            // @Published setter would still store the superseded input.
+            let previous = self.gridInput?.snapshot.publication
+            self.objectWillChange.send()
+            guard owner.current, self.gridInput?.snapshot.publication === previous else { return }
+            if self.windowPublication === owner, self.question != nil || self.routeSession != nil {
+                self.deferredWindowInput = input
+            } else {
+                self.accept(input)
+                self.localEntry?.deletion?.revalidate()
+                self.localEntry?.revalidatePicker()
+            }
+        }
+        gridPublication = publication
+        return publication
+    }
+
+    func acceptsAssistantGrid(_ publication: AssistantGridPublication) -> Bool {
+        gridPublication === publication && matchesGridAdoption(publication.adoption)
+    }
+
+    deinit { gridPublication?.revoke() }
+
     /// Opening and gaining focus can happen together, before even the first starter snapshot.
-    /// Let the next poll serve both. A return during a slow probe still gets a fresh check.
+    /// The next poll serves both access checks. Display can already have an eligible observation.
     public func mainWindow(visible: Bool) {
-        if !visible { routeSession = nil }
+        if !visible {
+            if windowRead != nil, let publication = windowPublication, publication.current, let gridInput {
+                closedGrid = (publication.adoption, gridInput.snapshot, false)
+                unevenSince = nil
+            }
+            localEntry?.retire()
+            deferredWindowInput = nil
+            routeSession = nil
+        }
         mainWindowVisible = visible
         accessCheckWanted = visible && canRecheckAccess
+        if visible {
+            othersAskedAt = nil
+            localEntry?.windowChanged()
+            refreshWindowDisplay()
+        }
     }
 
     /// poll() already asks for a snapshot once a second. HostService calls
@@ -1950,18 +2904,14 @@ public final class AppModel: ObservableObject {
     func breeObservation(unoccluded: Bool, at now: Double = Driver.monotonicSeconds()) -> BreeObservation {
         guard mainWindowVisible, unoccluded else { return .unavailable }
         if needsSetup { return .inactive }
-        guard let s = snapshot, s.recordsReadable else { return .unavailable }
+        guard let s = shownSnapshot, s.recordsReadable else { return .unavailable }
         if s.view == "off" || (s.observed == true && s.owner?.mode == "setup") { return .inactive }
         guard !placing, !showsLeave, background == .enabled, s.observed == true, !s.shuttingDown,
               ["running", "another_owner", "waiting_idle", "supervised"].contains(s.view),
               s.pending?.kind != "stop", s.pending?.kind != "pairing", let activity = BreeActivity(s.owner)
         else { return .unavailable }
-        // The starter and window each poll once a second, independently.
-        // Allow both intervals plus scheduling jitter, never renew on XPC receipt.
-        if activity.working {
-            guard let read = s.ownerObservedAt, (0...2.5).contains(now - read) else { return .unavailable }
-        }
-        return .activity(activity)
+        // Never renew on XPC receipt.
+        return BreeObservation.activity(activity).shown(observedAt: s.ownerObservedAt, now: now)
     }
 
     public func becameActive() {
@@ -1970,13 +2920,17 @@ public final class AppModel: ObservableObject {
         if returningFromAccess && canRecheckAccess { accessReturnQueued = true }
         returningFromAccess = false
         accessCheckWanted = canRecheckAccess
+        othersAskedAt = nil
+        // Returning from system authentication can restore key status. Keep
+        // the sheet's publication, while ordinary revision checks continue.
+        if localEntry?.deletion == nil && localEntry?.picker == nil { refreshWindowDisplay(.focus) }
     }
 
     /// A poll can see the rename even when flushing the directory failed. Keep the
     /// latest pass intact, but use the confirmed decision for both the banner and retry.
     private var snapshotWithConfirmedAccess: Snapshot? {
-        guard let pendingAccessSave, var shown = snapshot, pendingAccessSave.sameInstallation(as: shown.adoption),
-              shown.adoption?.permissionsPassed == "full" else { return snapshot }
+        guard let pendingAccessSave, var shown = shownSnapshot, pendingAccessSave.sameInstallation(as: shown.adoption),
+              shown.adoption?.permissionsPassed == "full" else { return shownSnapshot }
         shown.adoption?.permissionsPassed = pendingAccessSave.permissionsPassed
         return shown
     }
@@ -1991,6 +2945,10 @@ public final class AppModel: ObservableObject {
               s.view != "supervised", s.owner?.ownerKind != "supervised", s.owner?.supervisor != true, s.stored?.supervisor != true,
               s.ownerIsOwnChild || (s.owner == nil && !s.ownerOutdated && !s.leaseHeld && !s.leaseNotKnown)
         else { return nil }
+        if s.extras != nil {
+            let power = CompanionPower.resolve(s, enabled: true, now: companionClock)
+            guard power == .off || power == .running else { return nil }
+        }
         return a
     }
 
@@ -2056,8 +3014,10 @@ public final class AppModel: ObservableObject {
         switch o.view {
         case "busy_ask":
             setup = .move(busy: true, problem: nil)
-        case "stale", "another_owner", "supervised":
+        case "stale", "another_owner":
             afterEmail()                                        // what was shown is gone: decide again from what is there now
+        case "supervised":
+            setup = .move(busy: false, problem: "supervised")
         case "needs", "could_not_save", "not_known", "needs_attention":
             setup = .move(busy: false, problem: o.detail ?? o.view)
         default:
@@ -2075,7 +3035,7 @@ public final class AppModel: ObservableObject {
         case ("busy_ask", _):
             // A Stop's busy question, during a leave, is the leave's Off asked: saved as asked before it is shown, so a
             // decline stays a decline (also when the question comes from a Stop the starter had already recorded).
-            if kind == "stop" { guard leaveOffNoted() else { return }; question = Questions.busy(l, instance: instance) }
+            if kind == "stop" { guard leaveOffNoted() else { return }; question = busyQuestion(instance) }
             else if kind == "move", let instance { question = Questions.moveBusy(l, instance: instance) }
         case ("could_not_save", _):
             // A Stop is asked again only bound to what it was about: the pending operation ("Turn off anyway"),
@@ -2090,6 +3050,8 @@ public final class AppModel: ObservableObject {
             question = Questions.toolFolders(l)
         case ("no_answer", _):
             question = Questions.noAnswer(l)
+        case ("supervised", _) where ["start", "stop", "move", "restart"].contains(kind):
+            question = Questions.othersNotChecked(l)
         default: break
         }
     }
@@ -2118,8 +3080,45 @@ public final class AppModel: ObservableObject {
         }
     }
 
+    /// A press on something shown from a status that is a moment too old. It counts once the next one is there.
+    private(set) var waitingPress: Task<Void, Never>?
+    /// Without a next status, the window itself says before this is over that it is checking.
+    static let longestWait = 13.0
+    private func onNextStatus(_ then: @escaping @MainActor (AppModel) -> Void) {
+        waitingPress = Task { @MainActor [weak self] in
+            for _ in 0..<Int(Self.longestWait * 10) {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled, let self else { return }
+                if self.snapshot?.extras != nil, !self.face.awaitsStatus, !self.face.asksByAge { return then(self) }
+            }
+        }
+    }
+
     public func perform(_ action: Action) {
+        waitingPress?.cancel()
+        localEntry?.picker?.close()
+        localEntry?.deletion?.close()
+        if localEntry?.panel?.phase == .applied { localEntry?.panel?.close() }
         guard !placing || action == .openAgain else { return }
+        if action.isPowerRequest {
+            guard !awaitingPower else { return }
+            if snapshot?.extras != nil {
+                guard question == nil else { return }
+                if face.awaitsStatus { return onNextStatus { $0.perform(action) } }
+                if case .askBusy(let instance) = action, face.asksByAge, face.press == action {
+                    // The next status says whether one works. Only then Off has to ask.
+                    return onNextStatus {
+                        let off = Action.stop(instance: instance, confirmed: false)
+                        $0.perform($0.face.press == off ? off : action)
+                    }
+                }
+                guard permitsCompanionAction(action) else {
+                    // Since the button was drawn, one began to work or its status became too old. Off asks first then.
+                    if case .stop(let instance, false) = action, face.press == .askBusy(instance: instance) { perform(face.press) }
+                    return
+                }
+            }
+        }
         switch action {
         case .none:
             break
@@ -2134,12 +3133,21 @@ public final class AppModel: ObservableObject {
             sendStop(.stop(instance: instance, confirmed: confirmed), instance: instance)
         case .askBusy(let instance):
             guard leaveOffNoted() else { return }
-            question = Questions.busy(l, instance: instance)
+            question = busyQuestion(instance)
         case .turnOffAnyway(let id):
             guard leaveOffNoted() else { return }
             sendStop(.stopAnyway(id: id), instance: nil, anyway: id)
         case .cancel(let id):
-            request(.cancel(id: id))
+            if snapshot?.extras != nil {
+                guard cancellingOperation != id, snapshot?.pending?.id == id,
+                      snapshot?.pending?.cancelling == false else { return }
+                cancellingOperation = id
+                request(.cancel(id: id)) { [weak self] _ in
+                    if self?.cancellingOperation == id { self?.cancellingOperation = nil }
+                }
+            } else {
+                request(.cancel(id: id))
+            }
         case .retry:
             request(.retry)
         case .setUpToolsAgain:
@@ -2194,6 +3202,18 @@ public final class AppModel: ObservableObject {
         }
     }
 
+    private func busyQuestion(_ instance: String?) -> Question {
+        guard let s = snapshot, !s.firstIsAlone || s.work(at: companionClock) == .unknown else {
+            var question = Questions.busy(l, instance: instance)
+            question.character = face.character
+            return question
+        }
+        let working = assistantGridInput?.snapshot.rows.filter { $0.state.observation.working } ?? []
+        var question = Questions.busy(l, instance: instance, working: working.map(\.name), certain: s.work(at: companionClock) != .unknown)
+        if working.count == 1 { question.character = working[0].character }
+        return question
+    }
+
     /// Every Stop request goes through here, so that a leave knows its Off is on its way.
     private func sendStop(_ r: HostRequest, instance: String?, anyway: String? = nil) {
         if leave?.phase == .stopping { leaveStopInFlight = true }
@@ -2218,17 +3238,29 @@ public final class AppModel: ObservableObject {
     /// The pairing window's screen while it is open; nil while it is closed.
     @Published public private(set) var pairingScreen: PairingScreen?
     /// Something asked for the pairing window (the view layer opens it, then sets this back).
-    @Published public var pairingWanted = false
+    @Published public var pairingWanted = false {
+        didSet { localEntry?.revalidate() }
+    }
     /// The Settings window is to be opened (the view layer opens it).
-    @Published public var settingsWanted = false
-    @Published var routeSession: RouteSession?
+    @Published public var settingsWanted = false {
+        didSet { localEntry?.revalidate() }
+    }
+    @Published var routeSession: RouteSession? {
+        didSet {
+            localEntry?.revalidate()
+            if routeSession != nil { gridPublication?.revalidate() }
+            else { resumeWindowDisplay() }
+        }
+    }
     var routeRequestID: () -> String? = RouteRequestID.make
     var routeCancelIntent: ProviderRequest?
     private(set) var routeAdoptionGeneration = 0
     /// Provider requests whose outcome is being asked for right now, and those whose own `apply` is still running here
     /// (Beta B design §5.1, H11); a count of changes sent or settled, so that only a list read after them is fresh.
     var providerAsking: Set<String> = []
-    var providerInFlight: Set<String> = []
+    var providerInFlight: Set<String> = [] {
+        didSet { localEntry?.revalidate() }
+    }
     /// Changes whose final outcome is known here (applied, cancelled, refused, …), whether or not the app's record of
     /// them could be updated: a later "still waiting" for one of them is older than that outcome and says nothing
     /// (B3a round 4, finding 1).
@@ -2242,7 +3274,9 @@ public final class AppModel: ObservableObject {
     var providerReadApplied = 0
     /// The pairing window's flow ended at the user's choice: the view layer closes the window, then sets this back.
     @Published public var pairingDismissWanted = false
-    private var pairingFlow: PairingFlow?
+    private var pairingFlow: PairingFlow? {
+        didSet { localEntry?.revalidate() }
+    }
 
     /// What Briglia talks through, on the pairing window's first page (design §6.5), while the window is open.
     @Published public private(set) var channelsPage: ChannelsPage?
@@ -2356,6 +3390,8 @@ public final class AppModel: ObservableObject {
     /// the app goes (each answer awaited, bounded), each pairing start's cancel goes once more, and a copied code is
     /// taken off the pasteboard if it is still there.
     func prepareToQuit() {
+        gridQuitting = true
+        revalidateAssistantGrid()
         retryRegistrationSave()
         guard !placing else { return }
         // A sign-in ends with the app (plan §21.5.2), by its owner: the app's own child gets a polite stop (it answers
@@ -2467,23 +3503,33 @@ public final class AppModel: ObservableObject {
     /// Settings › Advanced: the question first, over the main window.
     func askStopUsingApp() {
         guard leave == nil, !leaveNotKnown, !needsSetup, snapshot?.adoption != nil else { return }
-        question = Questions.stopUsingApp(l)
+        question = Questions.stopUsingApp(l, others: hasOthers)
     }
 
     /// What the window shows of a leave.
     var leaveFace: LeaveFace? {
         if leaveNotKnown { return LeaveFace(phase: nil) }
         guard let leave else { return nil }
-        return LeaveFace(phase: leave.phase, stuck: leaveStuck, waitingForStarter: leave.phase == .stopping && snapshot == nil,
-                         cannotTell: leaveCannotTell, notSaved: leaveNotSaved, left: LeaveRules.describe(leave.left, l: l))
+        var face = LeaveFace(phase: leave.phase, stuck: leaveStuck, waitingForStarter: leave.phase == .stopping && snapshot == nil,
+                             cannotTell: leaveCannotTell, notSaved: leaveNotSaved, left: LeaveRules.describe(leave.left, l: l), others: leave.others)
+        face.open = leave.open
+        return face
     }
+
+    private var hasOthers: Bool { snapshot?.extras?.rows.isEmpty == false }
 
     /// The Off this leave asked for ended without Off (a busy question cancelled, a refusal, a lost reply), or was
     /// asked before the app last quit: only [Try again] asks again.
     var leaveStuck: Bool {
         guard let leave, leave.phase == .stopping, leave.offAsked, !leaveStopInFlight, question == nil,
               snapshot?.pending?.kind != "stop" else { return false }
-        return !(leaveSnapshotFresh && LeaveRules.offSettled(snapshot, leave: leave))
+        return !(leaveSnapshotFresh && offSettled(for: leave))
+    }
+
+    private func offSettled(for leave: LeaveRecord) -> Bool {
+        guard LeaveRules.offSettled(snapshot, leave: leave) else { return false }
+        guard let s = snapshot, s.extras != nil else { return true }
+        return CompanionPower.resolve(s, enabled: background == .enabled, now: companionClock) == .off
     }
 
     /// The Briglia the starter looked at is the leave's own installation (and the leave knows which one that is): the pass
@@ -2511,6 +3557,9 @@ public final class AppModel: ObservableObject {
     private func leaveObserveAfresh() {
         leaveAsked = asked
         leaveBegun = [:]
+        leaveSince = companionClock
+        leaveLookStarted = nil
+        othersAskedAt = nil
     }
 
     /// A reply to a request sent after the leave (or [Try again]) says how many passes its starter had begun: each of
@@ -2523,7 +3572,7 @@ public final class AppModel: ObservableObject {
     private func readLeave() {
         switch JSONFile.read(LeaveRecord.self, at: leaveFile) {
         case .absent: leave = nil; leaveNotKnown = false
-        case .value(let record): leave = record; leaveNotKnown = false
+        case .value(let record): leave = record; leaveNotKnown = false; leaveSince = companionClock
         case .notKnown: leaveNotKnown = true
         }
         refreshSettings()
@@ -2534,7 +3583,9 @@ public final class AppModel: ObservableObject {
     private func beginLeave() {
         guard leave == nil, !leaveNotKnown, let adoption = snapshot?.adoption else { return }
         let now = Date()
-        let record = LeaveRecord(phase: .stopping, started: now, phaseAt: now, executable: adoption.executable, dataRoot: adoption.dataRoot)
+        var record = LeaveRecord(phase: .stopping, started: now, phaseAt: now, executable: adoption.executable, dataRoot: adoption.dataRoot,
+                                 others: hasOthers)
+        for row in assistantGridInput?.snapshot.rows ?? [] { record.names[row.id.profileID] = row.name }
         guard JSONFile.write(record, to: leaveFile) else { question = Questions.leaveNotSaved(l); return }
         leave = record
         leaveNotSaved = false
@@ -2564,15 +3615,26 @@ public final class AppModel: ObservableObject {
             // Nothing is decided on an observation from before the leave (or [Try again]): the starter is asked
             // afresh on every poll, and its next pass answers.
             guard leaveSnapshotFresh else { return }
-            if LeaveRules.offSettled(snapshot, leave: record) { return moveLeave(to: .unregistering) }
+            if offSettled(for: record) {
+                // Since the last look, one may have been opened in a Terminal window of its own. A starter that has only
+                // just begun knows nothing yet about the others. Looks that keep failing don't hold up the leave.
+                let looked = snapshot?.extras.map { ($0.lookedAt ?? 0) >= leaveSince } ?? (!record.others || snapshot?.stored != nil)
+                let started = leaveLookStarted ?? Date()
+                leaveLookStarted = started
+                guard looked || Date().timeIntervalSince(started) >= leaveVerifyBound else { return lookAtOthers(every: 5) }
+                let open = openInTerminal
+                return moveLeave(to: .unregistering, open: looked || !open.isEmpty ? open : ["?"])
+            }
             // Off is asked for once, the normal way: saved as asked first, so that a quit app does not ask again by
             // itself. Not while a Stop is under way, or a question is open.
             guard !record.offAsked, !leaveStopInFlight, question == nil, snapshot?.pending?.kind != "stop" else { return }
             // Off is asked only of the leave's own installation: never of another one adopted meanwhile.
             guard leaveInstallationMatches else { return }
+            // On a status that is a moment too old, the next poll decides whether to ask first.
+            if snapshot?.isIdleButOld(at: companionClock) == true { return }
             guard leaveOffNoted() else { return }
             let owner = snapshot?.owner
-            if owner?.taskActive == true { question = Questions.busy(l, instance: owner?.instanceID); return }
+            if let s = snapshot, s.work(at: companionClock) != .idle { question = busyQuestion(owner?.instanceID); return }
             sendStop(.stop(instance: owner?.instanceID, confirmed: false), instance: owner?.instanceID)
         case .unregistering:
             unregisterForLeave()
@@ -2584,12 +3646,14 @@ public final class AppModel: ObservableObject {
     }
 
     /// The next phase is saved before it is acted on; a phase that cannot be saved stops the leave where it is.
-    private func moveLeave(to phase: LeaveRecord.Phase, left: [String] = [], unregisterUnconfirmed: Bool? = nil) {
+    private func moveLeave(to phase: LeaveRecord.Phase, left: [String] = [], unregisterUnconfirmed: Bool? = nil,
+                           open: [String]? = nil) {
         guard var record = leave else { return }
         record.phase = phase
         record.phaseAt = Date()
         record.left = left
         if let unregisterUnconfirmed { record.unregisterUnconfirmed = unregisterUnconfirmed }
+        if let open { record.open = open }
         guard JSONFile.write(record, to: leaveFile) else { leaveNotSaved = true; return }
         leave = record
         refreshSettings()
@@ -2641,11 +3705,7 @@ public final class AppModel: ObservableObject {
         }
         let began = Date()
         leaveVerifyStarted = began
-        // Only the app itself looks at launchd and the process table; a model without stand-ins learns nothing ("not known").
-        let checks: LeaveChecks
-        if let made = outside.leaveChecks { checks = made }
-        else if live { reached.insert("processes"); checks = LeaveRules.live(executable: record.executable) }
-        else { checks = LeaveChecks(labelLoaded: { nil }, starterRunning: { nil }, brigliaRunning: { nil }) }
+        let checks = processChecks(record.executable)
         DispatchQueue.global().async { [weak self] in
             let label = checks.labelLoaded(), starter = checks.starterRunning(), briglia = checks.brigliaRunning()
             DispatchQueue.main.async { [weak self] in
@@ -2666,7 +3726,7 @@ public final class AppModel: ObservableObject {
     private func showLeaveResult() {
         guard let leave else { return }
         switch leave.phase {
-        case .done: question = Questions.leaveDone(l, path: leave.executable)
+        case .done: question = Questions.leaveDone(l, path: leave.executable, others: leave.others, open: leave.open)
         case .failed: question = Questions.leaveLeft(l, left: leave.left)
         default: break
         }
@@ -2728,15 +3788,44 @@ public final class AppModel: ObservableObject {
     /// A nil answer is the secondary button, including [Quit].
     public func answer(_ action: Action?) {
         let asked = question
+        let target = questionTarget
         question = nil
         guard let action else {
             if asked?.action == .openAgain { quitApp() }
             return
         }
+        if action.isPowerRequest, snapshot?.extras != nil, face.awaitsStatus {
+            return onNextStatus { $0.answered(action, asked: asked, target: target) }
+        }
+        answered(action, asked: asked, target: target)
+    }
+
+    private func answered(_ action: Action, asked: Question?, target: (target: CompanionTarget?, hadExtras: Bool)?) {
+        if action.isPowerRequest, target?.hadExtras == true || snapshot?.extras != nil {
+            guard snapshot?.extras != nil, asked?.action == action,
+                  let original = target?.target, original == CompanionTarget(shownSnapshot),
+                  !awaitingPower, permitsCompanionAction(action) else {
+                // It was started anew while the question was open. The answer was about the one before, so Off is asked again.
+                if case .stop = action, asked?.action == action, target?.target?.sameBriglia(as: CompanionTarget(shownSnapshot)) == true {
+                    switch face.press {
+                    case .stop, .askBusy: perform(face.press)
+                    default: break
+                    }
+                }
+                return
+            }
+        }
         switch action {
         case .start:
             // "Turn on": the consent, then the start itself.
-            withConsent(kind: "start") { [weak self] in self?.start() }
+            withConsent(kind: "start") { [weak self] in
+                guard let self else { return }
+                if target?.hadExtras == true || self.snapshot?.extras != nil {
+                    guard self.snapshot?.extras != nil, let original = target?.target, original == CompanionTarget(self.shownSnapshot),
+                          self.face.press == .start else { return }
+                }
+                self.start()
+            }
         case .move(let instance):
             withConsent(kind: "move") { [weak self] in self?.ask(.beginMove(instance: instance, whenIdle: false), kind: "move", instance: instance) }
         default:
@@ -2811,6 +3900,11 @@ public final class AppModel: ObservableObject {
     /// The starter's log. A model made outside the app names one in its own private folder: nothing of the app's real
     /// support folder is looked at.
     var starterLog: URL { AppModel.starterLog(live: live, home: home, support: supportFolder) }
+
+    /// One line in the same log, so that it can be found on somebody's own Mac. Fixed words only.
+    func note(_ line: String) {
+        if live { HostLog(file: starterLog).write("app: " + line) }
+    }
 
     static func starterLog(live: Bool, home: URL, support: URL) -> URL {
         live ? HostPaths.standard(home: home).starterLog
@@ -3002,6 +4096,8 @@ public final class AppModel: ObservableObject {
         settings.version = [installed, snapshot?.adoption?.cliVersion].compactMap { $0 }.first(where: UpdateProducts.isVersion)
         settings.leaving = leaveNotKnown ? "not_known" : leave?.phase.rawValue
         settings.canLeave = leave == nil && !leaveNotKnown && snapshot?.adoption != nil
+        settings.others = leave?.others ?? hasOthers
+        settings.stillOpen = leave?.open ?? []
         guard let s = snapshot else { return }
         let owner = s.owner
         settings.laptop = laptop
@@ -3033,6 +4129,8 @@ public final class AppModel: ObservableObject {
     }
 
     public func settings(_ event: SettingsEvent) {
+        localEntry?.picker?.close()
+        localEntry?.deletion?.close()
         guard !placing else { return }
         switch event {
         case .checkForUpdates:
@@ -3162,6 +4260,9 @@ public final class AppModel: ObservableObject {
     // result can borrow the key page for Try again without adding either step.
     var providerStepsUsed = ProviderSteps.skipped
     var providerSetupDeferred = false
+    /// The first assistant's page as it was left; nil until it is shown. Only a new installation is asked.
+    private var assistantPage: SetupScreen.Assistant?
+    private var assistantStep: Int { assistantPage != nil || settings.providers.status?.assistantNew == true ? 1 : 0 }
     private(set) var providerCheck = 0
     var providerEvidence = ProviderEvidence()
     struct ProviderDecision {
@@ -3176,12 +4277,14 @@ public final class AppModel: ObservableObject {
         providerDecision = nil
         providerStepsUsed = .skipped
         providerSetupDeferred = false
+        assistantPage = nil
     }
 
     public var setupSteps: Int {
+        let steps = 5 + assistantStep
         // Keep the key page's progress indicator while a first check is unknown.
-        if setup == .provider(.key), providerStepsUsed == .skipped { return 5 + ProviderSteps.keyAndChooser.rawValue }
-        return 5 + providerStepsUsed.rawValue
+        if setup == .provider(.key), providerStepsUsed == .skipped { return steps + ProviderSteps.keyAndChooser.rawValue }
+        return steps + providerStepsUsed.rawValue
     }
     public var setupStep: Int {
         switch setup {
@@ -3189,7 +4292,8 @@ public final class AppModel: ObservableObject {
         case .fullAccess, .reinstall, .installing: return 1
         case .permissions, .checkingProviders: return 2
         case .provider(.key), .provider(.skipWarning): return 3
-        case .provider: return setupSteps - 3
+        case .provider: return setupSteps - 3 - assistantStep
+        case .assistant: return setupSteps - 3
         case .email, .move: return setupSteps - 2
         case .done: return setupSteps - 1
         }
@@ -3995,6 +5099,16 @@ public final class AppModel: ObservableObject {
     func afterProviderSetup() {
         providerDecision = nil
         if inProviderSetup { settings.providers.sheet = nil }
+        guard assistantPage != nil || currentProviderStatus?.assistantNew == true else { return emailStep() }
+        setup = .assistant(assistantPage ?? .init())
+    }
+
+    private func afterAssistant(_ page: SetupScreen.Assistant) {
+        assistantPage = .init(character: page.character, name: page.name)
+        emailStep()
+    }
+
+    private func emailStep() {
         // The step is offered when it is known that no key is saved. Unknown is not "none": the step is
         // then left for later (Settings has the same row), and it is not marked as seen.
         if !onboarding.emailStepSeen, let email = snapshot?.owner?.email ?? snapshot?.stored?.email, email.last4 == nil {
@@ -4003,6 +5117,11 @@ public final class AppModel: ObservableObject {
             return
         }
         afterEmail(seen: false)
+    }
+
+    private func backToProviders() {
+        if providerStepsUsed != .skipped { return beginProviderSetup(choosing: true) }
+        setup = permissionsScreen()
     }
 
     private func afterEmail(seen: Bool = true) {
@@ -4018,7 +5137,10 @@ public final class AppModel: ObservableObject {
     private func doneState() -> String {
         if snapshot?.ownerIsOwnChild == true { return "on" }
         if let p = snapshot?.pending, p.kind == "move" { return "moving" }
-        if snapshot?.owner != nil { return "terminal" }
+        if let owner = snapshot?.owner {
+            guard owner.ownerKind == "supervised" else { return "terminal" }
+            return owner.supervisor == true ? "supervised" : "other_runner"
+        }
         return snapshot?.view == "starting" ? "moving" : "off"
     }
 
@@ -4123,6 +5245,25 @@ public final class AppModel: ObservableObject {
             setup = .provider(.skipWarning)
         case (.next, .provider(.skipWarning)):
             showProviderChoice()
+        case (.assistantCharacter(let character), .assistant(let a)) where a.status != "saving":
+            setup = .assistant(.init(character: character))
+        case (.assistantName(let name), .assistant(var a)) where a.status != "saving":
+            a.name = String(name.prefix(200)); a.status = nil; setup = .assistant(a)
+        case (.assistantSave, .assistant(var a)):
+            guard a.status != "saving", let name = a.savedName else { return }
+            a.status = "saving"; setup = .assistant(a)
+            apply(["assistant": ["name": name, "character": a.character.rawValue]], limit: 30) { [weak self] answer in
+                guard let self else { return }
+                self.request(.sessionEnded(id: "settings"))         // the window's name and picture are read again
+                guard case .assistant(var a) = self.setup, a.status == "saving" else { return }
+                if answer?["ok"] as? Bool == true { return self.afterAssistant(a) }
+                a.status = "failed"; self.setup = .assistant(a)
+            }
+        case (.assistantSkip, .assistant(let a)) where a.status != "saving":
+            afterAssistant(a)
+        case (.back, .assistant(let a)) where a.status != "saving":
+            assistantPage = .init(character: a.character, name: a.name)
+            backToProviders()
         case (.emailYes, .email(var e)):
             e.entering = true; setup = .email(e)
         case (.emailKey(let key), .email(var e)):
@@ -4194,8 +5335,7 @@ public final class AppModel: ObservableObject {
         case (.back, .email(let e)):
             guard e.status != "saving" else { return }
             mailEdit += 1
-            if providerStepsUsed != .skipped { return beginProviderSetup(choosing: true) }
-            setup = permissionsScreen()
+            if let assistantPage { setup = .assistant(assistantPage) } else { backToProviders() }
         case (.moveNow, .move), (.moveWhenIdle, .move):
             guard let instance = snapshot?.owner?.instanceID else { return afterEmail() }
             let whenIdle = event == .moveWhenIdle
@@ -4217,7 +5357,7 @@ public final class AppModel: ObservableObject {
                         self.finishScreen()
                     case ("refused"?, "busy_ask"?):
                         self.setup = .move(busy: true, problem: nil)
-                    case ("refused"?, "stale"?), ("refused"?, "another_owner"?), ("refused"?, "supervised"?):
+                    case ("refused"?, "stale"?), ("refused"?, "another_owner"?):
                         self.afterEmail()                                   // what was shown is gone: decide again from what is there now
                     default:
                         // No reply at all: the starter may have recorded the move. Its outcome is still setup's to

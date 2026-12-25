@@ -16,7 +16,7 @@ final class WindowModelTests: XCTestCase {
             "main-08-no-provider": "4", "main-10-starting": "7", "main-11-turning-off": "3", "main-11b-did-not-answer": "3", "main-12-pairing": "3a",
             "main-13-one-moment": "8", "main-14-stopped-unexpectedly": "9", "main-15-needs-attention-did-not-start": "2",
             "main-15b-needs-attention-keeps-stopping": "2", "main-15c-needs-attention-records": "2", "main-16-with-other-assistants": "1",
-            "main-15d-did-not-answer-documents": "2", "main-15e-starting-documents": "7",
+            "main-15d-did-not-answer-documents": "2", "main-15e-starting-documents": "7", "main-15f-did-not-answer": "2",
             "main-01b-on-documents-waiting": "6", "main-01c-on-documents-not-allowed": "6",
             "main-17-lease-held": "13", "main-18-background-item-off": "14", "main-19-checking": "16",
             "main-22-older-briglia": "12", "main-23-hand-over-not-answering": "13", "main-25-pairing-not-known": "15",
@@ -30,6 +30,20 @@ final class WindowModelTests: XCTestCase {
             }
         }
         XCTAssertEqual(seen, expect.count, "every named fixture exists")
+    }
+
+    func testTheWindowShowsTheStoredCharacterAndOtherwiseBree() throws {
+        func shown(_ character: String?) throws -> AssistantCharacter {
+            var display: [String: Any] = ["assistant_name": "Nora"]
+            display["assistant_character"] = character
+            let data = try JSONSerialization.data(withJSONObject: ["ok": true, "host_api": 1, "display": display] as [String: Any])
+            let found = try XCTUnwrap(Discovered.decode(data))
+            return face(Screenshots.snap(view: "off", desired: "stopped") { $0.stored?.display = found.display }).character
+        }
+        XCTAssertEqual(try shown("hugo"), .hugo)
+        XCTAssertEqual(try shown(nil), .bree, "an older CLI")
+        XCTAssertEqual(try shown("someone"), .bree)
+        XCTAssertEqual(face(nil).character, .bree)
     }
 
     func testOnIsClaimedOnlyForAReadyOwner() {
@@ -122,6 +136,13 @@ final class WindowModelTests: XCTestCase {
         XCTAssertEqual(leased.buttonLabel, "", "nothing is offered where nothing can be pressed")
         let supervised = face(Screenshots.snap(view: "supervised", owner: Screenshots.owner(kind: "supervised", supervisor: true)))
         XCTAssertEqual(supervised.buttonLabel, "Open full settings")
+        XCTAssertEqual(supervised.line, "They were started outside this app. End them there, then turn Bree on here.")
+        for supervisor in [false, nil] as [Bool?] {
+            var owner = Screenshots.owner(kind: "supervised", supervisor: false)
+            owner.supervisor = supervisor
+            XCTAssertEqual(face(Screenshots.snap(view: "supervised", owner: owner)).line,
+                           "Your other assistants were not started by this app. Restart this Mac, then turn Bree on here.")
+        }
         for shot in Screenshots.all {
             guard let input = shot.input else { continue }
             let f = WindowModel.face(input, lang: .en)
@@ -262,6 +283,32 @@ final class WindowModelTests: XCTestCase {
         XCTAssertFalse(f.title.contains("is off"))
         XCTAssertEqual(f.press, .openLoginItems)
         XCTAssertEqual(f.buttonLabel, "Open Login Items")
+        // The others go on without it, and only the app can say so.
+        XCTAssertEqual(f.line, "It is turned off in System Settings.")
+        var input = WindowInput(snapshot: nil, background: .requiresApproval)
+        input.othersRunning = true
+        XCTAssertEqual(WindowModel.face(input, lang: .en).line,
+                       "It is turned off in System Settings. Your other assistants may keep running until you restart this Mac.")
+        XCTAssertEqual(WindowModel.face(input, lang: .it).line,
+                       "È disattivato in Impostazioni di Sistema. Gli altri assistenti potrebbero restare in esecuzione finché non riavvii questo Mac.")
+    }
+
+    func testLeavingWithSeveralAssistantsSpeaksOfAllOfThem() {
+        func f(_ leave: LeaveFace, _ lang: Lang) -> MainFace {
+            WindowModel.face(WindowInput(snapshot: nil, background: .notRegistered, leave: leave), lang: lang)
+        }
+        let done = LeaveFace(phase: .done, others: true)
+        XCTAssertEqual(f(done, .en).line, "Your assistants are off and won't start when you log in.")
+        XCTAssertEqual(f(done, .it).line, "I tuoi assistenti sono spenti e non partiranno quando accedi.")
+        XCTAssertEqual(f(done, .en).banner?.text, "They still work from Terminal.")
+        for leave in [done, LeaveFace(phase: .stopping, others: true), LeaveFace(phase: .stopping, stuck: true, others: true)] {
+            for lang in [Lang.en, .it] {
+                XCTAssertFalse([f(leave, lang).line, f(leave, lang).banner?.text ?? ""].contains { $0.contains("Briglia") }, "one name alone")
+                XCTAssertEqual(f(leave, lang).name, lang == .en ? "Your assistants" : "I tuoi assistenti")
+            }
+        }
+        XCTAssertTrue(Questions.stopUsingApp(L(.en, name: "Bree"), others: true).text.hasPrefix("Your assistants will be turned off"))
+        XCTAssertTrue(Questions.stopUsingApp(L(.en, name: "Bree")).text.hasPrefix("Bree will be turned off"))
     }
 
     func testWhatTheOwnerCouldNotReadIsNotShownAsNothingPaired() {
@@ -396,6 +443,12 @@ final class WindowModelTests: XCTestCase {
             XCTAssertEqual(f.line, "Bree did not start.")
             XCTAssertEqual(f.banner?.action, .retry)
         }
+        // It had been running and then went silent: it did start. The way out is the same.
+        var silent = held
+        silent.launch?.answered = true
+        XCTAssertEqual(face(silent, documents: .allowed).line, "Bree did not answer.")
+        XCTAssertEqual(face(silent, documents: .allowed, lang: .it).line, "Bree non ha risposto.")
+        XCTAssertEqual(face(silent, documents: .allowed).banner, face(held, documents: .allowed).banner)
         // Still starting after 20 seconds: the same question, while it is still open.
         let starting = Screenshots.snap(view: "starting") { $0.launch = .init(phase: "running") }
         XCTAssertEqual(face(starting, since: 5, documents: .unknown).line, "", "not at once: a start takes a moment")

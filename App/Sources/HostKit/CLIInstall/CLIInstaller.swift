@@ -1027,6 +1027,44 @@ public final class CLIInstaller: @unchecked Sendable {
 
     // MARK: §18 N2: [Check again] after interference
 
+    private enum EvidenceRelease {
+        case verified(ReleaseSigning.Manifest, ReleaseSigning.Manifest.Platform, URL)
+        case refused(InstalledEvidence)
+    }
+
+    private static func evidenceRelease(_ raw: Data, version: String, policy: ReleasePolicy, now: Date,
+                                        compiledFloor: Int, floor: @autoclosure () -> ReleaseTrustStore.Floor) -> EvidenceRelease {
+        let manifest: ReleaseSigning.Manifest
+        do { manifest = try ReleaseSigning.verifyEnvelope(raw, policy: policy, now: now) }
+        catch { return .refused(.differs(["the release \(version) is not a signed Briglia release"])) }
+        guard manifest.version == version else { return .refused(.differs(["the signed release \(version) names \(manifest.version)"])) }
+        guard let platform = manifest.platforms[CLIPaths.platform], let url = URL(string: platform.url) else {
+            return .refused(.differs(["the release \(version) has no macOS build"]))
+        }
+        let stored = floor()
+        if let why = stored.unreadableReason { return .refused(.notKnown("the update record could not be read: \(why)")) }
+        guard manifest.sequence >= max(compiledFloor, stored.sequence ?? 0) else {
+            return .refused(.differs(["the release \(version) is older than one already accepted"]))
+        }
+        return .verified(manifest, platform, url)
+    }
+
+    static func matchesArchive(_ data: Data, platform: ReleaseSigning.Manifest.Platform) -> Bool {
+        Int64(data.count) == platform.size && sha256(data) == platform.sha256
+    }
+
+    #if arch(arm64) && !LAB && !DRIVER
+    // Independent of installer instances, including their test worlds and download closures.
+    static func offlineRelease(_ envelope: Data, archive: Data, version: String) -> ReleaseSigning.Manifest? {
+        let policy = ReleasePolicy.production(repository: CLIPaths.repository)
+        guard case .verified(let manifest, let platform, _) = evidenceRelease(
+            envelope, version: version, policy: policy, now: Date(), compiledFloor: CLIRelease.compiledFloor,
+            floor: CLIProofFiles.floor(home: FileManager.default.homeDirectoryForCurrentUser)),
+              matchesArchive(archive, platform: platform) else { return nil }
+        return manifest
+    }
+    #endif
+
     /// The evidence [Check again] needs after interference (§18 N2): the release the binary reports, fetched and
     /// verified as in steps 2–5 (its own signed manifest under the production policy, at least the floor, its archive by
     /// signed size and SHA-256, exactly the CLI's entries), unpacked into a scratch folder of the app's own, and compared,
@@ -1035,17 +1073,13 @@ public final class CLIInstaller: @unchecked Sendable {
     public func evidence(binary: String, version: String) async -> InstalledEvidence {
         let raw: Data
         do { raw = try await world.fetchVersionEnvelope(version) } catch { return .notKnown("the release \(version) could not be fetched") }
-        let manifest: ReleaseSigning.Manifest
-        do { manifest = try ReleaseSigning.verifyEnvelope(raw, policy: world.policy, now: world.now()) }
-        catch { return .differs(["the release \(version) is not a signed Briglia release"]) }
-        guard manifest.version == version else { return .differs(["the signed release \(version) names \(manifest.version)"]) }
-        guard let platform = manifest.platforms[CLIPaths.platform], let url = URL(string: platform.url) else {
-            return .differs(["the release \(version) has no macOS build"])
-        }
-        let stored = ReleaseTrustStore.floor(at: world.trustFile, for: world.policy.trustDomain)
-        if let why = stored.unreadableReason { return .notKnown("the update record could not be read: \(why)") }
-        guard manifest.sequence >= max(world.compiledFloor, stored.sequence ?? 0) else {
-            return .differs(["the release \(version) is older than one already accepted"])
+        let platform: ReleaseSigning.Manifest.Platform
+        let url: URL
+        switch Self.evidenceRelease(raw, version: version, policy: world.policy, now: world.now(),
+                                    compiledFloor: world.compiledFloor,
+                                    floor: ReleaseTrustStore.floor(at: world.trustFile, for: world.policy.trustDomain)) {
+        case .refused(let result): return result
+        case .verified(_, let build, let location): platform = build; url = location
         }
         // The archive, in a scratch folder of the app's own (its support folder reached through no link). Everything the
         // evidence makes there is recorded as it is made, and only that is removed afterwards (B2a round 2, finding 1).
@@ -1069,7 +1103,7 @@ public final class CLIInstaller: @unchecked Sendable {
         made.append(.init(path: InstallJournal.archiveName, kind: .file, sha256: Self.sha256(Data()), size: 0, mode: 0o600, identity: archiveID))
         do {
             let data = try await world.download(url, platform.size)
-            guard Int64(data.count) == platform.size, Self.sha256(data) == platform.sha256 else {
+            guard Self.matchesArchive(data, platform: platform) else {
                 return .differs(["the release \(version) did not download as signed"])
             }
             guard Self.writeAll(archive, data) else { _ = ftruncate(archive, 0); return .notKnown("a scratch file could not be written") }

@@ -70,7 +70,8 @@ public enum Evidence: Equatable, Sendable {
     case needsRepair(String)
     case notKnown
 
-    public static let backoff = [2, 5, 15, 60, 300]
+    /// One step for each crash of the last ten minutes; the fifth is the hold.
+    public static let backoff = [2, 5, 15, 60]
     public static let crashLimit = 5
     public static let crashWindow = 600
 
@@ -91,8 +92,9 @@ public enum Evidence: Equatable, Sendable {
         }
         // No exit record for this launch: a crash, counted once per nonce.
         guard let entry = l.crashes.first(where: { $0.nonce == l.nonce }) else {
+            // Older crashes count for nothing any more, so the list does not keep them.
             var r = l
-            r.crashes.append(CrashEntry(nonce: l.nonce, at: now))
+            r.crashes = l.crashes.filter { now - $0.at < crashWindow } + [CrashEntry(nonce: l.nonce, at: now)]
             return .record(r)
         }
         let recent = l.crashes.filter { entry.at - $0.at < crashWindow }
@@ -101,7 +103,7 @@ public enum Evidence: Equatable, Sendable {
             r.hold = .crashLoop
             return .record(r)
         }
-        let delay = backoff[min(l.crashes.count - 1, backoff.count - 1)]
+        let delay = backoff[min(recent.count - 1, backoff.count - 1)]
         return now >= entry.at + delay ? .launch : .wait
     }
 }

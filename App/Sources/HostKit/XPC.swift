@@ -2,9 +2,56 @@ import CryptoKit
 import Foundation
 import StarterCore
 
+// A malformed optional extension must not prevent decoding the owner or
+// the rest of an older or newer starter's reply.
+private extension KeyedDecodingContainer {
+    func decodeIfPresent(_ type: AssistantDisplayActivity.Type, forKey key: Key) throws -> AssistantDisplayActivity? {
+        try? decode(type, forKey: key)
+    }
+}
+
 /// The starter's current view, as the app receives it (design §12). The app
 /// computes the window from it; the starter never sends words.
 public struct Snapshot: Codable, Equatable, Sendable {
+    public struct Extras: Codable, Equatable, Sendable {
+        public enum State: String, Codable, Sendable {
+            case checking, running, stopping, down, incomplete, foreign, unavailable
+            /// The assistants from Terminal finish their work. Then they go on here.
+            case leaving
+        }
+        public struct Row: Codable, Equatable, Sendable {
+            public let profile: String
+            public let generation: String
+            public let enabled: Bool
+            public let state: String
+            public let canRetry: Bool
+            // Comparison only. Older starters omit it and retain display support.
+            var workerDigest: String? = nil
+
+            static func digest(profile: String, generation: String, instance: String, fingerprint: String) -> String {
+                AdoptionDigest.of([profile, generation, instance, fingerprint].joined(separator: "\0"))
+            }
+        }
+        public let state: State
+        public let ownedSupervisor: Bool
+        public let rows: [Row]
+        /// Identifies a displayed observation. Never a runner instance or a credential.
+        public let revision: String?
+        /// With all of them off: when the last look that said so began, on the clock of `ownerObservedAt`.
+        public var lookedAt: Double? = nil
+    }
+
+    public var extras: Extras?
+    /// What became of the last "Try again" for one assistant, by the revision it was pressed on.
+    public struct ExtraRetry: Codable, Equatable, Sendable {
+        public enum State: String, Codable, Sendable { case checking, notSent, uncertain, delivered }
+        public let revision: String
+        public internal(set) var state: State
+    }
+
+    public var extraRetry: ExtraRetry?
+    /// How often First could not be started beside the running others under this On. It is tried again.
+    public var startTries: Int?
     public struct AdoptionFacts: Codable, Equatable, Sendable {
         /// Filled only on the starter's private update snapshot.
         var adoptionID: String?
@@ -65,8 +112,10 @@ public struct Snapshot: Codable, Equatable, Sendable {
         public var purpose: String
         public var hold: String?
         public var crashes: Int
-        public init(phase: String, purpose: String = "ordinary", hold: String? = nil, crashes: Int = 0) {
-            self.phase = phase; self.purpose = purpose; self.hold = hold; self.crashes = crashes
+        /// With `not_ready`: it had answered before, so it did start.
+        public var answered: Bool?
+        public init(phase: String, purpose: String = "ordinary", hold: String? = nil, crashes: Int = 0, answered: Bool? = nil) {
+            self.phase = phase; self.purpose = purpose; self.hold = hold; self.crashes = crashes; self.answered = answered
         }
     }
 
@@ -86,6 +135,18 @@ public struct Snapshot: Codable, Equatable, Sendable {
     /// Driver.monotonicSeconds() at the start of this pass's host_status read.
     /// Reading the published snapshot again leaves this timestamp unchanged.
     public var ownerObservedAt: Double?
+    var displayActivity: AssistantDisplayActivity?
+    /// What the first assistant says of the others while a restart or an update waits. Nothing is checked about them
+    /// then: this is for the window's words only, and nothing may be decided on it.
+    public internal(set) var waitingActivity: AssistantDisplayActivity?
+
+    /// Presentation only. Recheck at use, then compare the entire ordered
+    /// list, main generation and revision with the independently read roster.
+    public func displayActivity(at now: Double) -> AssistantDisplayActivity? {
+        guard let displayActivity, let starter, !starter.isEmpty, let pass, pass > 0, begun == pass,
+              displayActivity.matches(self, now: now) else { return nil }
+        return displayActivity
+    }
     /// The one that answers is the starter's own child.
     public var ownerIsOwnChild: Bool
     /// The lifecycle flag includes inherited launches. Management also requires actual parentage.
@@ -158,6 +219,9 @@ public enum HostRequest: Codable, Equatable, Sendable {
     case setPermissionsFor(String, adoption: String)
     case start
     case retry
+    case retryExtra(profile: String, generation: String, revision: String)
+    /// With all assistants off: look once whether one is open in a Terminal of its own. It starts and stops nothing.
+    case lookAtOthers
     case beginMove(instance: String, whenIdle: Bool)
     /// `intentCounter`: the intent's counter the window's intro was made from (nil: no intent).
     case beginTelegram(instance: String?, intentCounter: Int?)
@@ -184,6 +248,8 @@ public enum HostRequest: Codable, Equatable, Sendable {
     public var withinBounds: Bool {
         func ok(_ s: String?) -> Bool { (s?.utf8.count ?? 0) <= 128 }
         switch self {
+        case .retryExtra(let profile, let generation, let revision):
+            return RunnerAction.extra(profile) && RunnerAction.uuid(generation) && RunnerAction.id(revision)
         case .adopt(let index, _): return (0..<16).contains(index)
         case .setPermissionsFor(let v, let a):
             return ["full", "partial", "less"].contains(v) && a.count == 64 && a.allSatisfy { "0123456789abcdef".contains($0) }
@@ -238,6 +304,11 @@ public enum HostXPCCodec {
     public static func encode<T: Encodable>(_ value: T) -> Data { (try? JSONEncoder().encode(value)) ?? Data() }
     public static func decodeRequest(_ data: Data) -> HostRequest? {
         guard data.count <= maxRequestBytes, let r = try? JSONDecoder().decode(HostRequest.self, from: data), r.withinBounds else { return nil }
+        if case .retryExtra = r {
+            guard let object = JSONShape.hostObject(data), object.count == 1,
+                  let fields = object["retryExtra"] as? [String: Any],
+                  Set(fields.keys) == ["profile", "generation", "revision"] else { return nil }
+        }
         return r
     }
     public static func decodeReply(_ data: Data) -> HostReply? { try? JSONDecoder().decode(HostReply.self, from: data) }

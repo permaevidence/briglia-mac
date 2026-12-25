@@ -1,0 +1,12 @@
+wait 90 assistants=Mara:on,Studio:on
+wait 60 window=front
+wait 60 ready=Studio
+vm openAssistant Studio
+wait 60 form=settings
+wait 20 press=delete
+# The system's own password prompt is in front now. The page has to stay open behind it.
+sleep 5
+shot behind-password
+wait 1 form=password
+vm formClose
+quit

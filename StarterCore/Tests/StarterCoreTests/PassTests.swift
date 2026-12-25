@@ -1,15 +1,15 @@
 import XCTest
 @testable import StarterCore
 
+func ownStop(_ condition: StopCondition, counter: Int = 7) -> PendingOperation {
+    PendingOperation(id: "X", kind: .stop, phase: .recorded, counterAtRecord: counter,
+                     target: Target(process: child, instanceID: "i1", owned: true), condition: condition, at: 0)
+}
+
 /// §5.3, §6 and §7.2 `start`, including the decisive cases of the design's §18 and §19.
 final class PassTests: XCTestCase {
     func startOp(_ id: String = "S", at counter: Int = 0) -> PendingOperation {
         PendingOperation(id: id, kind: .start, phase: .starting, counterAtRecord: counter, at: 0)
-    }
-
-    func ownStop(_ condition: StopCondition, counter: Int = 7) -> PendingOperation {
-        PendingOperation(id: "X", kind: .stop, phase: .recorded, counterAtRecord: counter,
-                         target: Target(process: child, instanceID: "i1", owned: true), condition: condition, at: 0)
     }
 
     func testUnreadableRecordsNeverLaunchOrSignal() {
@@ -86,6 +86,27 @@ final class PassTests: XCTestCase {
         XCTAssertEqual(w.records.pending, .absent)
     }
 
+    /// After a night of sleep, one unanswered question is no reason to end a healthy Briglia.
+    func testSleepDoesNotCountTowardsTheLimitForAnAnswer() {
+        var w = World(records: Records(adoption: .value(adopted(established: true)), launch: .value(running(counter: 5))),
+                      obs: Observations(now: 1000, intent: intent(.running, 5), recorded: .alive(stopped: false), answering: hosted(), leaseHeld: true))
+        w.obs.asleep = 500                             // it slept before this starter began
+        XCTAssertEqual(w.pass().view, .running)
+        // Eight hours later it wakes, and Briglia needs a moment.
+        w.obs.now += 28_800
+        w.obs.asleep += 28_790
+        w.obs.answering = nil
+        XCTAssertEqual(w.pass(), PassResult([], .starting))
+        w.obs.now += 89
+        XCTAssertEqual(w.pass(), PassResult([], .starting))
+        // Awake, the limit still holds.
+        w.obs.now += 1
+        let over = w.pass()
+        XCTAssertEqual(over.view, .needsAttention("not_ready"))
+        XCTAssertEqual(over.forced, [.forcedEnd(child)])
+        XCTAssertEqual(w.records.launch.value?.answered, true, "it had been running: the window does not say that it did not start")
+    }
+
     /// §19 correction 4: the starter dies right after `hold: not_ready`; the child then becomes ready.
     func testHeldChildIsEndedNotEstablished() {
         var w = World(records: Records(adoption: .value(adopted()), launch: .value(running(counter: 1, op: "S")),
@@ -96,6 +117,7 @@ final class PassTests: XCTestCase {
         let limit = w.pass()
         XCTAssertEqual(limit.effects.count, 2)
         XCTAssertEqual(w.records.launch.value?.hold, .notReady)
+        XCTAssertNil(w.records.launch.value?.answered, "it never answered")
         XCTAssertEqual(limit.effects.last, .forcedEnd(child), "the hold is stored before the child is ended")
 
         w.newStarter()

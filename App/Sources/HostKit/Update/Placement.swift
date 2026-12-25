@@ -214,7 +214,7 @@ public struct AppPlacement: Sendable {
                 if recovered == .damaged { return .damaged }
                 guard recovered == .awaitingStarter else { return .busy }
             } else if t.phase == .damaged { return .damaged }
-            else if t.phase == .rolledBack, t.replacement == PlacementObject.at(source) { return .replacementFailed }
+            else if t.phase == .rolledBack, t.replaced == PlacementObject.at(source) { return .replacementFailed }
         }
         guard JSONFile.read(Adoption.self, at: paths.adoption).value == nil else { return .installed }
         guard let pair = ownPair() else { return .unverified }
@@ -235,7 +235,7 @@ public struct AppPlacement: Sendable {
         guard !record.isNotKnown else { return .busy }
         let interrupted = record.value.map { t in
             t.installed == app.path && (t.phase == .damaged || (t.unfinished && recovered != .awaitingStarter)
-                || (t.replacement == object && t.phase == .rolledBack))
+                || (t.replaced == object && t.phase == .rolledBack))
         } ?? false
         guard object == .absent || belongs(app, policy) else { return .busy }
         if !interrupted, recovered != .damaged, object != .absent,

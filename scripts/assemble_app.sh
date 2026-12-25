@@ -29,8 +29,11 @@ cp "$BIN/Briglia" "$APP/Contents/MacOS/Briglia"
 cp "$BIN/BrigliaHost" "$APP/Contents/MacOS/BrigliaHost"
 # No debug map in a bundle: it names every object file by its path on this Mac (the builder's home folder).
 strip -S "$APP/Contents/MacOS/Briglia" "$APP/Contents/MacOS/BrigliaHost"
-cp Resources/mascot-head.png "$APP/Contents/Resources/"
+cp Resources/{mascot,ginger,tofu,domino,rigatoni,hugo,mango,verdi}-head.png "$APP/Contents/Resources/"
 cp Resources/bree-{start,typing,return}{,-dark}.mp4 Resources/bree-still{,-dark}.png "$APP/Contents/Resources/"
+for character in ginger tofu domino rigatoni hugo mango verdi; do
+  cp Resources/${character}-{start,typing,return}{,-dark}.mp4 Resources/${character}-still{,-dark}.png "$APP/Contents/Resources/"
+done
 
 # The icon, from the one PNG.
 ICONSET=$(mktemp -d)/AppIcon.iconset

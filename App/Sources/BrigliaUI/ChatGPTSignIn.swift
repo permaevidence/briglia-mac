@@ -2,16 +2,158 @@ import Foundation
 import HostKit
 import StarterCore
 
+extension ChatGPTAccount {
+    var switchEvent: ProviderEvent? {
+        if email != nil { return .differentAccount(self) }
+        return offersRecovery ? .recoverAccount(self) : nil
+    }
+}
+
 /// Sign in with ChatGPT in the app (Beta B design §5.1, plan §21.5.2, §18 N10). Who owns the attempt is learned from
 /// what comes back: a running Briglia answers a forwarded request at once (`owner: daemon`); with Briglia off, the app's
 /// own `setup-api subscription` child owns it and announces the address on its standard error before the browser opens.
 public struct SignIn: Equatable, Sendable {
-    static func acceptsAddress(_ url: URL) -> Bool {
+    /// Also catch percent-escaped names, case variants and hints in fragments.
+    static func containsHint(_ text: String) -> Bool {
+        guard let decoded = text.removingPercentEncoding?.lowercased() else { return true }
+        return decoded.contains("login_hint") || decoded.contains("id_token_hint")
+    }
+
+    static func acceptsAddress(_ url: URL, immediate: Bool = true) -> Bool {
+        if containsHint(url.absoluteString) {
+            guard immediate, !url.absoluteString.contains("#"), url.user == nil, url.password == nil,
+                  let endpoint = url.absoluteString.split(separator: "?", maxSplits: 1).first else { return false }
+            return endpoint == "https://auth.openai.com/api/accounts/authorize"
+                || endpoint == "https://auth.openai.com:443/api/accounts/authorize"
+        }
         #if DRIVER
         if url.absoluteString.hasPrefix("http://127.0.0.1:47393/api/accounts/authorize?") { return true }
         #endif
         return url.scheme == "https"
     }
+
+    /// The two owners receive the same decision. Only the app's own child uses wait mode.
+    struct BrowserStart: Equatable, Sendable {
+        let account: ChatGPTAccount?
+        let different: Bool
+
+        init(_ account: ChatGPTAccount? = nil) {
+            self.account = account
+            different = false
+        }
+
+        fileprivate init(switching account: ChatGPTAccount) {
+            self.account = account
+            different = true
+        }
+
+        func matches(_ current: ChatGPTAccount?, assistant: String?) -> Bool {
+            guard account == current else { return false }
+            return !different || account?.canSwitch(for: assistant) == true
+        }
+
+        func request(wait: Bool) -> [String: Any] {
+            var body: [String: Any] = ["action": "siwc_start", "mode": "browser"]
+            if wait { body["wait"] = true }
+            if let account {
+                body["opens_link"] = true
+                if different {
+                    body["new"] = true
+                    if let confirmation = account.confirmation { body["switch_confirmation"] = confirmation }
+                }
+            }
+            return body
+        }
+
+        func childInput() -> Data? {
+            // Keep the original child input byte for byte for older installations.
+            guard account != nil else { return Data(#"{"action":"siwc_start","wait":true,"mode":"browser"}"#.utf8) }
+            return try? JSONSerialization.data(withJSONObject: request(wait: true))
+        }
+
+        func instruction(_ l: L) -> String? {
+            if different {
+                return l("Sign in with the ChatGPT account you want to use.", "Accedi con l'account ChatGPT che vuoi usare.")
+            }
+            guard let email = account?.email else { return nil }
+            return l("Briglia will sign in as {email}.", "Briglia accederà come {email}.")
+                .replacingOccurrences(of: "{email}", with: email)
+        }
+    }
+
+    var start = BrowserStart()
+    private(set) var proposal: ChatGPTAccount?
+
+    /// A confirmation consumes the proposal it was drawn for. A changed list cannot turn
+    /// a shared switch into an unconfirmed solo switch, or a switch into a default login.
+    mutating func select(_ event: ProviderEvent, current: ChatGPTAccount?, assistant: String? = nil) -> BrowserStart? {
+        guard phase == nil || phase == "ended" else { return nil }
+        switch event {
+        case .signIn where proposal == nil:
+            return BrowserStart(current)
+        case .savedAccount(let shown) where proposal == nil && shown == current:
+            return BrowserStart(shown)
+        case .differentAccount(let shown), .recoverAccount(let shown):
+            guard proposal == nil, shown == current, shown.switchEvent == event,
+                  shown.canSwitch(for: assistant) else { return nil }
+            if shown.confirmation != nil {
+                proposal = shown
+                return nil
+            }
+            return BrowserStart(switching: shown)
+        case .confirmAccountSwitch(let shown):
+            defer { proposal = nil }
+            guard proposal == shown, shown == current, shown.confirmation != nil,
+                  shown.canSwitch(for: assistant) else { return nil }
+            return BrowserStart(switching: shown)
+        case .cancelSignIn:
+            proposal = nil
+            return nil
+        default: return nil
+        }
+    }
+
+    func awaitingRestart() -> SignIn {
+        var blank = SignIn()
+        blank.attempt = attempt
+        blank.start = start
+        return blank
+    }
+
+    static var statusRequest: [String: Any] { ["action": "siwc_status"] }
+
+    func pasteRequest(named: Bool) -> [String: Any]? {
+        guard owner == .daemon, phase == "waiting", !paste.isEmpty, !Self.containsHint(paste) else { return nil }
+        if named, let daemonPending {
+            return ["action": "siwc_paste_attempt", "text": paste, "pending": daemonPending]
+        }
+        return ["action": "siwc_paste", "text": paste]
+    }
+
+    // A daemon marker is durable. A malformed response must never put account data there.
+    func acceptsPending(_ value: String?) -> Bool {
+        guard let value else { return true }
+        guard let decoded = value.removingPercentEncoding, !decoded.contains("@"), !decoded.contains("://"),
+              !Self.containsHint(value) else { return false }
+        if let confirmation = start.account?.confirmation, decoded.contains(confirmation) { return false }
+        return true
+    }
+
+    func lateAdvice(_ l: L, assistant: String? = nil) -> String? {
+        guard late, phase == "waiting", !start.different, start.account?.canSwitch(for: assistant) == true else { return nil }
+        return l("If ChatGPT refuses this account, choose Cancel, then Use a different account.",
+                 "Se ChatGPT rifiuta questo account, scegli Annulla, poi Usa un altro account.")
+    }
+
+    /// Account-aware errors may echo private setup fields. Use the localized outcome instead.
+    func safeMessage(_ text: String?) -> String? {
+        guard start.account == nil, let text, let decoded = text.removingPercentEncoding,
+              !Self.containsHint(text), !decoded.contains("://"), !decoded.contains("@"),
+              decoded.range(of: "(?i)[0-9a-f]{64}|switch_confirmation|(?:access|refresh|id)_token",
+                            options: .regularExpression) == nil else { return nil }
+        return text
+    }
+
     public enum Owner: String, Equatable, Sendable { case daemon, child }
     /// The attempt this sheet shows (0: none). Every answer, poll and ending belongs to the attempt it was asked for: one
     /// of an earlier attempt changes nothing on a later one (B3b round 1, finding 3).
@@ -190,7 +332,7 @@ public protocol SignInSession: AnyObject {
     func capture() -> (identity: ProcessIdentity, seen: ObservedChild)?
 }
 
-/// The real child: `setup-api subscription` with `{"action":"siwc_start","wait":true,"mode":"browser"}` on its input.
+/// The real child receives the browser start in wait mode on standard input.
 /// Its standard error is read from the first byte for the one `siwc_authorize` line; its standard output holds the final
 /// object.
 final class SignInChild: SignInSession, @unchecked Sendable {
@@ -200,9 +342,10 @@ final class SignInChild: SignInSession, @unchecked Sendable {
     private var output = Data()
     private var announced = false
 
-    static func start(executable: String, environment: [String: String],
+    static func start(executable: String, environment: [String: String], choice: SignIn.BrowserStart,
                       authorize: @escaping @MainActor (URL, Int, String?) -> Void,
                       ended: @escaping @MainActor ([String: Any]?) -> Void) -> SignInChild? {
+        guard let inputData = choice.childInput() else { return nil }
         let child = SignInChild()
         let p = child.process
         p.executableURL = URL(fileURLWithPath: executable)
@@ -255,8 +398,7 @@ final class SignInChild: SignInSession, @unchecked Sendable {
             }
         }
         do { try p.run() } catch { return nil }
-        let request = Data(#"{"action":"siwc_start","wait":true,"mode":"browser"}"#.utf8)
-        input.fileHandleForWriting.write(request)
+        input.fileHandleForWriting.write(inputData)
         try? input.fileHandleForWriting.close()
         return child
     }
