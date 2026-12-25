@@ -485,6 +485,12 @@ func typeFast(_ text: String, in sheet: NSWindow) throws -> String {
     return name.stringValue
 }
 
+/// Gives the window the time it needs, up to ten seconds on a slow Mac. The caller checks the result.
+@MainActor
+func waitForSheet(_ done: @MainActor () -> Bool) async throws {
+    for _ in 0..<100 where !done() { try await Task.sleep(for: .milliseconds(100)) }
+}
+
 /// Shows a page as a sheet, like the main window does, and hands over the window that the page got.
 @MainActor
 func withSheet<Page: View>(_ page: Page, _ check: @MainActor (NSWindow) async throws -> Void) async throws {

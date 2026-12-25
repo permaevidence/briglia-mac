@@ -408,10 +408,7 @@ final class PairingXPCTests: LabCase {
         defer { blocked.signal() }
         let proxy = connection!.remoteObjectProxyWithErrorHandler { _ in } as! HostXPC
         proxy.request(HostXPCCodec.encode(HostRequest.cancel(id: id))) { _ in }
-        let deadline = Date().addingTimeInterval(3)
-        while !lab.driver.isWithdrawn(id), Date() < deadline { usleep(20_000) }
-        XCTAssertTrue(lab.driver.isWithdrawn(id))
-        XCTAssertFalse(lab.driver.withdrawalsStored, "the store failed, and that is known")
+        waitForTheFailedStore(id)
         stopHeartbeats()
         // The starter dies before its queue writes the cancel; the next one cannot read the stored withdrawals.
         lab.newStarter()
@@ -561,6 +558,14 @@ final class PairingXPCTests: LabCase {
         lab.until("ended", 30) { $0.pending == nil }
     }
 
+    /// The starter first notes a withdrawal and then tries to store it. Both have to be over before the test goes on.
+    private func waitForTheFailedStore(_ id: String) {
+        let deadline = Date().addingTimeInterval(20)
+        while !lab.driver.isWithdrawn(id) || lab.driver.withdrawalsStored, Date() < deadline { usleep(20_000) }
+        XCTAssertTrue(lab.driver.isWithdrawn(id), "the withdrawal did not reach the starter within 20 seconds")
+        XCTAssertFalse(lab.driver.withdrawalsStored, "the store was not tried within 20 seconds, or it did not fail")
+    }
+
     /// Round 3, finding 1: the withdrawal arrives and the pending record is gone between the pass's look and its effect. No
     /// running intent is written: one is written only for the operation whose own readable record asks for it.
     func testAPendingRecordGoneBeforeTheWriteStopsThePromotion() throws {
@@ -665,9 +670,7 @@ final class PairingXPCTests: LabCase {
         stopHeartbeats()                                          // the window withdraws: its heartbeats stop
         let proxy = connection!.remoteObjectProxyWithErrorHandler { _ in } as! HostXPC
         proxy.request(HostXPCCodec.encode(HostRequest.cancel(id: id))) { _ in }
-        let deadline = Date().addingTimeInterval(3)
-        while !lab.driver.isWithdrawn(id), Date() < deadline { usleep(20_000) }
-        XCTAssertFalse(lab.driver.withdrawalsStored)
+        waitForTheFailedStore(id)
         XCTAssertEqual(JSONFile.read([String].self, at: lab.config.paths.withdrawn).value, ["older-start"], "the old file, still readable")
         lab.newStarter()
         XCTAssertFalse(lab.driver.isWithdrawn(id), "the new starter does not know this withdrawal")

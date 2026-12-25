@@ -16,10 +16,11 @@ final class BreeDecoder {
     static let side = 288
     /// The background of the light films is a shade or two off the window's paper, a faint square around the character.
     /// Nearly white values move by at most 3, so the edge becomes the paper itself and the character stays as it is.
+    /// Up and down alike: macOS 15 decodes the films a shade lighter than macOS 27.
     /// In the order of the pixels: blue, green, red. The light stills are corrected the same way in their files.
     static let light: [[UInt8]] = [247, 250, 251].map { (paper: Int) in
         (0...255).map { (value: Int) -> UInt8 in
-            if value > paper + 1 || value < paper - 19 { return UInt8(value) }
+            if value > paper + 3 || value < paper - 19 { return UInt8(value) }
             return UInt8(value >= paper - 3 ? paper : value + (value - paper + 19) * 3 / 16)
         }
     }

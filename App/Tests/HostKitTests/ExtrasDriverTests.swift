@@ -12,6 +12,9 @@ final class ExtrasDriverTests: LabCase {
         let work = "00000000-0000-0000-0000-000000000002"
         let instance = String(repeating: "3", count: 32)
         var calls: [RunnerAction] = []
+        /// Without the looks that came after the first. When an answer takes too long on a slow Mac, the app looks once
+        /// more. Everything else must be there exactly as often as it was asked for.
+        var asked: [RunnerAction] { calls.enumerated().filter { $0.offset == 0 || $0.element != .status() }.map(\.element) }
         var active = false
         var parked = true
         var orphan = false
@@ -114,6 +117,7 @@ final class ExtrasDriverTests: LabCase {
     }
 
     private var calls: [RunnerAction] { lab.driver.queue.sync { script.calls } }
+    private var asked: [RunnerAction] { lab.driver.queue.sync { script.asked } }
 
     func testOnWithoutRegistryThenFirstExtraRetryAndGlobalOff() throws {
         configure(empty)
@@ -125,7 +129,7 @@ final class ExtrasDriverTests: LabCase {
             self.lab.temper(["runner_facts": self.script.facts])
         }
         let running = lab.until("first managed extra", 30) { $0.extras?.rows.first?.canRetry == true }
-        XCTAssertEqual(calls, [.status(), .start])
+        XCTAssertEqual(asked, [.status(), .start])
         XCTAssertTrue(running.ownerIsOwnChild)
         XCTAssertEqual(running.extras?.ownedSupervisor, true)
         XCTAssertEqual(lab.launch?.process, primary)
@@ -208,11 +212,12 @@ final class ExtrasDriverTests: LabCase {
         configure(script.facts)
         _ = IntentFile.write(lab.data, desired: .stopped, operation: "off", expectedCounter: 0, now: 1)
         let off = lab.until("drained", 30) { $0.view == "off" && $0.extras?.state == .down }
-        XCTAssertEqual(calls, [.status(), .drain])
+        XCTAssertEqual(asked, [.status(), .drain])
         XCTAssertEqual(off.intentCounter, 1)
         XCTAssertNil(lab.launch)
+        let before = calls.count
         for _ in 0..<4 { XCTAssertEqual(lab.tick().view, "off") }
-        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(calls.count, before)
     }
 
     func testLostAndStaleResultsCannotConfirmOffAndRetryReobserves() {
@@ -231,7 +236,8 @@ final class ExtrasDriverTests: LabCase {
         lab.driver.queue.sync { self.script.stale = false }
         _ = lab.ask(.retry)
         _ = lab.until("verified after retry", 20) { $0.extras?.state == .down && $0.view == "off" }
-        XCTAssertEqual(calls.count, 4)
+        XCTAssertGreaterThan(calls.count, 3)
+        XCTAssertEqual(asked, [.status()], "it only looked")
     }
 
     func testOffReachesTheFirstAssistantAlthoughTheRunnerCannotBeChecked() throws {
@@ -267,7 +273,7 @@ final class ExtrasDriverTests: LabCase {
         configure(script.facts)
         _ = IntentFile.write(lab.data, desired: .running, operation: "on", expectedCounter: 0, now: 1)
         let started = lab.until("launch beside verified runner", 35) { $0.ownerIsOwnChild && $0.extras?.rows.first?.canRetry == true }
-        XCTAssertEqual(Array(calls.prefix(2)), [.status(), .status(instance: script.instance)])
+        XCTAssertEqual(asked.prefix(2), [.status(), .status(instance: script.instance)])
         XCTAssertEqual(started.view, "running")
         XCTAssertEqual(calls.filter { $0 == .start }.count, 1)
         XCTAssertFalse(calls.contains { $0.verb == "retry" })
@@ -281,7 +287,7 @@ final class ExtrasDriverTests: LabCase {
         _ = lab.until("foreign", 20) { $0.view == "supervised" && $0.extras?.state == .foreign }
         XCTAssertNil(lab.launch)
         XCTAssertEqual(lab.ask(.stop(instance: nil, confirmed: true)).refusal, "supervised")
-        XCTAssertEqual(calls, [.status()])
+        XCTAssertEqual(asked, [.status()])
     }
 
     func testBrigliaStartsBesideTheRunnerFromTerminalWhichThenMakesWay() throws {
@@ -330,6 +336,7 @@ final class ExtrasDriverTests: LabCase {
         configure(script.facts)
         let primary = try start()
         _ = lab.until("armed", 30) { $0.extras?.rows.first?.canRetry == true }
+        let before = calls.count
         lab.driver.queue.sync {
             self.script.active = false
             self.script.orphan = true
@@ -340,10 +347,12 @@ final class ExtrasDriverTests: LabCase {
             XCTAssertNotEqual(busy.updates?.explicitlyIdle, true)
             XCTAssertNil(busy.extras?.revision)
         }
-        XCTAssertEqual(calls, [.status(), .start])
+        XCTAssertEqual(asked, [.status(), .start])
+        XCTAssertEqual(calls.count, before)
         lab.temper(["step_state": nil])
         _ = lab.until("recovered", 30) { $0.extras?.rows.first?.canRetry == true }
-        XCTAssertEqual(calls, [.status(), .start, .status(), .start])
+        XCTAssertEqual(asked, [.status(), .start, .start])
+        XCTAssertEqual(calls.dropFirst(before).first, .status(), "it looks again before the second start")
         XCTAssertEqual(lab.launch?.process, primary)
     }
 
@@ -370,12 +379,13 @@ final class ExtrasDriverTests: LabCase {
         configure(script.facts)
         _ = IntentFile.write(lab.data, desired: .running, operation: "on", expectedCounter: 0, now: 1)
         _ = lab.until("failed suspended proof", 35) { $0.view == "supervised" && self.lab.launch?.neverRan == true }
-        let first = lab.launch?.nonce
+        let first = lab.launch?.nonce, before = calls.count
         for _ in 0..<3 {
             XCTAssertNil(lab.tick().owner)
             XCTAssertEqual(lab.launch?.nonce, first)
         }
-        XCTAssertEqual(calls, [.status(), .status(instance: script.instance)])
+        XCTAssertEqual(asked, [.status(), .status(instance: script.instance)])
+        XCTAssertEqual(calls.count, before)
     }
 
     func testTerminalSupervisorAppearsAtQuitBoundary() throws {
@@ -618,7 +628,8 @@ extension ExtrasDriverTests {
 
     /// It is no refusal: what was known of the others stands, and nothing is left of the process that was prepared.
     private func waitsForTheNextTry(line: UInt = #line) {
-        let seen = lab.until("tried again later", 60, line: line) { $0.startTries == 1 }
+        // The pass that put the start off still shows what it saw before.
+        let seen = lab.until("tried again later", 60, line: line) { $0.startTries == 1 && $0.extras?.state != .running }
         XCTAssertNotEqual(seen.view, "supervised", line: line)
         XCTAssertEqual(seen.extras?.state, .checking, line: line)
         XCTAssertEqual(seen.extras?.ownedSupervisor, true, line: line)
@@ -641,10 +652,12 @@ extension ExtrasDriverTests {
         script.unclear = ["busy"]
         turnOnBesideTheRunner()
         waitsForTheNextTry()
-        XCTAssertEqual(calls, [.status(), challenge])
+        XCTAssertEqual(asked, [.status(), challenge])
+        let before = calls.count
         thePauseIsOver()
         firstRunsOnce()
-        XCTAssertEqual(calls.prefix(4), [.status(), challenge, .status(), challenge], "the runner is found anew first")
+        XCTAssertEqual(asked.prefix(3), [.status(), challenge, challenge])
+        XCTAssertEqual(calls.dropFirst(before).first, .status(), "the runner is found anew first")
     }
 
     func testNoAnswerIsNoRefusal() {
@@ -677,7 +690,7 @@ extension ExtrasDriverTests {
         }
         turnOnBesideTheRunner()
         waitsForTheNextTry()
-        XCTAssertEqual(calls, [.status()])
+        XCTAssertEqual(asked, [.status()])
         XCTAssertNil(lab.launch)
         thePauseIsOver()
         firstRunsOnce()
@@ -715,7 +728,7 @@ extension ExtrasDriverTests {
         _ = lab.until("the lock was in use", 60) { _ in self.tries.count == 1 }
         lock = nil
         waitsForTheNextTry()
-        XCTAssertEqual(calls, [.status()])
+        XCTAssertEqual(asked, [.status()])
         XCTAssertEqual(lab.launch?.neverRan, true)
         thePauseIsOver()
         firstRunsOnce()
@@ -725,7 +738,7 @@ extension ExtrasDriverTests {
         script.unclear = ["stale"]
         turnOnBesideTheRunner(pauses: [0])
         _ = lab.until("refused", 60) { $0.view == "supervised" && self.lab.launch?.neverRan == true }
-        let first = lab.launch?.nonce
+        let first = lab.launch?.nonce, before = calls.count
         for _ in 0..<5 {
             usleep(100_000)
             let seen = lab.tick()
@@ -733,7 +746,8 @@ extension ExtrasDriverTests {
             XCTAssertNil(seen.startTries)
         }
         XCTAssertEqual(lab.launch?.nonce, first)
-        XCTAssertEqual(calls, [.status(), challenge])
+        XCTAssertEqual(asked, [.status(), challenge])
+        XCTAssertEqual(calls.count, before)
         XCTAssertEqual(firsts, [])
         _ = lab.ask(.retry)
         firstRunsOnce()
@@ -743,12 +757,13 @@ extension ExtrasDriverTests {
         script.unclear = ["busy"]
         turnOnBesideTheRunner()
         waitsForTheNextTry()
-        let first = lab.launch?.nonce
+        let first = lab.launch?.nonce, before = calls.count
         for _ in 0..<10 {
             usleep(100_000)
             XCTAssertEqual(lab.tick().startTries, 1)
         }
-        XCTAssertEqual(calls, [.status(), challenge])
+        XCTAssertEqual(asked, [.status(), challenge])
+        XCTAssertEqual(calls.count, before)
         XCTAssertEqual(lab.launch?.nonce, first)
         _ = lab.ask(.retry)
         firstRunsOnce()

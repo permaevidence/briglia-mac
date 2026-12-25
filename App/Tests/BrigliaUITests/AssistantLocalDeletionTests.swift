@@ -1096,6 +1096,7 @@ final class AssistantLocalDeletionTests: XCTestCase {
             w.finish?(true)
             XCTAssertEqual(panel.phase, .confirm)
             try await Task.sleep(for: .milliseconds(300))
+            try await waitForSheet { (scroll(in: sheet.contentView)?.contentView.bounds.minY ?? 99) <= 1 }
             XCTAssertEqual(try XCTUnwrap(scroll(in: sheet.contentView)).contentView.bounds.minY, 0, accuracy: 1)
         }
     }
@@ -1507,7 +1508,7 @@ extension AssistantLocalDeletionTests {
             let work = try XCTUnwrap(panel.work)
             await work.value
             XCTAssertEqual(panel.phase, .applied)
-            try await Task.sleep(for: .milliseconds(500))
+            try await waitForSheet { !sheet.preventsApplicationTerminationWhenModal }
             XCTAssertFalse(sheet.preventsApplicationTerminationWhenModal)
         }
     }

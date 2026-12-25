@@ -238,9 +238,11 @@ extension UpdateInstallTests {
         while waitpid(guardPID, &status, 0) == -1, errno == EINTR {}
         XCTAssertEqual(status & 0x7f, SIGKILL, "the guard ended its group itself, not by SIGPIPE")
         // Nothing of its group is left, long before the proof's 60 s deadline.
+        // A child that has ended and isn't cleared away yet gives EPERM.
         let deadline = DispatchTime.now() + 10
-        while killpg(guardPID, 0) == 0, DispatchTime.now() < deadline { usleep(20_000) }
-        groupGone = killpg(guardPID, 0) == -1 && errno == ESRCH
+        func gone() -> Bool { killpg(guardPID, 0) == -1 && errno == ESRCH }
+        while !gone(), DispatchTime.now() < deadline { usleep(20_000) }
+        groupGone = gone()
         XCTAssertTrue(groupGone, "the stalled child ended with the group")
     }
 

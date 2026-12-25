@@ -7,6 +7,8 @@ final class CharacterAnimationTests: XCTestCase {
     private let resources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources")
 
+    override func setUpWithError() throws { try checkThatFilmsCanBeRead(in: resources) }
+
     // Deliberately use the same process counters in different views. No
     // dictionary keyed by process or artwork should mediate these samples.
     private func sample(_ started: Int, working: Bool = false) -> BreeObservation {

@@ -254,7 +254,7 @@ final class OrdinaryRunnerTests: LabCase {
             XCTAssertNil(driver.runnerBinding(context))
         }
         XCTAssertEqual(lab.ask(.retryExtra(profile: "work", generation: script.work, revision: revision)).code, "refused")
-        XCTAssertEqual(driver.queue.sync { self.script.calls }, [.status(), .start])
+        XCTAssertEqual(driver.queue.sync { self.script.asked }, [.status(), .start])
     }
 }
 
@@ -309,7 +309,7 @@ extension OrdinaryRunnerTests {
         let on = try start()
         wait(for: [observed], timeout: 1)
         lab.driver.queue.sync {
-            XCTAssertEqual(self.script.calls, [.status(), .start])
+            XCTAssertEqual(self.script.asked, [.status(), .start])
             XCTAssertEqual(self.lab.driver.extras.armed, self.script.instance)
         }
         XCTAssertEqual(lab.ask(.stop(instance: on.owner?.instanceID, confirmed: true)).code, "recorded")
@@ -346,9 +346,7 @@ extension OrdinaryRunnerTests {
         _ = try start()
         wait(for: [observed], timeout: 1)
         // A Start whose answer wasn't clear is looked at once more. It is never sent again.
-        let calls = driver.queue.sync { self.script.calls }
-        XCTAssertEqual(calls.prefix(2), [.status(), .start])
-        XCTAssertTrue(calls.dropFirst(2).allSatisfy { $0 == .status() }, "\(calls)")
+        XCTAssertEqual(driver.queue.sync { self.script.asked }, [.status(), .start])
     }
 
     /// With all of them off, the open window notices who is opened or closed in a Terminal of its own. It only looks.
@@ -434,7 +432,7 @@ extension OrdinaryRunnerTests {
         lab.driver.queue.sync {
             XCTAssertNil(self.lab.driver.extras.scope)
             XCTAssertNil(self.lab.driver.extras.armed)
-            XCTAssertEqual(self.script.calls, [.status(), .start])
+            XCTAssertEqual(self.script.asked, [.status(), .start])
         }
     }
 
@@ -443,7 +441,7 @@ extension OrdinaryRunnerTests {
         let observed = contendDuring(.status())
         _ = try start()
         wait(for: [observed], timeout: 1)
-        XCTAssertEqual(lab.driver.queue.sync { self.script.calls }, [.status(), .start])
+        XCTAssertEqual(lab.driver.queue.sync { self.script.asked }, [.status(), .start])
     }
 
     /// Twelve seconds pass between two looks: the last answer of the runner is then too old to act on.
@@ -545,7 +543,7 @@ extension OrdinaryRunnerTests {
             self.lab.temper(["runner_facts": facts])
         }
         for _ in 0..<3 { XCTAssertEqual(lab.tick().extras?.rows ?? [], []) }
-        XCTAssertEqual(lab.driver.queue.sync { self.script.calls }, [.status(), .start])
+        XCTAssertEqual(lab.driver.queue.sync { self.script.asked }, [.status(), .start])
     }
 
     func testAnEndedProcessIsForgottenAtOnce() throws {

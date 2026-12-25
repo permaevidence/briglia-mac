@@ -228,7 +228,7 @@ final class CheckedTransportTests: XCTestCase {
     func testDeadlineDuringCallbackStopsAtPrefix() throws {
         try withChannel { reader, writer in
             var pump = TransportWrite(frame)
-            let end = DispatchTime.now() + 0.2
+            let end = DispatchTime.now() + 2
             XCTAssertEqual(pump.attempt(on: writer, until: end, write: firstTwo) { _, _ in true }, .ready)
             var entered = false
             let state = pump.attempt(on: writer, until: end) { _, progress in

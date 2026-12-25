@@ -3,9 +3,17 @@ import SwiftUI
 import XCTest
 @testable import BrigliaUI
 
+/// Just after macOS has started, its first film can come without a picture. A second reader then gets one.
+func checkThatFilmsCanBeRead(in folder: URL) throws {
+    func picture() -> CGImage? { try? BreeDecoder(folder: folder, segment: .start).next() }
+    _ = try XCTUnwrap(picture() ?? picture(), "macOS gave no picture of a film, twice in a row")
+}
+
 final class BreeFramesTests: XCTestCase {
     private let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources")
+
+    override func setUpWithError() throws { try checkThatFilmsCanBeRead(in: folder) }
 
     private func assertSameBitmap(_ image: CGImage, _ reference: CGImage) throws {
         XCTAssertEqual(image.width, reference.width)

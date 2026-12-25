@@ -1206,7 +1206,7 @@ extension AssistantLocalEntryTests {
             panel.draft.rename("Work")
             try await submit(panel).value
             XCTAssertEqual(panel.phase, .applied)
-            try await Task.sleep(for: .milliseconds(500))
+            try await waitForSheet { !sheet.preventsApplicationTerminationWhenModal }
             XCTAssertFalse(sheet.preventsApplicationTerminationWhenModal)
         }
     }
