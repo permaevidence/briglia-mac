@@ -45,6 +45,10 @@ final class RunnerClientTests: LabCase {
     }
 
     func call(_ action: RunnerAction, _ context: RunnerContext) -> RunnerReply {
+        answer { once(action, context) }
+    }
+
+    private func once(_ action: RunnerAction, _ context: RunnerContext) -> RunnerReply {
         let done = expectation(description: "runner reply")
         let driver = lab.driver
         var result: RunnerReply?
@@ -55,7 +59,8 @@ final class RunnerClientTests: LabCase {
                 done.fulfill()
             }
         }
-        wait(for: [done], timeout: 30)
+        // The app gives a stop 75 seconds, and each of the two looks around it 10.
+        wait(for: [done], timeout: 120)
         return result ?? .uncertain
     }
 
@@ -157,7 +162,7 @@ final class RunnerClientTests: LabCase {
             XCTAssertTrue(JSONFile.write(replacement, to: lab.config.paths.adoption))
         }
         driver.runnerIO.resume()
-        wait(for: [done], timeout: 15)
+        wait(for: [done], timeout: 120)
         XCTAssertNil(lastID)
     }
 

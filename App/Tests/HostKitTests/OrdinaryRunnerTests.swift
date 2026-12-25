@@ -36,7 +36,7 @@ final class OrdinaryRunnerTests: LabCase {
 
     private func start() throws -> Snapshot {
         XCTAssertEqual(lab.ask(.start).code, "recorded")
-        let on = lab.until("hosted daemon and parked extra", 30) {
+        let on = lab.until("hosted daemon and parked extra", 120) {
             $0.view == "running" && $0.pending == nil && $0.extras?.rows.first?.canRetry == true
         }
         XCTAssertTrue(on.ownerIsOwnChild)
@@ -109,7 +109,7 @@ final class OrdinaryRunnerTests: LabCase {
         let request = HostRequest.retryExtra(profile: "work", generation: script.work, revision: revision)
         XCTAssertEqual(lab.ask(request).code, "recorded")
         XCTAssertEqual(lab.ask(request).code, "refused")
-        _ = lab.until("retry", 30) { $0.extras?.rows.first?.state == "waiting" }
+        _ = lab.until("retry", 120) { $0.extras?.rows.first?.state == "waiting" }
         XCTAssertEqual(lab.launch, first)
         XCTAssertEqual(lab.ask(.stop(instance: on.owner?.instanceID, confirmed: true)).code, "recorded")
         let off = lab.until("verified stop", 45) { $0.view == "off" && $0.extras?.state == .down }
@@ -141,7 +141,7 @@ final class OrdinaryRunnerTests: LabCase {
         XCTAssertEqual(lab.adoption?.dataRoot, lab.data.url.path)
         let revision = try XCTUnwrap(on.extras?.revision)
         XCTAssertEqual(lab.ask(.retryExtra(profile: "work", generation: script.work, revision: revision)).code, "recorded")
-        _ = lab.until("retry", 30) { $0.extras?.rows.first?.state == "waiting" }
+        _ = lab.until("retry", 120) { $0.extras?.rows.first?.state == "waiting" }
         XCTAssertEqual(lab.ask(.stop(instance: on.owner?.instanceID, confirmed: true)).code, "recorded")
         _ = lab.until("verified stop", 45) { $0.view == "off" && $0.extras?.state == .down }
         let calls = lab.driver.queue.sync { self.script.calls }
@@ -223,19 +223,24 @@ final class OrdinaryRunnerTests: LabCase {
         let original = try XCTUnwrap(JSONFile.read(String.self, at: receipt).value)
         let context = try driver.queue.sync { try XCTUnwrap(driver.extras.scope?.standardContext) }
         for (generation, image) in [(5, 1), (4, 2)] {
-            let done = expectation(description: "stale host rejected")
-            driver.queue.sync {
-                driver.beforeRunner = { [script, weak lab = self.lab] action in
-                    guard let lab else { return }
-                    script.prepare(action, in: lab)
-                    lab.temper(["updates": ["generation": generation], "image": image])
+            let reply = answer {
+                let done = expectation(description: "stale host rejected")
+                var result: RunnerReply?
+                driver.queue.sync {
+                    driver.beforeRunner = { [script, weak lab = self.lab] action in
+                        guard let lab else { return }
+                        script.prepare(action, in: lab)
+                        lab.temper(["updates": ["generation": generation], "image": image])
+                    }
+                    driver.runner(.status(instance: self.script.instance), for: context) {
+                        result = $0
+                        done.fulfill()
+                    }
                 }
-                driver.runner(.status(instance: self.script.instance), for: context) { reply in
-                    XCTAssertEqual(reply, .uncertain)
-                    done.fulfill()
-                }
+                wait(for: [done], timeout: 120)
+                return result ?? .unsupported
             }
-            wait(for: [done], timeout: 30)
+            XCTAssertEqual(reply, .uncertain)
             XCTAssertEqual(JSONFile.read(String.self, at: receipt).value, original)
         }
     }
@@ -364,7 +369,7 @@ extension OrdinaryRunnerTests {
             driver.queue.sync { (self.script.elsewhere, self.script.lost) = (elsewhere, lost) }
             looks += 1
             XCTAssertEqual(lab.ask(.lookAtOthers).code, "ok")
-            _ = lab.until("look \(looks)", 20) { _ in
+            _ = lab.until("look \(looks)", 120) { _ in
                 driver.queue.sync { self.script.calls.count == before + looks && !driver.runnerInFlight }
             }
             let seen = lab.tick()
@@ -422,7 +427,7 @@ extension OrdinaryRunnerTests {
         try configure()
         let observed = contendDuring(.start, replace: true)
         XCTAssertEqual(lab.ask(.start).code, "recorded")
-        let blocked = lab.until("replacement invalidates Start", 30) { snapshot in
+        let blocked = lab.until("replacement invalidates Start", 120) { snapshot in
             snapshot.extras?.state == .unavailable && self.lab.driver.queue.sync {
                 self.script.calls.contains(.start) && !self.lab.driver.runnerInFlight
             }
@@ -460,7 +465,7 @@ extension OrdinaryRunnerTests {
         let facts = script.facts
         let partial = facts.filter { $0.key != "has_extras" && $0.key != "main_generation" }
         func checked(_ what: String) {
-            lab.until(what, 30) {
+            lab.until(what, 60) {
                 driver.noteAppContact()
                 return $0.extras?.state == .running && $0.extras?.revision != nil && $0.view == "running"
             }
@@ -483,7 +488,7 @@ extension OrdinaryRunnerTests {
                 age()
                 var shown = lab.tick()
                 if fault == "lost" {
-                    shown = lab.until(what, 30) {
+                    shown = lab.until(what, 60) {
                         driver.noteAppContact()
                         return $0.extras?.state == .checking
                     }

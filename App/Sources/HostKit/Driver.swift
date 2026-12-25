@@ -70,7 +70,7 @@ public final class Driver: @unchecked Sendable {
     public let config: DriverConfig
     public let queue = DispatchQueue(label: "briglia.host.driver")
     // Never wait on runnerIO from the driver queue.
-    let runnerIO = DispatchQueue(label: "briglia.host.runner", qos: .utility)
+    let runnerIO = DispatchQueue(label: "briglia.host.runner", qos: .userInitiated)
     var runnerInFlight = false
     var extras = RunnerLifecycle()
     var preparedRunner: RunnerLaunch?

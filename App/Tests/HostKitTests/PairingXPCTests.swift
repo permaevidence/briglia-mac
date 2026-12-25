@@ -174,7 +174,7 @@ final class PairingXPCTests: LabCase {
         XCTAssertEqual(lab.pending, .absent)
         XCTAssertTrue(lab.driver.queue.sync { script.calls.isEmpty })
         lab.driver.queue.sync { self.lab.temper(["runner_facts": script.facts]) }
-        lab.until("another assistant", 30) { $0.extras?.rows.first?.canRetry == true }
+        lab.until("another assistant", 120) { $0.extras?.rows.first?.canRetry == true }
         XCTAssertEqual(lab.driver.queue.sync { script.calls.filter { $0 == .start }.count }, 1)
         XCTAssertEqual(lab.launch?.process, process)
         XCTAssertEqual(lab.pending, .absent)

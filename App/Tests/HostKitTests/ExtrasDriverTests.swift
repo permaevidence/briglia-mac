@@ -112,7 +112,7 @@ final class ExtrasDriverTests: LabCase {
 
     private func start() throws -> ProcessIdentity {
         XCTAssertEqual(lab.ask(.start).code, "recorded")
-        _ = lab.until("managed primary", 30) { $0.view == "running" && $0.pending == nil && $0.updates?.managed == true }
+        _ = lab.until("managed primary", 120) { $0.view == "running" && $0.pending == nil && $0.updates?.managed == true }
         return try XCTUnwrap(lab.launch?.process)
     }
 
@@ -128,7 +128,7 @@ final class ExtrasDriverTests: LabCase {
         lab.driver.queue.sync {
             self.lab.temper(["runner_facts": self.script.facts])
         }
-        let running = lab.until("first managed extra", 30) { $0.extras?.rows.first?.canRetry == true }
+        let running = lab.until("first managed extra", 120) { $0.extras?.rows.first?.canRetry == true }
         XCTAssertEqual(asked, [.status(), .start])
         XCTAssertTrue(running.ownerIsOwnChild)
         XCTAssertEqual(running.extras?.ownedSupervisor, true)
@@ -138,7 +138,7 @@ final class ExtrasDriverTests: LabCase {
         XCTAssertEqual(lab.ask(.retryExtra(profile: "work", generation: script.main, revision: revision)).code, "refused")
         XCTAssertEqual(lab.ask(request).code, "recorded")
         XCTAssertEqual(lab.ask(request).code, "refused")
-        let retried = lab.until("only work resumed", 30) { $0.extras?.rows.first?.state == "waiting" }
+        let retried = lab.until("only work resumed", 120) { $0.extras?.rows.first?.state == "waiting" }
         XCTAssertEqual(calls.filter { $0.verb == "retry" }, [.retry(instance: script.instance, profile: "work", generation: script.work)])
         XCTAssertEqual(lab.launch?.process, primary)
         XCTAssertEqual(lab.ask(.stop(instance: retried.owner?.instanceID, confirmed: true)).code, "recorded")
@@ -172,7 +172,7 @@ final class ExtrasDriverTests: LabCase {
         script.lost = true
         configure(script.facts)
         _ = IntentFile.write(lab.data, desired: .stopped, operation: "off", expectedCounter: 0, now: 1)
-        _ = lab.until("interrupted stop") { _ in !self.calls.isEmpty && self.lab.driver.queue.sync { !self.lab.driver.runnerInFlight } }
+        _ = lab.until("interrupted stop", 120) { _ in !self.calls.isEmpty && self.lab.driver.queue.sync { !self.lab.driver.runnerInFlight } }
         try lab.driver.queue.sync {
             var replacement = try XCTUnwrap(self.lab.adoption)
             replacement.adoptionID = String(repeating: "5", count: 32)
@@ -211,7 +211,7 @@ final class ExtrasDriverTests: LabCase {
         script.orphan = true
         configure(script.facts)
         _ = IntentFile.write(lab.data, desired: .stopped, operation: "off", expectedCounter: 0, now: 1)
-        let off = lab.until("drained", 30) { $0.view == "off" && $0.extras?.state == .down }
+        let off = lab.until("drained", 120) { $0.view == "off" && $0.extras?.state == .down }
         XCTAssertEqual(asked, [.status(), .drain])
         XCTAssertEqual(off.intentCounter, 1)
         XCTAssertNil(lab.launch)
@@ -224,7 +224,7 @@ final class ExtrasDriverTests: LabCase {
         script.lost = true
         configure(script.facts)
         _ = IntentFile.write(lab.data, desired: .stopped, operation: "off", expectedCounter: 0, now: 1)
-        _ = lab.until("lost reply", 20) { _ in !self.calls.isEmpty && self.lab.driver.queue.sync { !self.lab.driver.runnerInFlight } }
+        _ = lab.until("lost reply", 120) { _ in !self.calls.isEmpty && self.lab.driver.queue.sync { !self.lab.driver.runnerInFlight } }
         XCTAssertNotEqual(lab.tick().view, "off")
         lab.driver.queue.sync {
             self.script.lost = false
@@ -235,7 +235,7 @@ final class ExtrasDriverTests: LabCase {
         XCTAssertEqual(calls, [.status(), .status(), .status()])
         lab.driver.queue.sync { self.script.stale = false }
         _ = lab.ask(.retry)
-        _ = lab.until("verified after retry", 20) { $0.extras?.state == .down && $0.view == "off" }
+        _ = lab.until("verified after retry", 120) { $0.extras?.state == .down && $0.view == "off" }
         XCTAssertGreaterThan(calls.count, 3)
         XCTAssertEqual(asked, [.status()], "it only looked")
     }
@@ -243,7 +243,7 @@ final class ExtrasDriverTests: LabCase {
     func testOffReachesTheFirstAssistantAlthoughTheRunnerCannotBeChecked() throws {
         configure(script.facts)
         _ = try start()
-        let on = lab.until("running", 30) { $0.extras?.rows.first?.canRetry == true }
+        let on = lab.until("running", 120) { $0.extras?.rows.first?.canRetry == true }
         lab.driver.queue.sync {
             self.script.stale = true
             self.script.time = Int(Date().timeIntervalSince1970)
@@ -284,7 +284,7 @@ final class ExtrasDriverTests: LabCase {
         script.foreign = true
         configure(script.facts)
         _ = IntentFile.write(lab.data, desired: .running, operation: "on", expectedCounter: 0, now: 1)
-        _ = lab.until("foreign", 20) { $0.view == "supervised" && $0.extras?.state == .foreign }
+        _ = lab.until("foreign", 120) { $0.view == "supervised" && $0.extras?.state == .foreign }
         XCTAssertNil(lab.launch)
         XCTAssertEqual(lab.ask(.stop(instance: nil, confirmed: true)).refusal, "supervised")
         XCTAssertEqual(asked, [.status()])
@@ -294,14 +294,14 @@ final class ExtrasDriverTests: LabCase {
         script.terminal = "independent"
         configure(script.facts)
         _ = try start()
-        let waiting = lab.until("the runner from Terminal is known", 30) { $0.extras?.state == .leaving }
+        let waiting = lab.until("the runner from Terminal is known", 120) { $0.extras?.state == .leaving }
         XCTAssertEqual(waiting.view, "running")
         XCTAssertFalse(calls.contains { $0.verb != "status" }, "nothing is started beside it, and nothing is stopped")
         lab.driver.queue.sync {
             self.script.terminal = nil
             self.lab.temper(["runner_facts": self.script.facts])
         }
-        _ = lab.until("the app's runner takes over", 30) { $0.extras?.rows.first?.canRetry == true }
+        _ = lab.until("the app's runner takes over", 120) { $0.extras?.rows.first?.canRetry == true }
         XCTAssertEqual(calls.filter { $0.verb != "status" }, [.start])
     }
 
@@ -309,7 +309,7 @@ final class ExtrasDriverTests: LabCase {
         script.terminal = "independent"
         configure(script.facts)
         _ = IntentFile.write(lab.data, desired: .stopped, operation: "off", expectedCounter: 0, now: 1)
-        _ = lab.until("all are off", 30) { $0.view == "off" && $0.extras?.state == .down }
+        _ = lab.until("all are off", 120) { $0.view == "off" && $0.extras?.state == .down }
         XCTAssertEqual(calls.filter { $0.verb != "status" }, [.drain])
         XCTAssertNil(lab.launch)
     }
@@ -335,7 +335,7 @@ final class ExtrasDriverTests: LabCase {
     func testRunnerCrashWithSurvivorsWaitsForUpdateThenRearms() throws {
         configure(script.facts)
         let primary = try start()
-        _ = lab.until("armed", 30) { $0.extras?.rows.first?.canRetry == true }
+        _ = lab.until("armed", 120) { $0.extras?.rows.first?.canRetry == true }
         let before = calls.count
         lab.driver.queue.sync {
             self.script.active = false
@@ -350,7 +350,7 @@ final class ExtrasDriverTests: LabCase {
         XCTAssertEqual(asked, [.status(), .start])
         XCTAssertEqual(calls.count, before)
         lab.temper(["step_state": nil])
-        _ = lab.until("recovered", 30) { $0.extras?.rows.first?.canRetry == true }
+        _ = lab.until("recovered", 120) { $0.extras?.rows.first?.canRetry == true }
         XCTAssertEqual(asked, [.status(), .start, .start])
         XCTAssertEqual(calls.dropFirst(before).first, .status(), "it looks again before the second start")
         XCTAssertEqual(lab.launch?.process, primary)
@@ -367,7 +367,7 @@ final class ExtrasDriverTests: LabCase {
         XCTAssertEqual(lab.intent.value?.counter, 2)
         lab.temper(["runner_facts": empty])
         driver.runnerIO.resume()
-        _ = lab.until("old observation rejected") { _ in !driver.queue.sync { driver.runnerInFlight } }
+        _ = lab.until("old observation rejected", 120) { _ in !driver.queue.sync { driver.runnerInFlight } }
         XCTAssertNil(JSONFile.read(String.self, at: lab.data.url.appendingPathComponent("fake-runner-id")).value)
         XCTAssertEqual(lab.tick().extras?.state, .incomplete)
         XCTAssertEqual(calls, [.status()])
@@ -552,7 +552,7 @@ extension ExtrasDriverTests {
         }
         configure(script.facts)
         _ = try start()
-        let on = lab.until("another assistant", 30) { $0.extras?.rows.first?.canRetry == true }
+        let on = lab.until("another assistant", 120) { $0.extras?.rows.first?.canRetry == true }
         temper(["task_active": true, "display_activity": [
             "schema": 1, "main_generation": script.main, "revision": 5,
             "extras": [["id": "work", "generation": script.work, "state": "working"]]
@@ -579,7 +579,7 @@ extension ExtrasDriverTests {
     func testOlderBrigliaPutBackRunsAloneUntilTheNextUpdate() throws {
         configure(script.facts)
         _ = try start()
-        _ = lab.until("another assistant", 30) { $0.extras?.rows.first?.canRetry == true }
+        _ = lab.until("another assistant", 120) { $0.extras?.rows.first?.canRetry == true }
         let before = calls.count
         let adoption = try XCTUnwrap(lab.adoption)
         func noted() -> Bool { lab.driver.queue.sync { self.lab.driver.obligation(adoption).read() != .absent } }

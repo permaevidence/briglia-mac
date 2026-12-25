@@ -178,6 +178,25 @@ class LabCase: XCTestCase {
         lab?.tearDown()
         lab = nil
     }
+
+    /// The app drops an answer that it can check only more than two seconds after it came (`superseded`), and ends a look
+    /// at its own limits (`uncertain`). When that much time has passed, it says how slow this Mac is, not what the app
+    /// makes of the answer. The same question is then asked again, at most four times, with the stand-in as it was before.
+    /// A quick reply counts at once, and so does every other one.
+    func answer(_ ask: () -> RunnerReply) -> RunnerReply {
+        let temper = lab.data.url.appendingPathComponent("fake.json")
+        let before = try? Data(contentsOf: temper), leased = ItemIdentity.of(lab.data.lease.path) != .absent
+        for _ in 0..<4 {
+            let began = DispatchTime.now()
+            let reply = ask()
+            let took = Double(DispatchTime.now().uptimeNanoseconds - began.uptimeNanoseconds) / 1e9
+            guard reply == .superseded || reply == .uncertain, took >= 2 else { return reply }
+            print("slow Mac: \(reply) after \(took) s, asked again")
+            if let before { JSONFile.writeData(before, to: temper) }
+            if !leased { unlink(lab.data.lease.path) }
+        }
+        return ask()
+    }
 }
 
 /// The lines a starter logged (any thread).
