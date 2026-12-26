@@ -144,7 +144,6 @@ final class AssistantDisplayOriginTests: XCTestCase {
             { $0.adoptionID = "abc" }, { $0.schema = 2 }, { $0.lastSeq = -1 },
             { $0.hostedConsent = false }, { $0.hostedEstablished = false },
             { $0.permissionsPassed = nil }, { $0.permissionsPassed = "unknown" },
-            { $0.permissionsBeforeFull = "partial" },
             { $0.executable += ".other" }, { $0.dataRoot += "/." },
             { $0.executable = $0.executable.replacingOccurrences(of: "K", with: "\u{212A}") },
             { $0.dataRoot = $0.dataRoot.replacingOccurrences(of: "K", with: "\u{212A}") }
@@ -161,6 +160,36 @@ final class AssistantDisplayOriginTests: XCTestCase {
             try f.write(value)
             XCTAssertEqual(f.read()?.permissionsPassed, decision)
         }
+    }
+
+    /// Full access was given only after setup: the record keeps the earlier answer for good, and the list comes all the
+    /// same. Only while the window hears that the change isn't surely saved is it held back.
+    func testDisplayOriginReadsARecordWhoseAccessWasGivenLater() async throws {
+        let f = try fixture()
+        for earlier in ["partial", "less"] {
+            var later = f.adoption
+            later.permissionsBeforeFull = earlier
+            try f.write(later)
+            let origin = try XCTUnwrap(f.read(), earlier)
+            XCTAssertEqual(origin.permissionsPassed, "full")
+            XCTAssertTrue(origin.matches(f.facts))
+            XCTAssertTrue(origin.revalidate())
+            var unsaved = f.facts
+            unsaved.unconfirmedPromotionFrom = earlier
+            XCTAssertFalse(origin.matches(unsaved))
+            XCTAssertFalse(origin.matches(f.facts))
+            XCTAssertFalse(origin.revalidate())
+        }
+        // Read while access was still the earlier one: the change ends that reading.
+        var before = f.adoption
+        before.permissionsPassed = "partial"
+        try f.write(before)
+        let old = try XCTUnwrap(f.read())
+        var after = f.adoption
+        after.permissionsBeforeFull = "partial"
+        try f.write(after)
+        XCTAssertFalse(old.revalidate())
+        XCTAssertTrue(try XCTUnwrap(f.read()).matches(f.facts))
     }
 
     func testDisplayOriginWindowLossOrByteMismatchRetiresAllCopies() async throws {

@@ -3678,6 +3678,13 @@ BUGS = [
     ("RN244", "the gears stay black although the list and the status don't fit for long",
      "AssistantWindowActivityTests/testTheTilesKeepTheirWordsWhileTheListAndTheStatusHaveDifferentNumbers",
      [(U + "AppModel.swift", "guard BreeObservation.isShown(observedAt: unevenSince ?? companionClock, now: companionClock) else { return false }\n        guard let gridInput", "guard let gridInput")]),
+    ("RN245", "with access given after setup, the window never shows the other assistants",
+     "AssistantLocalDeletionTests/testTheListAndItsPagesComeWhenAccessWasGivenAfterSetup",
+     [(H + "AssistantDisplayOrigin.swift", "adoption.hostedEstablished, adoption.hostedConsent,\n",
+       "adoption.hostedEstablished, adoption.hostedConsent, adoption.permissionsBeforeFull == nil,\n")]),
+    ("RN246", "the list comes although the change of access isn't surely saved",
+     "AssistantDisplayOriginTests/testDisplayOriginReadsARecordWhoseAccessWasGivenLater",
+     [(H + "AssistantDisplayOrigin.swift", "facts.adoptionID == nil, facts.unconfirmedPromotionFrom == nil,", "facts.adoptionID == nil,")]),
 ]
 
 

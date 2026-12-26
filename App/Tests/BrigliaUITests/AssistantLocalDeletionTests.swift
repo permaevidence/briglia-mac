@@ -2,6 +2,7 @@
 import AppKit
 import Foundation
 import os
+import StarterCore
 import XCTest
 @testable import BrigliaUI
 @testable import HostKit
@@ -21,6 +22,8 @@ private final class DeleteWire: Sendable {
     let keyed: Bool
     /// The last one's character, when it is one that this app does not know.
     let slug: String?
+    let executable: String
+    let dataRoot: String
     let change: @Sendable (Int, String) -> String?
     let sent = OSAllocatedUnfairLock(initialState: [String]())
     let edits = OSAllocatedUnfairLock(initialState: [String]())
@@ -28,10 +31,13 @@ private final class DeleteWire: Sendable {
     private let told = OSAllocatedUnfairLock(initialState: (revision: 41, name: DeleteWire.name))
 
     init(count: Int = 2, keyed: Bool = false, slug: String? = nil,
+         executable: String = "/synthetic/bin/engine", dataRoot: String = "/synthetic/data",
          change: @escaping @Sendable (Int, String) -> String? = { _, value in value }) {
         self.count = count
         self.keyed = keyed
         self.slug = slug
+        self.executable = executable
+        self.dataRoot = dataRoot
         self.change = change
     }
 
@@ -49,7 +55,7 @@ private final class DeleteWire: Sendable {
         s.begun = 1
         s.observed = true
         s.adoptionAbsent = false
-        s.adoption = .init(executable: "/synthetic/bin/engine", dataRoot: "/synthetic/data",
+        s.adoption = .init(executable: executable, dataRoot: dataRoot,
                            hostedConsent: true, hostedEstablished: true, permissionsPassed: "full", cliVersion: "1.0")
         s.view = "running"
         s.desired = "running"
@@ -63,10 +69,10 @@ private final class DeleteWire: Sendable {
         s.owner = try XCTUnwrap(OwnerStatus.decode([
             "instance_id": Self.instance, "pid": 88, "start_time": 50, "image": 3, "host_api": 1,
             "owner": ["kind": "host", "tty": false] as Object, "task": ["active": true],
-            "intent_counter": 4, "data_root": "/synthetic/data", "mode": "full", "admission": "open",
+            "intent_counter": 4, "data_root": dataRoot, "mode": "full", "admission": "open",
             "capabilities": ["unified_updates"],
             "updates": ["schema": 1, "managed": true, "generation": 4, "host_report_at": 999,
-                        "executable": "/synthetic/bin/engine", "active": NSNull()] as Object,
+                        "executable": executable, "active": NSNull()] as Object,
             "assistants": ["runner_api": 1, "registry": true, "has_extras": true,
                            "main_generation": generation(0), "supervisor": true] as Object
         ]))
@@ -90,18 +96,35 @@ private final class DeleteWire: Sendable {
             XCTAssertTrue(owner.bindDisplayOnly(adoptedExecutable: adoption.executable, expectedCDHash: Self.hash,
                                                 installationID: generation(0), computer: "This Mac"))
         }
+        let output = try list(revision: revision)
+        let finish = try XCTUnwrap(owner.nextDisplayRead())
+        XCTAssertTrue(finish(.init(executable: adoption.executable, processCDHash: Self.hash, profileID: "default",
+                                   arguments: AssistantDisplayRoster.arguments, input: nil, status: 0, output: output),
+                             .init(adoption: adoption, installationID: generation(0), installedCDHash: Self.hash)))
+    }
+
+    private func list(revision: Int = 41) throws -> Data {
         let members = (0..<count).map { i in
             ["character": character(i), "generation": generation(i), "id": id(i),
              "name_b64": Data(name(i).utf8).base64EncodedString()]
         }
-        let line: Object = ["members": members, "ok": true, "responder_cdhash": Self.hash,
-                            "revision": revision, "schema": 1]
-        var bytes = try JSONSerialization.data(withJSONObject: line, options: [.sortedKeys, .withoutEscapingSlashes])
-        bytes.append(10)
-        let finish = try XCTUnwrap(owner.nextDisplayRead())
-        XCTAssertTrue(finish(.init(executable: adoption.executable, processCDHash: Self.hash, profileID: "default",
-                                   arguments: AssistantDisplayRoster.arguments, input: nil, status: 0, output: bytes),
-                             .init(adoption: adoption, installationID: generation(0), installedCDHash: Self.hash)))
+        return try line(["members": members, "ok": true, "responder_cdhash": Self.hash, "revision": revision, "schema": 1])
+    }
+
+    private func line(_ object: Object) throws -> Data {
+        try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]) + [10]
+    }
+
+    /// The window's own read of the list: what Briglia's program answers to its two questions.
+    func answer(_ call: AssistantDisplayCapture.Call, admit: (String?) -> Bool) -> (status: Int32, output: Data)? {
+        guard call.executable == executable, admit(Self.hash) else { return nil }
+        let asked = call.arguments == AssistantDisplayRoster.arguments
+        if !asked { XCTAssertEqual(call.arguments, ["setup-api", "discover"]) }
+        let found: Object = ["ok": true, "host_api": 1, "data_root": dataRoot, "responder_cdhash": Self.hash,
+                             "assistants": ["display_roster_api": 1, "registry": true, "runner_api": 1, "has_extras": true,
+                                            "main_generation": generation(0)] as Object]
+        guard let output = try? asked ? list() : line(found) else { return nil }
+        return (0, output)
     }
 
     private func directory() throws -> String {
@@ -193,7 +216,9 @@ private final class DeleteWindow {
     private(set) var answer: ((HostReply?) -> Void)?
     private final class Read { weak var window: DeleteWindow? }
 
-    init(_ wire: DeleteWire = DeleteWire(), automatic: Bool = true, revision: Int = 41) throws {
+    /// `origin`: the window reads the list by itself, from this record of the app. Otherwise it is given one.
+    init(_ wire: DeleteWire = DeleteWire(), automatic: Bool = true, revision: Int = 41,
+         origin: (@Sendable () -> (any AssistantDisplayRead.Origin)?)? = nil, unsaved: String? = nil) throws {
         self.wire = wire
         let read = Read()
         model = AppModel(localCreationReply: { wire.reply($0, active: $1) }, now: { [clock] in clock.withLock { $0 } },
@@ -213,9 +238,14 @@ private final class DeleteWindow {
         model.onboarding.termsAccepted = Onboarding.termsVersion
         model.onboarding.warningAccepted = Onboarding.warningVersion
         model.onboarding.setupCompleted = true
-        model.snapshot = try wire.snapshot()
+        var first = try wire.snapshot()
+        first.adoption?.unconfirmedPromotionFrom = unsaved
+        model.snapshot = first
+        if let origin {
+            model.enableWindowDisplayForTesting(acquire: origin, capture: { wire.answer($0, admit: $1) })
+        }
         model.mainWindow(visible: true)
-        try wire.publish(model, automatic: automatic, revision: revision)
+        if origin == nil { try wire.publish(model, automatic: automatic, revision: revision) }
     }
 
     var sent: [String] { wire.sent.withLock { $0 } }
@@ -287,6 +317,70 @@ final class AssistantLocalDeletionTests: XCTestCase {
         XCTAssertEqual(w.sent, [prepare])
         XCTAssertTrue(manual.sent.isEmpty && stale.sent.isEmpty)
     }
+
+    #if !TESTER
+    /// Full access was given only after setup, so the app's record keeps the earlier answer for good. The tiles come all
+    /// the same, with New assistant, settings, AI and Delete. Only a change that isn't surely saved holds them back.
+    func testTheListAndItsPagesComeWhenAccessWasGivenAfterSetup() async throws {
+        for earlier in ["partial", "less"] {
+            let (home, record) = try recordedHome(permissionsBeforeFull: earlier)
+            let wire = DeleteWire(executable: record.executable, dataRoot: record.dataRoot)
+            let w = try DeleteWindow(wire, origin: {
+                AssistantDisplayOrigin.acquire(temporaryHome: home, readHash: { _ in DeleteWire.hash })
+            })
+            await w.model.windowWorkForTesting?.value
+            let tiles = try XCTUnwrap(w.view.tiles, earlier)
+            XCTAssertEqual(w.model.assistantGridInput?.snapshot.rows.map(\.name), [wire.name(0), wire.name(1)])
+            XCTAssertNotNil(tiles.createAction)
+            XCTAssertNotNil(w.model.newAssistantMenuAction)
+            XCTAssertNotNil(tiles.providerAction(at: 0))
+            for index in [0, 1] {
+                let page = try await w.open(index)
+                XCTAssertEqual(page.phase, .review)
+                XCTAssertEqual(page.canDelete, index > 0)
+                page.close()
+            }
+            let page = try await w.confirm()
+            XCTAssertEqual(page.phase, .applied)
+            XCTAssertEqual(w.sent, [prepare, prepare, prepare, prepare, submit])
+
+            let held = try DeleteWindow(wire, origin: {
+                AssistantDisplayOrigin.acquire(temporaryHome: home, readHash: { _ in DeleteWire.hash })
+            }, unsaved: earlier)
+            await held.model.windowWorkForTesting?.value
+            XCTAssertNil(held.view.tiles)
+            held.model.snapshot = try wire.snapshot()
+            held.model.becameActive()
+            await held.model.windowWorkForTesting?.value
+            XCTAssertNotNil(held.view.tiles)
+        }
+    }
+
+    /// A folder like the user's own, with the app's record as it is after access was given later.
+    private func recordedHome(permissionsBeforeFull earlier: String) throws -> (URL, Adoption) {
+        let fm = FileManager.default
+        let base = try XCTUnwrap(realpath(fm.temporaryDirectory.path, nil))
+        defer { free(base) }
+        let home = URL(fileURLWithPath: String(cString: base), isDirectory: true)
+            .appendingPathComponent("display-origin-" + UUID().uuidString, isDirectory: true)
+        addTeardownBlock { try FileManager.default.removeItem(at: home) }
+        let paths = HostPaths.standard(home: home), program = CLIProofFiles.Ownership.executable(home: home)
+        let bin = program.deletingLastPathComponent()
+        var record = Adoption(executable: program.path, dataRoot: CLIProofFiles.Ownership.dataRoot(home: home),
+                              hostedConsent: true, hostedEstablished: true, permissionsPassed: "full")
+        record.adoptionID = String(repeating: "b2", count: 16)
+        record.permissionsBeforeFull = earlier
+        for folder in [home, home.appendingPathComponent(".local"), paths.support, URL(fileURLWithPath: record.dataRoot), bin,
+                       bin.appendingPathComponent(CLIPaths.bundleName)] {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        try Data("inert".utf8).write(to: program)
+        XCTAssertEqual(chmod(program.path, 0o700), 0)
+        try JSONEncoder().encode(record).write(to: paths.adoption)
+        XCTAssertEqual(chmod(paths.adoption.path, 0o600), 0)
+        return (home, record)
+    }
+    #endif
 
     func testAGearPressedWhileTheStatusIsTooOldOpensItsPageWithTheNextOne() async throws {
         let w = try DeleteWindow()

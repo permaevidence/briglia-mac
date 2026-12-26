@@ -52,7 +52,9 @@ public struct AssistantDisplayOrigin: Sendable {
               let identity = RunnerBinding.directory(home.path),
               let (adoption, owner) = CLIProofFiles.Ownership.readForDisplay(home: home),
               let id = adoption.adoptionID, adoption.lastSeq >= 0,
-              adoption.hostedEstablished, adoption.hostedConsent, adoption.permissionsBeforeFull == nil,
+              // Access given after setup leaves `permissionsBeforeFull` in the record for good. `matches` asks whether
+              // it is surely saved.
+              adoption.hostedEstablished, adoption.hostedConsent,
               let permission = adoption.permissionsPassed, ["full", "partial", "less"].contains(permission)
         else { return nil }
         let files = Files(home: home, identity: identity, adoption: adoption, owner: owner,
