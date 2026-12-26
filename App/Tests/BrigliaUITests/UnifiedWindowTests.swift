@@ -297,11 +297,13 @@ final class UnifiedWindowTests: XCTestCase {
         XCTAssertTrue(first.settings.updateCouldNotCheck)
         XCTAssertFalse(first.settings.updateUpToDate)
 
+        // The reopened window knows the stored notice before its own check begins: wait for a newer one.
+        let stored = try XCTUnwrap(first.updateNotice?.serial)
         let reopened = AppModel(outside: first.outside)
         reopened.background = .enabled
         reopened.take(s)
         reopened.startUpdates()
-        try await settle { reopened.updateNotice != nil && !reopened.updateChecking }
+        try await settle { (reopened.updateNotice?.serial ?? 0) > stored && !reopened.updateChecking }
         XCTAssertTrue(reopened.settings.updateCouldNotCheck)
         XCTAssertFalse(reopened.settings.updateUpToDate)
         var other = s
@@ -353,11 +355,13 @@ final class UnifiedWindowTests: XCTestCase {
         XCTAssertFalse(saved.isEmpty)
         try Data("{".utf8).write(to: file)
         s.failedEngineCheck = nil
+        // The reopened window knows the stored notice before its own check begins: wait for a newer one.
+        let stored = try XCTUnwrap(first.updateNotice?.serial)
         let reopened = AppModel(outside: first.outside)
         reopened.background = .enabled
         reopened.take(s)
         reopened.startUpdates()
-        try await settle { reopened.updateNotice != nil && !reopened.updateChecking }
+        try await settle { (reopened.updateNotice?.serial ?? 0) > stored && !reopened.updateChecking }
         XCTAssertTrue(reopened.settings.updateCouldNotCheck)
         XCTAssertFalse(reopened.settings.updateUpToDate)
         try saved.write(to: file)
