@@ -70,7 +70,9 @@ private final class SendLab {
         }
     }
 
-    func request(_ timeout: Double = 3) throws -> [String: Any] {
+    /// The app sends again after 1, 5, 15 and then every 60 s. On a busy Mac a
+    /// cut can cost one attempt more, so wait for longer than the longest pause.
+    func request(_ timeout: Double = 75) throws -> [String: Any] {
         try wait(timeout) { self.a.hasRequest }
         let request = try a.readRequest()
         XCTAssertEqual(request["type"] as? String, "submit")
@@ -130,7 +132,7 @@ final class ChatSendingTests: XCTestCase {
         XCTAssertNil(first["confirmed_text"])
         lab.a.hangUp()
         try lab.hello(last: 8)
-        let second = try lab.request(7)
+        let second = try lab.request()
         XCTAssertEqual(second["id"] as? String, id)
         XCTAssertNotEqual(first["ref"] as? String, second["ref"] as? String)
         let event = try lab.event(second)
@@ -268,7 +270,7 @@ final class ChatSendingTests: XCTestCase {
                 XCTAssertFalse(lab.a.hasRequest)
                 lab.input(.outgoing(id, .retry))
             }
-            first = try lab.request(7)
+            first = try lab.request()
             XCTAssertEqual(first["id"] as? String, id)
         }
         try lab.a.submitAnswer(first, "accepted")

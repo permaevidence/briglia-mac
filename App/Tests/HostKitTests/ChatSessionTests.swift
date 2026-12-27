@@ -450,6 +450,7 @@ final class ChatSessionTests: XCTestCase {
         print("ready", flush=True)
         client, _ = s.accept()
         client.sendall(b'{"type":"hello","protocol":1}\n')
+        client.recv(1)  # a real CLI stays; after hanging up macOS no longer knows who it was
         client.close()
         sys.stdin.readline()
         sys.exit(1 if select.select([s], [], [], 0)[0] else 0)
