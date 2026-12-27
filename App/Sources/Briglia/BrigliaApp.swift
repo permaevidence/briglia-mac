@@ -10,7 +10,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 struct BrigliaApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @StateObject private var model = AppModel()
+    /// Not observed here: a new status comes every second, and each time macOS
+    /// would draw the menu bar icon again. The views below follow the model.
+    @State private var model = AppModel()
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
@@ -26,21 +28,13 @@ struct BrigliaApp: App {
         }
 
         Window(Flavor.appName + " Settings", id: "settings") {
-            if model.placing {
-                PlacementView(model: model).onAppear { model.startWatching() }
-            } else {
-                SettingsHost().environmentObject(model)
-            }
+            Placed { SettingsHost() }.environmentObject(model)
         }
         .windowResizability(.contentSize)
 
         // Pairing an iPhone or Telegram (Beta B design §6). Closing it withdraws whatever it began.
         Window(Flavor.appName + " Pairing", id: "pairing") {
-            if model.placing {
-                PlacementView(model: model).onAppear { model.startWatching() }
-            } else {
-                PairingHost().environmentObject(model)
-            }
+            Placed { PairingHost() }.environmentObject(model)
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
@@ -49,6 +43,20 @@ struct BrigliaApp: App {
             MenuContent().environmentObject(model)
         } label: {
             Image(systemName: "power.circle")
+        }
+    }
+}
+
+/// While the app is still on its way to Applications, every window shows only that.
+struct Placed<Content: View>: View {
+    @EnvironmentObject var model: AppModel
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if model.placing {
+            PlacementView(model: model).onAppear { model.startWatching() }
+        } else {
+            content()
         }
     }
 }
@@ -78,9 +86,15 @@ struct Root: View {
                     .onAppear { model.setupWindow(visible: true) }
                     .onDisappear { model.setupWindow(visible: false) }
             } else {
-                MainWindowView(face: model.face, lang: model.lang, question: model.question, model: model,
-                               assistants: model.assistantGridInput,
-                               perform: { model.perform($0) }, answer: { model.answer($0) }, openSettings: { openWindow(id: "settings") })
+                Group {
+                    if model.showsLeave {
+                        MainWindowView(face: model.face, lang: model.lang, question: model.question, model: model,
+                                       assistants: model.assistantGridInput, perform: model.perform, answer: model.answer,
+                                       openSettings: { openWindow(id: "settings") })
+                    } else {
+                        LiveChatWindow(model: model)
+                    }
+                }
                     .onAppear { model.mainWindow(visible: true) }
                     .onDisappear { model.mainWindow(visible: false) }
                     .onChange(of: appearsActive) { _, active in

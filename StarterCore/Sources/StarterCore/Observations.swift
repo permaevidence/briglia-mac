@@ -22,6 +22,7 @@ public struct HostStatus: Equatable, Sendable {
     public var taskActive: Bool
     public var admissionOpen: Bool
     /// nil: the owner could not read it (`not_known`). Never taken for "no" or "none".
+    public var chat: Bool?
     public var telegram: Bool?
     public var phonesPaired: Int?
     public var phoneSwitchSaved: Bool?
@@ -33,7 +34,8 @@ public struct HostStatus: Equatable, Sendable {
 
     public init(instanceID: String, pid: Int32, startTime: Int, ownerKind: OwnerKind = .host, taskActive: Bool = false,
                 admissionOpen: Bool = true, telegram: Bool? = false, phonesPaired: Int? = 0, phoneSwitchSaved: Bool? = false,
-                pairingOpen: Bool = false, pairingSerial: Int = 0, phoneIDs: [String]? = nil) {
+                pairingOpen: Bool = false, pairingSerial: Int = 0, phoneIDs: [String]? = nil, chat: Bool? = false) {
+        self.chat = chat
         self.instanceID = instanceID; self.pid = pid; self.startTime = startTime; self.ownerKind = ownerKind
         self.taskActive = taskActive; self.admissionOpen = admissionOpen; self.telegram = telegram
         self.phonesPaired = phonesPaired; self.phoneSwitchSaved = phoneSwitchSaved
@@ -45,6 +47,7 @@ public struct HostStatus: Equatable, Sendable {
 
 /// The stored facts of `setup-api discover` (§4.5); nil is "not known".
 public struct Facts: Equatable, Sendable {
+    public var chat: Bool?
     public var telegram: Bool?
     public var phonesPaired: Int?
     public var phoneSwitchSaved: Bool?
@@ -53,7 +56,8 @@ public struct Facts: Equatable, Sendable {
     public var telegramPairOperation: String?
     public var telegramPairOperationKnown: Bool
     public init(telegram: Bool?, phonesPaired: Int?, phoneSwitchSaved: Bool?, telegramPairOperation: String? = nil,
-                telegramPairOperationKnown: Bool = true) {
+                telegramPairOperationKnown: Bool = true, chat: Bool? = false) {
+        self.chat = chat
         self.telegram = telegram; self.phonesPaired = phonesPaired; self.phoneSwitchSaved = phoneSwitchSaved
         self.telegramPairOperation = telegramPairOperation
         self.telegramPairOperationKnown = telegramPairOperationKnown

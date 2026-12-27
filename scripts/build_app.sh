@@ -34,7 +34,10 @@ APP="$OUT/$NAME.app"
 security unlock-keychain -p "$(cat $HOME/.config/briglia-devid/keychain.pass)" $KEYCHAIN
 sign() { codesign --force --options runtime --timestamp=none --keychain $KEYCHAIN -s $IDENTITY "$@" }
 sign -i $LABEL "$APP/Contents/MacOS/BrigliaHost"
-sign -i $BUNDLE_ID "$APP"
+# The microphone for voice messages: only the app, as in the released one (scripts/release/bundle.mjs).
+RIGHTS=$(mktemp -d -t briglia-rights)
+/usr/libexec/PlistBuddy -c "Add :com.apple.security.device.audio-input bool true" "$RIGHTS/app.plist" > /dev/null
+sign -i $BUNDLE_ID --entitlements "$RIGHTS/app.plist" "$APP"
 codesign --verify --strict --deep "$APP"
 codesign -d -r- "$APP" 2>&1 | sed -n 1,3p
 codesign -d -r- "$APP/Contents/MacOS/BrigliaHost" 2>&1 | sed -n 1,3p

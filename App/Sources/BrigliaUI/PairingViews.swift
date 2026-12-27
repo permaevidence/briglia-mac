@@ -42,7 +42,7 @@ public struct PairingView: View {
             ChannelPageView(page: channels!, l: l, send: channel, pair: send, close: close)
         case .choose:
             Spacer(minLength: 0)
-            title(l("How do you want to talk to {name}?", "Come vuoi parlare con {name}?"))
+            title(l("What would you like to pair?", "Cosa vuoi abbinare?"))
             HStack(alignment: .top, spacing: 12) {
                 choice(symbol: "iphone", title: l("Briglia for iPhone", "Briglia per iPhone"),
                        line: l("Private, end\u{2011}to\u{2011}end encrypted", "Privato, con crittografia end\u{2011}to\u{2011}end"), l: l) { send(.iphone) }   // never broken at a hyphen

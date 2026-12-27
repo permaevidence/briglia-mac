@@ -89,6 +89,20 @@ final class CompanionPowerTests: XCTestCase {
         return s
     }
 
+    func testOneLineAboutFoldersIsMeantForAllOfThem() throws {
+        let m = model()
+        var s = try told(m, "free", at: 99)
+        s.adoption?.permissionsPassed = "less"
+        m.snapshot = s
+        XCTAssertEqual(m.face.banner?.action, .giveAccess)
+        XCTAssertEqual(m.face.banner?.text, "Briglia cannot open some of your folders.")
+        // While they start, their list is still empty.
+        s.extras = nil
+        s.owner?.supervisor = false
+        m.snapshot = s
+        XCTAssertEqual(m.face.banner?.text, "Briglia cannot open some of your folders.")
+    }
+
     private func stopped(_ m: AppModel, state: Snapshot.Extras.State) throws -> Snapshot {
         var s = try running(m)
         let stored: [String: Any] = [

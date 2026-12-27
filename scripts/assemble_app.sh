@@ -65,15 +65,17 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSHumanReadableCopyright</key><string>Perma Evidence SA</string>
+  <key>NSMicrophoneUsageDescription</key><string>Briglia uses the microphone to record voice messages for transcription.</string>
   <key>NSDocumentsFolderUsageDescription</key><string>Briglia keeps the projects it works on in Documents › Briglia, and opens the documents you ask it to work on.</string>
   <key>NSDesktopFolderUsageDescription</key><string>Briglia opens the files on your Desktop that you ask it to work on.</string>
   <key>NSDownloadsFolderUsageDescription</key><string>Briglia opens the files in Downloads that you ask it to work on.</string>
 </dict></plist>
 PLIST
-# The same three questions in Italian (macOS shows them when it asks about each folder; the starter and the Briglia it
+# The same questions in Italian (macOS shows them when it asks about each folder; the starter and the Briglia it
 # starts are this app's, so they show these too).
 mkdir -p "$APP/Contents/Resources/it.lproj"
 cat > "$APP/Contents/Resources/it.lproj/InfoPlist.strings" <<STRINGS
+"NSMicrophoneUsageDescription" = "Briglia usa il microfono per registrare i messaggi vocali da trascrivere.";
 "NSDocumentsFolderUsageDescription" = "Briglia tiene in Documenti › Briglia i progetti su cui lavora e apre i documenti su cui gli chiedi di lavorare.";
 "NSDesktopFolderUsageDescription" = "Briglia apre i file sulla Scrivania su cui gli chiedi di lavorare.";
 "NSDownloadsFolderUsageDescription" = "Briglia apre i file in Download su cui gli chiedi di lavorare.";

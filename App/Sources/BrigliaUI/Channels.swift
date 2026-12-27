@@ -49,6 +49,7 @@ public struct ChannelList: Equatable, Sendable {
     public var phoneAppRunning: Bool
     /// Only the owner answering on the socket can offer removal by pairing.
     public var checksPairings = false
+    public var chat = false
     public var running: Running
     public var taskActive: Bool
     /// Removed phones still to be told to erase their chat.
@@ -78,6 +79,7 @@ public enum ChannelRules {
 
     /// Removing one phone leaves no way to talk to it.
     public static func lastAfterRemovingPhone(_ list: ChannelList) -> Bool? {
+        if list.chat { return false }
         guard let telegram = list.telegram, let phones = list.phones, let on = list.phoneAppOn else { return nil }
         return !hasChannel(telegram: telegram, phones: phones.count - 1, phoneAppOn: on)
     }
@@ -94,6 +96,7 @@ public enum ChannelRules {
 
     /// Removing the bot leaves no way to talk to it.
     public static func lastAfterRemovingBot(_ list: ChannelList) -> Bool? {
+        if list.chat { return false }
         guard let phones = list.phones, let on = list.phoneAppOn else { return nil }
         return !hasChannel(telegram: false, phones: phones.count, phoneAppOn: on)
     }
@@ -331,6 +334,7 @@ final class ChannelDesk {
         guard let s else { return l }
         let owner = s.owner
         let display = owner?.display ?? s.stored?.display
+        l.chat = s.hasChat
         l.telegram = owner != nil ? owner?.telegram : s.stored?.telegram
         l.bot = l.telegram == true ? display?.telegramBot : nil
         l.phoneAppOn = owner != nil ? owner?.phoneSwitchSaved : s.stored?.phoneSwitchSaved
@@ -423,7 +427,7 @@ final class ChannelDesk {
 
     private func askAboutBot(token: String, afterRestart: Bool) {
         let root = port.snapshot()?.adoption?.dataRoot
-        let cliLast = lastWayBot?.token == token && lastWayBot?.root == root && lastWayBot?.bot == list.bot
+        let cliLast = !list.chat && lastWayBot?.token == token && lastWayBot?.root == root && lastWayBot?.bot == list.bot
         if !cliLast { lastWayBot = nil }
         if afterRestart {
             guard cliLast else { return screen = .failed(code: "bot_changed", message: nil) }
@@ -485,15 +489,17 @@ final class ChannelDesk {
                 self.job = nil
                 return self.screen = .failed(code: "not_known", message: nil)
             }
-            let last = cliLast || listedLast
+            let last = !self.list.chat && (cliLast || listedLast)
             // Now the last way, and the user did not confirm turning Briglia off: asked again (the switch kept).
             if last, !confirmedTurnOff {
                 self.job = nil
                 return self.screen = .confirmPhone(phone: phone, turnOff: true, erase: erase)
             }
-            let request: [String: Any]
+            let chat = self.list.chat
+            var request: [String: Any]
             if let pairing {
-                request = ["action": "unpair_checked", "pairing": pairing, "erase": erase, "keep_a_way": !confirmedTurnOff]
+                request = ["action": "unpair_checked", "pairing": pairing, "erase": erase]
+                if !chat { request["keep_a_way"] = !confirmedTurnOff }
             } else {
                 request = ["action": "unpair", "phone": id, "erase": erase]
             }
@@ -509,6 +515,7 @@ final class ChannelDesk {
                     }
                     switch reply["code"] as? String {
                     case "last_way"?:
+                        if chat { return self.screen = .failed(code: "briglia_changed", message: nil) }
                         return self.screen = .confirmPhone(phone: phone, turnOff: true, erase: erase, cliLast: true)
                     case "gone"?: return self.screen = .failed(code: "gone", message: nil)
                     case "unavailable"?: return self.screen = .failed(code: "unavailable", message: nil)
@@ -537,6 +544,7 @@ final class ChannelDesk {
                     }
                     self.refresh()
                 }
+                if chat { return decide(false) }
                 if let after = ChannelRules.phones(reply), let telegram = self.list.telegram, let on = self.list.phoneAppOn {
                     self.phoneList = (instance, after.phones, after.eraseOwed)
                     return decide(!ChannelRules.hasChannel(telegram: telegram, phones: after.phones.count, phoneAppOn: on))
@@ -651,6 +659,10 @@ final class ChannelDesk {
                     // to turn it on again, partial ones included (round 3, finding 2).
                     return self.turnOnAgain(mine, removedHere: false, failure: "bot_changed_on_again", facts: .read(facts))
                 }
+                if let facts, Finder.supportsChat(facts.version) == true {
+                    self.job = .botRemoving(attempt: mine, how: .pause)
+                    return self.sendBotRemoval(mine, .pause, token: token, status: reply, chat: true)
+                }
                 guard let facts, let phones = facts.phonesPaired, let on = facts.phoneSwitchSaved else {
                     // What else talks to it cannot be told: the bot is kept.
                     return self.turnOnAgain(mine, removedHere: false, failure: "not_known_on_again", facts: .read(facts))
@@ -660,16 +672,18 @@ final class ChannelDesk {
                     return self.turnOnAgain(mine, removedHere: false, failure: "now_last_on_again", facts: .read(facts))
                 }
                 self.job = .botRemoving(attempt: mine, how: .pause)
-                self.sendBotRemoval(mine, .pause, token: token, status: reply)
+                self.sendBotRemoval(mine, .pause, token: token, status: reply, chat: false)
             }
         }
     }
 
     /// Only the status that just checked the question's mask while Briglia was off tells us which verb to send.
-    private func sendBotRemoval(_ mine: Int, _ how: BotRemoval, token: String, status: [String: Any]?) {
+    private func sendBotRemoval(_ mine: Int, _ how: BotRemoval, token: String, status: [String: Any]?, chat: Bool? = nil) {
         screen = .working(.removingBot)
         let guarded = (status?["capabilities"] as? [String])?.contains("telegram_remove") == true
-        let body: [String: Any] = guarded ? ["expect_masked_token": token, "keep_a_way": how == .pause] : ["telegram": ["remove": true]]
+        let supportsChat = chat ?? (status?["version"] as? String).flatMap(Finder.supportsChat) ?? list.chat
+        var body: [String: Any] = guarded ? ["expect_masked_token": token] : ["telegram": ["remove": true]]
+        if guarded && !supportsChat { body["keep_a_way"] = how == .pause }
         port.apply(body, guarded ? "telegram-remove" : "apply") { [weak self] reply in
             guard let self, self.job == .botRemoving(attempt: mine, how: how) else { return }
             let question = self.botQuestion
@@ -723,7 +737,7 @@ final class ChannelDesk {
             case .own, .outside: stillOn = true
             default: stillOn = false
             }
-            if !stillOn, let facts, ChannelRules.nothingLeft(telegram: facts.telegram, phones: facts.phonesPaired, phoneAppOn: facts.phoneSwitchSaved) == true {
+            if !stillOn, let facts, Finder.supportsChat(facts.version) != true, ChannelRules.nothingLeft(telegram: facts.telegram, phones: facts.phonesPaired, phoneAppOn: facts.phoneSwitchSaved) == true {
                 return self.screen = .staysOff(removedHere: removedHere)
             }
             self.port.start()
@@ -749,7 +763,7 @@ final class ChannelDesk {
         case .botWaitingForOff(_, .pause, _, _, _)?, .botRechecking(_, .pause)?, .botRemoving(_, .pause)?, .turningOnAgain?:
             job = nil
             withdrawPendingOff()
-            if let facts = port.snapshot()?.stored,
+            if let facts = port.snapshot()?.stored, Finder.supportsChat(facts.version) != true,
                ChannelRules.nothingLeft(telegram: facts.telegram, phones: facts.phonesPaired, phoneAppOn: facts.phoneSwitchSaved) == true {
                 return
             }

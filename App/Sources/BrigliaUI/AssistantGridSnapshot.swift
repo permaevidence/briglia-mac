@@ -1,19 +1,7 @@
 import Foundation
 import HostKit
 
-/// Scope is the installation's stable identifier. A replacement using the
-/// same profile ID must have a different generation, even after a restart.
-public struct AssistantTarget: Hashable, Sendable {
-    public let installationID: String
-    public let profileID: String
-    public let generation: String
-
-    public init(installationID: String, profileID: String, generation: String) {
-        self.installationID = installationID
-        self.profileID = profileID
-        self.generation = generation
-    }
-}
+public typealias AssistantTarget = HostKit.AssistantTarget
 
 public enum AssistantGridAction: Equatable, Sendable {
     case provider(AssistantTarget)

@@ -44,8 +44,8 @@ struct ChannelPageView: View {
             .padding(14)
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.sunken))
             .padding(.top, 16)
-            if turnOff { lastWay(l("It is the only way to talk to {name}, so {name} turns off when it is removed. Anything it is doing stops. Pair an iPhone or Telegram to turn it on again.",
-                                   "È l'unico modo per parlare con {name}, quindi {name} si spegne quando viene rimosso. Quello che sta facendo si interrompe. Abbina un iPhone o Telegram per riaccenderlo.")) }
+            if turnOff { lastWay(l("Removing this phone turns {name} off and stops its work. Update Briglia to chat here, or pair again.",
+                                   "Rimuovendo questo telefono, {name} si spegne e il lavoro si interrompe. Aggiorna Briglia per scrivere qui oppure ripeti l’abbinamento.")) }
             Spacer(minLength: 0)
             bar {
                 Button(l("Cancel", "Annulla")) { send(.back) }.buttonStyle(Pill(filled: false)).keyboardShortcut(.cancelAction)
@@ -63,12 +63,12 @@ struct ChannelPageView: View {
                 sentence(l("To remove it, {name} turns off for a moment and then starts again.",
                            "Per rimuoverlo, {name} si spegne per un momento e poi si riavvia."))
             case .turnOff:
-                lastWay(l("It is the only way to talk to {name}, so {name} turns off and stays off. Anything it is doing stops. Pair an iPhone or Telegram to turn it on again.",
-                          "È l'unico modo per parlare con {name}, quindi {name} si spegne e resta spento. Quello che sta facendo si interrompe. Abbina un iPhone o Telegram per riaccenderlo."))
+                lastWay(l("Removing this bot turns {name} off and stops its work. Update Briglia to chat here, or pair again.",
+                          "Rimuovendo questo bot, {name} si spegne e il lavoro si interrompe. Aggiorna Briglia per scrivere qui oppure ripeti l’abbinamento."))
             case .now:
                 if ChannelRules.lastAfterRemovingBot(page.list) != false {
-                    sentence(l("Pair an iPhone or Telegram before you turn {name} on again.",
-                               "Abbina un iPhone o Telegram prima di riaccendere {name}."))
+                    sentence(l("Update Briglia to chat here, or pair again.",
+                               "Aggiorna Briglia per scrivere qui oppure ripeti l’abbinamento."))
                 }
             }
             Spacer(minLength: 0)
@@ -96,9 +96,9 @@ struct ChannelPageView: View {
         case .noWayLeft(let phone):
             Spacer(minLength: 0)
             badge("exclamationmark.triangle", fill: Theme.warnBackground, tint: Theme.warn)
-            title(l("No way to talk to {name}", "Nessun modo per parlare con {name}")).padding(.top, 14)
-            sentence(l("“{p}” is removed, and another way was removed at the same moment, so {name} cannot be reached now. Turn {name} off, or pair an iPhone or Telegram.",
-                       "“{p}” è stato rimosso, e un altro modo è stato rimosso nello stesso momento, quindi ora {name} non è raggiungibile. Spegni {name}, oppure abbina un iPhone o Telegram.")
+            title(l("Pairings changed", "Abbinamenti modificati")).padding(.top, 14)
+            sentence(l("“{p}” was removed along with the last other pairing. Turn {name} off, update Briglia or pair again.",
+                       "“{p}” è stato rimosso insieme all’ultimo altro abbinamento. Spegni {name}, aggiorna Briglia oppure ripeti l’abbinamento.")
                         .replacingOccurrences(of: "{p}", with: phone))
             Spacer(minLength: 0)
             bar {
@@ -111,10 +111,10 @@ struct ChannelPageView: View {
             badge("exclamationmark.triangle", fill: Theme.warnBackground, tint: Theme.warn)
             title(l("{name} stays off", "{name} resta spento")).padding(.top, 14)
             sentence(removedHere
-                     ? l("The Telegram bot is removed, and nothing else is left to talk to {name} through: the iPhones changed meanwhile. Pair an iPhone or Telegram, then turn {name} on.",
-                         "Il bot Telegram è stato rimosso, e non resta nient'altro per parlare con {name}: gli iPhone sono cambiati nel frattempo. Abbina un iPhone o Telegram, poi accendi {name}.")
-                     : l("Nothing is left to talk to {name} through: the Telegram bot and the iPhones changed meanwhile. Pair an iPhone or Telegram, then turn {name} on.",
-                         "Non resta nulla per parlare con {name}: il bot Telegram e gli iPhone sono cambiati nel frattempo. Abbina un iPhone o Telegram, poi accendi {name}."))
+                     ? l("The bot was removed and the paired phones changed. Update Briglia or pair again.",
+                         "Il bot è stato rimosso e i telefoni abbinati sono cambiati. Aggiorna Briglia oppure ripeti l’abbinamento.")
+                     : l("The bot and the paired phones changed. Update Briglia or pair again.",
+                         "Il bot e i telefoni abbinati sono cambiati. Aggiorna Briglia oppure ripeti l’abbinamento."))
             Spacer(minLength: 0)
             bar {
                 Spacer()
@@ -297,14 +297,14 @@ struct ChannelPageView: View {
                                "Gli viene chiesto di cancellare la chat la prossima volta che è online. Briglia ci riprova per 30 giorni.")
                            : l("Its chat stays readable on that phone.", "La chat resta leggibile su quel telefono."))
             if turningOff {
-                sentence(l("{name} is turning off. Pair an iPhone or Telegram to turn it on again.",
-                           "{name} si sta spegnendo. Abbina un iPhone o Telegram per riaccenderlo."))
+                sentence(l("{name} is turning off. Update Briglia to chat here, or pair again.",
+                           "{name} si sta spegnendo. Aggiorna Briglia per scrivere qui oppure ripeti l’abbinamento."))
             }
         case .botRemoved(let startingAgain, let off):
             title(l("Telegram bot removed", "Bot Telegram rimosso")).padding(.top, 14)
             sentence(startingAgain ? l("{name} is starting again.", "{name} si sta riavviando.")
-                     : off ? l("{name} is off. Pair an iPhone or Telegram to turn it on again.",
-                               "{name} è spento. Abbina un iPhone o Telegram per riaccenderlo.")
+                     : off ? l("{name} is off. Update Briglia to chat here, or pair again.",
+                               "{name} è spento. Aggiorna Briglia per scrivere qui oppure ripeti l’abbinamento.")
                      : l("{name} no longer answers on Telegram.", "{name} non risponde più su Telegram."))
         }
     }
@@ -356,8 +356,8 @@ struct ChannelPageView: View {
             return l("The Telegram bot changed meanwhile, so nothing was removed. {name} is starting again.",
                      "Il bot Telegram è cambiato nel frattempo, quindi non è stato rimosso nulla. {name} si sta riavviando.")
         case "now_last_on_again":
-            return l("Nothing was removed: Telegram is now the only way to talk to {name}. {name} is starting again.",
-                     "Non è stato rimosso nulla: ora Telegram è l'unico modo per parlare con {name}. {name} si sta riavviando.")
+            return l("The phone pairings changed. The bot was kept and {name} is starting again.",
+                     "Gli abbinamenti dei telefoni sono cambiati. Il bot è stato mantenuto e {name} si sta riavviando.")
         case "did_not_stop_on_again":
             return l("{name} did not turn off in time, so the bot was not removed. {name} stays on.",
                      "{name} non si è spento in tempo, quindi il bot non è stato rimosso. {name} resta acceso.")

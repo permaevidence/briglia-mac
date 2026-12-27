@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
+import { readFileSync, readdirSync, lstatSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { sha256 } from "./config.mjs";
+
+export const appEntitlements = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>com.apple.security.device.audio-input</key><true/></dict></plist>
+`;
 
 export const hostPath = "Contents/MacOS/BrigliaHost";
 export const appPath = "Contents/MacOS/Briglia";
@@ -32,6 +37,18 @@ export function scratch(work) {
   finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
+// The rights a program is signed with. Without --xml codesign prints a list
+// for people, which plutil can't read.
+export function signedRights(tool, path) {
+  const xml = tool("codesign", "-d", "--entitlements", "-", "--xml", path);
+  if (!xml) return {};
+  return scratch(dir => {
+    const file = join(dir, "signed.plist");
+    writeFileSync(file, xml);
+    return JSON.parse(tool("plutil", "-convert", "json", "-o", "-", file));
+  });
+}
+
 // Only explicitly public diagnostics may reach the log. Never echo commands or argv.
 export function createRunner(spawn, log = console.log) {
   return function run(tool, ...args) {
@@ -49,6 +66,8 @@ export function createRunner(spawn, log = console.log) {
     }
     if (r.error || r.signal || r.status === null) throw new Error("could not run " + tool);
     if (r.status !== 0) throw new Refused(tool + " refused" + (credentialTool ? " " + args[0] : ""));
+    // Keep diagnostics (including the executable path) out of the signed plist.
+    if (tool === "codesign" && args.includes("--entitlements") && args[0] === "-d") return r.stdout.trim();
     // codesign and spctl report inspection results on stderr.
     return credentialTool ? r.stdout.trimEnd() : (r.stdout + "\n" + r.stderr).trim();
   };

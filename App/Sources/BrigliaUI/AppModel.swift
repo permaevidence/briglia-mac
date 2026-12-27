@@ -67,6 +67,8 @@ struct AppOutside {
     /// image before it has run).
     var cliCode: (() -> String?)?
     var background: (() -> BackgroundItem)?
+    /// Stands in for the slow answer of SMAppService's status in tests. Called off the main thread by the poll.
+    var backgroundStatus: (@Sendable () -> BackgroundItem)?
     /// Stands in for SMAppService's register() in tests.
     var register: (() -> Void)?
     /// Stands in for SMAppService's unregister(); calls back with whether macOS said yes.
@@ -166,7 +168,7 @@ struct AppOutside {
         if o.send == nil { o.send = { _, reply in reply(nil) } }
         if o.cli == nil { o.cli = { _, _, then in then(nil) } }
         if o.cliCode == nil { o.cliCode = { "the tests' CLI" } }
-        if o.background == nil { o.background = { .unknown } }
+        if o.background == nil, o.backgroundStatus == nil { o.background = { .unknown } }
         if o.register == nil { o.register = {} }
         if o.unregister == nil { o.unregister = { done in done(false) } }
         if o.leaveChecks == nil { o.leaveChecks = LeaveChecks(labelLoaded: { nil }, starterRunning: { nil }, brigliaRunning: { nil }) }
@@ -558,6 +560,7 @@ public final class AppModel: ObservableObject {
         didSet { localEntry?.revalidate() }
     }
     private var supersededShown: String?
+    private var appOnlyPress: (offer: String, generation: Int, intent: String)?
     private var updateReplyPass: (starter: String, pass: Int)?
     // Admission ids are chosen by the starter. Until an active id appears,
     // distinguish a new settlement from one already visible at the click.
@@ -679,6 +682,16 @@ public final class AppModel: ObservableObject {
             open("main")
             activate()
         }
+        if live {
+            chat.openWindow = presentUpdateWindow
+            if chat.notifications == nil { chat.notifications = MacChatNotifications() }
+            chat.checkVoice = { [weak self] reply in
+                self?.readProviders(pin: nil) { result in
+                    guard case .status(let status, _) = result else { return reply(nil) }
+                    reply(status.mediaVia == "openai" || status.mediaVia == "openrouter")
+                }
+            }
+        }
         if updatingStep != nil || arguments.contains(Self.showAfterUpdate) { presentUpdateWindow?() }
     }
 
@@ -691,6 +704,7 @@ public final class AppModel: ObservableObject {
     @Published private var switchingUpdate = false {
         didSet { localEntry?.revalidate() }
     }
+    private var switchWaitsForIdle = false
     private var switchInFlight = false
     private var nextSwitchPass = Date.distantPast
     private var switchBackground: BackgroundItem?
@@ -858,6 +872,7 @@ public final class AppModel: ObservableObject {
         self.init(outside: AppOutside(), live: true)
         #if !TESTER
         if Bundle.main.bundleIdentifier == Flavor.bundleID, !CommandLine.arguments.contains("--screenshots") {
+            watchesChat = true
             windowRead = { $0.readDisplay(computer: $1) }
             localEntry = AssistantLocalEntry(model: self, creation: AssistantLocalCreation())
         }
@@ -940,6 +955,13 @@ public final class AppModel: ObservableObject {
         input.openInTerminal = openInTerminal
         input.turning = turning
         var result = WindowModel.face(input, lang: lang)
+        if switchingUpdate, !showsLeave, result.row == "1", let progress = result.update {
+            result.title = progress.line
+            result.update = nil
+            result.line = switchWaitsForIdle ? l.waitingForAssistants : ""
+            result.press = .none
+            result.buttonLabel = ""
+        }
         // The message above the assistants stays meanwhile, so that they don't move.
         if turning != nil, result.banner == nil, let s = input.snapshot { result.banner = WindowModel.banners(s, input, l, terminal: false) }
         if let notice = retryNotice, notice.target == CompanionTarget(shownSnapshot), !showsLeave {
@@ -1135,6 +1157,9 @@ public final class AppModel: ObservableObject {
             return active.steps.contains { $0.kind == .app && $0.state == .wanted && $0.stepGen == step.stepGen }
         } ?? false
         let unknown = selection.route.asksEngine && (updates?.generation == nil || updates?.activeUnreadable == true)
+        let engineAdded = appOnlyPress.map {
+            $0.offer == selection.offerID && $0.generation == selection.generation && $0.intent == intent?.id && engineBehind
+        } ?? false
         let current = selection.route == .unified && updates?.explicitlyIdle == true &&
             (updates?.cli?.latest == nil || snapshot?.owner?.sequence != nil) &&
             snapshot?.settledUpdate != nil && updateAnswer == nil && updateUpToDate
@@ -1144,12 +1169,14 @@ public final class AppModel: ObservableObject {
                              answer: updateAnswer, saved: snapshot?.engineSubmissionID != nil,
                              installing: installing, appStep: updatingStep != nil || dispatched,
                              busy: cancellingUpdate || updateChecking || installing || stepInFlight || reopening || showsLeave,
-                             damaged: updateDamaged, checkFailed: updateCheckFailed || settingsUpdate?.kind == .couldNotCheck,
+                             damaged: updateDamaged,
+                             checkFailed: updateCheckFailed && !engineNotCheckedYet || settingsUpdate?.kind == .couldNotCheck,
                              checkNowFailed: checkNowFailed,
                              checksCurrent: current,
                              now: Int(now().timeIntervalSince1970),
                              changedAlreadyShown: supersededShown != nil && supersededShown == intent?.id,
-                             waitsForAll: snapshot?.othersMayWork == true)
+                             waitsForAll: snapshot?.othersMayWork == true,
+                             switching: switchingUpdate, engineAdded: engineAdded)
     }
 
     // The request can return a newer intent alongside the last published
@@ -1227,6 +1254,16 @@ public final class AppModel: ObservableObject {
               cli.checkedAt != nil, cli.eligible != nil, cli.latestUnreadable != true,
               cli.eligible != true || cli.latest != nil else { return true }
         return false
+    }
+
+    /// A new engine has no check of its own in its first minutes. That is
+    /// not a failure, but it does not make Briglia up to date either.
+    private var engineNotCheckedYet: Bool {
+        if case .result? = updateUnsaved { return false }
+        guard !updateNoTicket, updateRoute.asksEngine, !engineCheckUnreadable, !explicitAppCheckFailed,
+              failedEngineCheck?.matches(snapshot) != true, snapshot?.engineCheckUnreadable != true,
+              snapshot?.failedEngineCheck == nil, let cli = snapshot?.updates?.cli else { return false }
+        return cli.check == OwnerUpdates.Check.none && cli.checkedAt == nil && cli.latest == nil && cli.latestUnreadable != true
     }
 
     private var updateUpToDate: Bool {
@@ -1329,7 +1366,7 @@ public final class AppModel: ObservableObject {
     private func updateShown() {
         let offered = updateOffered()
         if settings.update != settingsUpdate || settings.updateChecking != updateChecking || settings.updateInstalling != installing
-            || settings.updateCouldNotCheck != updateCheckFailed || settings.updateOffered != offered?.version
+            || settings.updateCouldNotCheck != (updateCheckFailed && !engineNotCheckedYet) || settings.updateOffered != offered?.version
             || settings.updateDigest != offered?.digest || settings.updateReopening != reopening
             || settings.updateEngineOnly != engineOnlyAction || settings.updateUpToDate != updateUpToDate
             || settings.unified?.busy != unifiedUpdate.busy || settings.unified?.row(l) != unifiedUpdate.row(l) {
@@ -1475,6 +1512,7 @@ public final class AppModel: ObservableObject {
         }
         updateAnswer = nil
         updateReplyPass = nil
+        appOnlyPress = nil
         updateOperation = shown.route.asksEngine ? UpdateOperation(snapshot) : nil
         updateFailure = nil
         let confirmLocal = shown.route.isLocal && background == .enabled
@@ -1499,7 +1537,10 @@ public final class AppModel: ObservableObject {
                 }
                 // An admission was applied synchronously with its reply.
                 // A poll may already have superseded it before this task resumes.
-                if let answer, case .accepted = answer {
+                if let answer, case .accepted(let intent) = answer {
+                    if !shown.engineVersionKnown, let offer = shown.offerID, let generation = shown.generation {
+                        self.appOnlyPress = (offer, generation, intent.id)
+                    }
                     self.updateOperation = nil
                     self.updateInstalling = false
                     self.refreshSettings()
@@ -1794,14 +1835,19 @@ public final class AppModel: ObservableObject {
     /// Recovery first, then one look for the authenticated starter. A pending hand-over, a disabled item or a
     /// missed reply is revisited by the ordinary window poll. Off and all other controls stay responsive.
     private func switchPass() async {
-        let starter = UpdateStarter(
+        var starter = UpdateStarter(
             enabled: { [weak self] in await self?.starterEnabled() ?? false },
             request: updateRequest,
             launches: outside.starterLaunches ?? { UpdateStarter.Launches.read(using: .system) },
             restore: { [weak self] in await self?.restoreStarter() ?? false })
+        if live {
+            let environment = cliEnvironment()
+            starter.roster = { AssistantDisplayCapture.switchRoster($0, environment: environment) }
+        }
         let result = await desk.windowPass(starter)
         switchInFlight = false
-        switchingUpdate = result == .waiting
+        switchWaitsForIdle = result == .waitingForIdle
+        switchingUpdate = result == .waiting || switchWaitsForIdle
         switchBackground = background
         nextSwitchPass = now().addingTimeInterval(5)
         switch result {
@@ -1817,7 +1863,7 @@ public final class AppModel: ObservableObject {
             // Even a build rolled back on its first opening has run here. Keep its release floor.
             if !updateNoted { notedRunning(await desk.noteRunning()) }
             openInstalledApp(.restored)
-        case .done, .waiting: break
+        case .done, .waiting, .waitingForIdle: break
         }
         updateShown()
     }
@@ -1911,15 +1957,47 @@ public final class AppModel: ObservableObject {
 
     public func refreshBackground() {
         if let made = outside.background { background = made(); return }
-        reached.insert("launchd")
-        switch agent.status {
-        case .enabled: background = .enabled
-        case .requiresApproval: background = .requiresApproval
-        case .notRegistered: background = .notRegistered
-        case .notFound: background = .notFound
-        @unknown default: background = .unknown
+        backgroundReads += 1
+        background = readBackground()()
+    }
+
+    /// macOS answers through another process, and that can take a tenth of a second. The poll asks every second,
+    /// so it never waits for the answer: the conversation would stop under the fingers each time.
+    func pollBackground() {
+        guard outside.background == nil else { return refreshBackground() }
+        revalidateAssistantGrid()
+        guard !backgroundLooking else { return }
+        backgroundLooking = true
+        let reads = backgroundReads, read = readBackground()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let found = read()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.backgroundLooking = false
+                    // A direct read since then is the newer one.
+                    guard reads == self.backgroundReads, found != self.background else { return }
+                    self.background = found
+                }
+            }
         }
     }
+
+    private func readBackground() -> @Sendable () -> BackgroundItem {
+        if let made = outside.backgroundStatus { return made }
+        reached.insert("launchd")
+        return {
+            switch SMAppService.agent(plistName: Flavor.agentPlistName).status {
+            case .enabled: .enabled
+            case .requiresApproval: .requiresApproval
+            case .notRegistered: .notRegistered
+            case .notFound: .notFound
+            @unknown default: .unknown
+            }
+        }
+    }
+    private var backgroundLooking = false
+    private var backgroundReads = 0
 
     /// Registering the background item starts nothing and takes nothing over: the starter
     /// has no stored intent, so it only answers (plan §21.2 rule 3).
@@ -1977,7 +2055,7 @@ public final class AppModel: ObservableObject {
             if let retryPlacementAt, now() >= retryPlacementAt { place(.inspect) }
             return
         }
-        refreshBackground()
+        pollBackground()
         // Others' checks are read as they land; the window checks once a day itself (Beta B design §8.5).
         if updatesStarted { pollUpdates() }
         // The pairing window's own deadlines and the ledger's withdrawals do not wait for anything below.
@@ -2194,6 +2272,22 @@ public final class AppModel: ObservableObject {
     // MARK: the main window
 
     private(set) var localEntry: AssistantLocalEntry?
+    private(set) lazy var chat = ChatModel(defaults: live ? .standard : nil,
+        outbox: live ? ChatOutbox(root: supportFolder.appendingPathComponent("Chat", isDirectory: true)) : nil)
+    private var watchesChat = false
+    #if DEBUG
+    private var testEndpoints: [String: ChatEndpoint]? = [:]
+    /// Nil: a real Briglia in a home made for the test, found as the app finds it.
+    func followChatForTesting(_ endpoints: [String: ChatEndpoint]?) {
+        guard !live else { return }
+        watchesChat = true
+        testEndpoints = endpoints
+        refreshChat()
+    }
+    #endif
+    private var soloIdentity: (AssistantCreationHost.Primary, String)?
+    private var readingSolo: Task<Void, Never>?
+    private var nextSoloRead = 0.0
     private var localPowerRequests = 0
     private var localActionPass: (starter: String, pass: Int)?
 
@@ -2519,6 +2613,7 @@ public final class AppModel: ObservableObject {
         }
         closedGrid = nil
         gridInput = input
+        refreshChat()
     }
 
     /// The list and the status don't fit together just now, and one of them is read again. The tiles keep their words then,
@@ -2684,7 +2779,7 @@ public final class AppModel: ObservableObject {
     private var gridDestination: GridDestination?
 
     private var showsGrid: Bool {
-        mainWindowVisible && !gridQuitting && !placing && !needsSetup && !showsLeave && background == .enabled
+        (mainWindowVisible || watchesChat) && !gridQuitting && !placing && !needsSetup && !showsLeave && background == .enabled
     }
 
     // Eligibility only. The updater's optional installation ID and the
@@ -2710,6 +2805,7 @@ public final class AppModel: ObservableObject {
             windowPublication?.revoke()
         }
         gridPublication?.revalidate()
+        refreshChat()
     }
 
     // Runner observations can invalidate a display, never populate it.
@@ -2882,7 +2978,8 @@ public final class AppModel: ObservableObject {
     /// The next poll serves both access checks. Display can already have an eligible observation.
     public func mainWindow(visible: Bool) {
         if !visible {
-            if windowRead != nil, let publication = windowPublication, publication.current, let gridInput {
+            if watchesChat { chat.endRecording(); chat.clearNotes() }
+            if !watchesChat, windowRead != nil, let publication = windowPublication, publication.current, let gridInput {
                 closedGrid = (publication.adoption, gridInput.snapshot, false)
                 unevenSince = nil
             }
@@ -3027,6 +3124,9 @@ public final class AppModel: ObservableObject {
 
     private func present(view: String, detail: String?, kind: String, instance: String?, anyway: String? = nil) {
         guard !needsSetup || showsLeave else { return } // setup's own screens say it (a leave's are the main window's)
+        if kind == "stop", ["busy_ask", "could_not_save", "no_answer", "supervised"].contains(view) {
+            chat.turningOff(false)
+        }
         switch (view, detail) {
         case ("needs", "channel"?): question = Questions.noChannel(l)
         case ("needs", "not_known"?): question = Questions.notKnown(l)
@@ -3060,6 +3160,9 @@ public final class AppModel: ObservableObject {
     /// arrives with the snapshot (its outcome); one that never became an operation is presented here.
     private func ask(_ r: HostRequest, kind: String, instance: String?, anyway: String? = nil, done: (() -> Void)? = nil) {
         request(r) { [weak self] reply in
+            if kind == "stop", reply?.code == "refused" || reply?.code == "error" {
+                self?.chat.turningOff(false)
+            }
             done?()
             guard let self, self.question == nil else { return }
             // No reply at all (the starter is not there, or the message was lost): that is said too.
@@ -3217,6 +3320,7 @@ public final class AppModel: ObservableObject {
     /// Every Stop request goes through here, so that a leave knows its Off is on its way.
     private func sendStop(_ r: HostRequest, instance: String?, anyway: String? = nil) {
         if leave?.phase == .stopping { leaveStopInFlight = true }
+        chat.turningOff(true)
         ask(r, kind: "stop", instance: instance, anyway: anyway) { [weak self] in self?.leaveStopInFlight = false }
     }
 
@@ -3390,6 +3494,7 @@ public final class AppModel: ObservableObject {
     /// the app goes (each answer awaited, bounded), each pairing start's cancel goes once more, and a copied code is
     /// taken off the pasteboard if it is still there.
     func prepareToQuit() {
+        if watchesChat { chat.flush() }
         gridQuitting = true
         revalidateAssistantGrid()
         retryRegistrationSave()
@@ -4078,7 +4183,7 @@ public final class AppModel: ObservableObject {
         settings.updateChecking = updateChecking
         settings.updateInstalling = installing
         settings.updateReopening = reopening
-        settings.updateCouldNotCheck = updateCheckFailed
+        settings.updateCouldNotCheck = updateCheckFailed && !engineNotCheckedYet
         settings.updateUpToDate = updateUpToDate
         settings.updateEngineOnly = engineOnlyAction
         let offered = updateOffered()
@@ -4954,7 +5059,8 @@ public final class AppModel: ObservableObject {
             // The last screen says what is, now: a move that was asked for is "moving" until it is done.
             d.state = doneState()
             d.keepAwake = setupKeepAwake                        // nil when it is not known: the screen then says nothing about sleep
-            d.noChannel = knownWithoutChannel()                 // a channel connected meanwhile turns it into a plain "Done"
+            d.chat = snapshot?.hasChat == true
+            d.noChannel = knownWithoutChannel()
             setup = .done(d)
         default:
             break
@@ -5159,13 +5265,14 @@ public final class AppModel: ObservableObject {
 
     private func finishScreen() {
         guard readyToFinishSetup(resume: { $0.finishScreen() }) else { return }
-        setup = .done(.init(state: doneState(), keepAwake: setupKeepAwake, laptop: laptop, noChannel: knownWithoutChannel()))
+        setup = .done(.init(state: doneState(), keepAwake: setupKeepAwake, laptop: laptop, noChannel: knownWithoutChannel(), chat: snapshot?.hasChat == true))
     }
 
     /// It is known that the adopted install has no working channel (design §7.1 check `channel`, §20.6): no Telegram,
     /// and no paired phone with the saved switch on. The facts are the running Briglia's, else the stored ones, as
     /// the window's banner reads them. Not known is not "none": then this is false.
     func knownWithoutChannel() -> Bool {
+        if snapshot?.hasChat == true { return false }
         let owner = snapshot?.owner
         let telegram: Bool? = owner != nil ? owner?.telegram : snapshot?.stored?.telegram
         let phones: Int? = owner != nil ? owner?.phonesPaired : snapshot?.stored?.phonesPaired
@@ -5369,7 +5476,7 @@ public final class AppModel: ObservableObject {
             }
         case (.notNow, .move):
             finishScreen()
-        case (.finish, .done), (.openFullSettings, .done), (.pair, .done):
+        case (.finish, .done), (.openFullSettings, .done), (.pair, .done), (.turnOn, .done):
             completeSetup(event)
         default:
             break
@@ -5390,6 +5497,10 @@ public final class AppModel: ObservableObject {
         updateSetupAssertion()
         if action == .openFullSettings { openFullSettings() }
         if action == .pair { pairingWanted = true }
+        // Only what the page said. When something else runs by now, the window offers what is possible.
+        if action == .turnOn, doneState() == "off", face.press == .start {
+            withConsent(kind: "start") { [weak self] in self?.start() }
+        }
     }
 
     /// The permissions decision is stored by the starter, for an adopted install; the next step follows only then.
@@ -5503,5 +5614,126 @@ public enum KeepAwake {
             if assertions.contains(where: { ($0[kIOPMAssertionTypeKey] as? String) == (kIOPMAssertPreventUserIdleSystemSleep as String) }) { return true }
         }
         return false
+    }
+}
+
+extension AppModel {
+    private func chatEndpoint(_ s: Snapshot, target: AssistantTarget, index: Int, now: Double) -> ChatEndpoint? {
+        #if DEBUG
+        if !live, let testEndpoints { return testEndpoints[target.generation] }
+        #endif
+        return ChatEndpoint(s, target: target, index: index, now: now)
+    }
+
+    var chatStartFailed: Bool {
+        guard let s = checkedSnapshot, s.owner == nil else { return false }
+        return (s.view == "needs_attention" && ["not_ready", "crash_loop"].contains(s.viewDetail ?? "")) ||
+            (s.view == "needs_repair" && s.viewDetail != "reexec")
+    }
+
+    func retryChatDisplay() {
+        nextSoloRead = 0
+        refreshChat()
+        refreshWindowDisplay(.focus)
+    }
+
+    /// Follow the very same display publication even with the window shut.
+    /// The starter can invalidate an identity before its replacement is read.
+    private func refreshChat() {
+        guard watchesChat else { return }
+        guard !gridQuitting, !placing, !needsSetup, !showsLeave, snapshot?.adoptionAbsent != true else {
+            soloIdentity = nil
+            chat.awaitingIdentity(false)
+            chat.update([])
+            return
+        }
+        guard let s = checkedSnapshot, s.recordsReadable, s.observed == true,
+              let adoption = s.adoption else { chat.update(nil); return }
+        let runner = s.owner?.runner ?? s.stored?.runner
+        let generation = runner?.mainGeneration
+        let now = companionClock
+        chat.invalidate(root: adoption.dataRoot, generation: generation, gone: isGone)
+        let current = face
+        let off = current.press == .start || powerShown(s) == .off
+        if needsNewerBriglia {
+            soloIdentity = nil
+            chat.awaitingIdentity(false)
+            chat.update([])
+            return
+        }
+        chat.awaitingIdentity(!off && s.owner != nil)
+        chat.runningAgain { target in
+            if target.profileID == "default" { return s.owner != nil }
+            return s.extras?.rows.contains {
+                $0.profile == target.profileID && $0.generation == target.generation &&
+                    ($0.state == "running" || $0.state == "elsewhere")
+            } == true
+        }
+        if let grid = assistantGridInput?.snapshot, generation == nil || grid.rows.first?.id.generation == generation,
+           !grid.rows.contains(where: { isGone($0.id) }) {
+            soloIdentity = nil
+            let members = grid.rows.enumerated().map { index, row -> ChatModel.Member in
+                let state = row.state.current(at: now)
+                let endpoint = chatEndpoint(s, target: row.id, index: index, now: now)
+                let level: ChatScreen.Assistant.State
+                if state == .terminal { level = .unavailable }
+                else if state == .starting, endpoint == nil { level = .starting }
+                else if off || state.displaysOff { level = .off }
+                else if state.didNotStart { level = .failed }
+                else if state.observation.working { level = .working }
+                else if state.ready || endpoint != nil { level = .ready }
+                else { level = .unavailable }
+                return .init(assistant: .init(id: row.id, name: row.name, character: row.character, state: level),
+                             ai: row.provider, endpoint: endpoint)
+            }
+            chat.update(members)
+            return
+        }
+        if off {
+            soloIdentity = nil
+            chat.off()
+            return
+        }
+        guard runner?.hasExtras == false else { chat.update(nil); return }
+        let first: String
+        if let generation {
+            first = generation
+        } else {
+            // Before the first addition there is no registry. The very
+            // same directory as the solo settings sheet has its identity.
+            var real = live
+            #if DEBUG
+            real = live || testEndpoints == nil
+            #endif
+            guard real, let primary = AssistantCreationHost.Primary(s, now: now) else { chat.update(nil); return }
+            guard let known = soloIdentity, known.0 == primary else {
+                chat.update(nil)
+                if readingSolo == nil, now >= nextSoloRead {
+                    readingSolo = Task { [weak self] in
+                        let id = await Task.detached(priority: .userInitiated) { () -> String? in
+                            guard let host = AssistantCreationHost(primary),
+                                  let roster = host.prepareDeletion(active: { true }), roster.members.count == 1
+                            else { return nil }
+                            return roster.members[0]["generation"]
+                        }.value
+                        guard let self else { return }
+                        self.readingSolo = nil
+                        guard let latest = self.checkedSnapshot, primary.stands(in: latest) else { return }
+                        guard let id else { self.nextSoloRead = self.companionClock + 5; return }
+                        self.soloIdentity = (primary, id)
+                        self.refreshChat()
+                    }
+                }
+                return
+            }
+            first = known.1
+        }
+        let target = AssistantTarget(installationID: first, profileID: "default", generation: first)
+        let endpoint = chatEndpoint(s, target: target, index: 0, now: now)
+        let state: ChatScreen.Assistant.State = endpoint == nil ? .unavailable :
+            (s.owner?.taskActive == true ? .working : .ready)
+        // The stored answer can be from before another assistant was added.
+        chat.update([.init(assistant: .init(id: target, name: current.name, character: current.character, state: state),
+                           ai: current.provider, endpoint: endpoint)], confirmed: s.owner?.runner?.hasExtras == false)
     }
 }

@@ -8,10 +8,7 @@ public struct MainWindowView: View {
     var lang: Lang
     var question: Question?
     var model: AppModel?
-    private let creation: AssistantCreationPanel?
-    private let deletion: AssistantLocalDeletion?
-    private let localPicker: AssistantLocalPicker?
-    private let localRequest: AssistantPickerSession.Request?
+    private let sheets: WindowSheets
     let assistants: AssistantGridInput?
     var breeSide = BreeTile.defaultSide
     var previewFrame: CGImage?
@@ -24,10 +21,7 @@ public struct MainWindowView: View {
                 assistants: AssistantGridInput? = nil, perform: @escaping (Action) -> Void = { _ in },
                 answer: @escaping (Action?) -> Void = { _ in }, openSettings: @escaping () -> Void = {}) {
         self.model = model
-        self.creation = model?.localEntry?.panel
-        self.deletion = model?.localEntry?.deletion
-        self.localPicker = model?.localEntry?.picker
-        self.localRequest = localPicker?.panel?.request
+        sheets = WindowSheets(model: model, lang: lang, grid: assistants)
         self.assistants = assistants
         self.face = face; self.lang = lang; self.question = question; self.perform = perform; self.answer = answer; self.openSettings = openSettings
     }
@@ -167,48 +161,17 @@ public struct MainWindowView: View {
                                  noticed: { notices = $0 })
     }
 
-    var localPickerPresented: Binding<Bool> {
-        let entry = model?.localEntry
-        return Binding(get: { [weak entry, weak localPicker, localRequest] in
-            localRequest != nil && entry?.picker === localPicker && localPicker?.panel?.request === localRequest
-        }, set: { [weak entry, weak localPicker, localRequest] presented in
-            guard !presented, let localPicker, entry?.picker === localPicker,
-                  localPicker.panel?.request === localRequest else { return }
-            localPicker.close()
-        })
-    }
-
-    var deletionPresented: Binding<Bool> {
-        let entry = model?.localEntry
-        return Binding(get: { [weak entry, weak deletion] in
-            deletion != nil && entry?.deletion === deletion
-        }, set: { [weak entry, weak deletion] presented in
-            if !presented, let deletion, entry?.deletion === deletion { deletion.close() }
-        })
-    }
-
-    /// What the list says about the assistant of this name.
-    func listed(_ name: String) -> AssistantGridSnapshot.State? {
-        grid?.snapshot.rows.first { $0.name == name }?.state.current(at: Driver.monotonicSeconds())
-    }
-
-    var creationPresented: Binding<Bool> {
-        let entry = model?.localEntry
-        let panel = creation
-        return Binding(get: { [weak entry, weak panel] in
-            panel != nil && entry?.panel === panel
-        }, set: { [weak entry, weak panel] presented in
-            if !presented, let panel, entry?.panel === panel { panel.close() }
-        })
-    }
+    var localPickerPresented: Binding<Bool> { sheets.localPickerPresented }
+    var creationPresented: Binding<Bool> { sheets.creationPresented }
+    var deletionPresented: Binding<Bool> { sheets.deletionPresented }
+    func listed(_ name: String) -> AssistantGridSnapshot.State? { sheets.listed(name) }
 
     public var body: some View {
-        let session = model?.routeSession?.id
         // Keep one sheet presenter mounted across the first solo-to-grid change.
         ZStack {
             if let tiles {
-                tiles.disabled(question != nil || localPicker != nil)
-                    .accessibilityHidden(question != nil || localPicker != nil)
+                tiles.disabled(question != nil || sheets.localPicker != nil)
+                    .accessibilityHidden(question != nil || sheets.localPicker != nil)
             } else {
                 MainWindowFit { contents }
                     .disabled(face.hasExtras && question != nil)
@@ -217,7 +180,6 @@ public struct MainWindowView: View {
         }
         .background(Theme.paper)
         .background {
-            if let entry = model?.localEntry { LocalCreationWindow(entry: entry).allowsHitTesting(false) }
             if model?.live == true { GridWindowSize(grid: grid?.snapshot, notices: notices).allowsHitTesting(false) }
         }
         .overlay {
@@ -236,29 +198,7 @@ public struct MainWindowView: View {
                 }
             }
         }
-        .sheet(isPresented: Binding(get: { session != nil }, set: { presented in
-            if !presented, let model, model.routeSession?.id == session { model.routeSession = nil }
-        })) {
-            if let model { RouteSheet(model: model) }
-        }
-        // A form that waits for the old page to be gone opens then.
-        .sheet(isPresented: creationPresented, onDismiss: { model?.localEntry?.windowChanged() }) {
-            if let creation {
-                AssistantCreationSheet(panel: creation, lang: lang, state: listed(creation.draft.trimmed),
-                                       again: { model?.localEntry?.again(creation) })
-            }
-        }
-        .sheet(isPresented: deletionPresented) {
-            if let deletion {
-                AssistantLocalDeletionSheet(panel: deletion, lang: lang)
-                    .id(ObjectIdentifier(deletion))
-            }
-        }
-        .sheet(isPresented: localPickerPresented) {
-            if let localPicker {
-                AssistantLocalPicker.Sheet(owner: localPicker).id(ObjectIdentifier(localPicker))
-            }
-        }
+        .modifier(sheets)
     }
 
     private func row(_ title: String, _ value: String, action: @escaping () -> Void) -> some View {
@@ -400,16 +340,16 @@ public enum Questions {
     /// A first press of On on an adopted install whose checks are satisfied (plan §21.2.3).
     public static func firstStart(_ l: L) -> Question {
         Question(title: l("Turn Briglia on in the background?", "Accendere Briglia in background?"),
-                 text: l("This app keeps it running in the background and starts it when you log in. You talk to it from your iPhone or Telegram.",
-                         "Questa app lo tiene in funzione in background e lo avvia quando accedi. Gli parli dal tuo iPhone o da Telegram."),
+                 text: l("This app keeps it running in the background and starts it when you log in.",
+                         "Questa app lo tiene in funzione in background e lo avvia quando accedi."),
                  confirm: l("Turn on", "Accendi"), cancel: l("Cancel", "Annulla"), action: .start)
     }
 
     public static func noChannel(_ l: L) -> Question {
-        Question(title: l("No way to talk to Briglia yet", "Ancora nessun modo per parlare con Briglia"),
-                 text: l("Briglia has no phone or Telegram to talk through, and in the background there is no Terminal window to talk in.",
-                         "Briglia non ha un telefono né Telegram con cui parlare, e in background non c'è una finestra del Terminale in cui farlo."),
-                 detail: l("Pair your iPhone or Telegram first.", "Prima abbina il tuo iPhone o Telegram."),
+        Question(title: l("Chat on this Mac", "Chat su questo Mac"),
+                 text: l("Update Briglia to chat here.",
+                         "Aggiorna Briglia per scrivere qui."),
+                 detail: l("You can also pair your iPhone or Telegram.", "Puoi anche abbinare il tuo iPhone o Telegram."),
                  confirm: l("Pair…", "Abbina…"), cancel: l("Cancel", "Annulla"), action: .pair)
     }
 
@@ -472,8 +412,8 @@ public enum Questions {
         Question(title: l("Run {name} in the background?", "Eseguire {name} in background?"),
                  text: l("Right now it runs in a Terminal window and stops when that window closes. This app can keep it running in the background and start it when you log in.",
                          "Ora è in esecuzione in una finestra del Terminale e si ferma quando la chiudi. Questa app può tenerlo in funzione in background e avviarlo quando accedi."),
-                 detail: l("{name} restarts once. Your conversation is kept. From then on you talk to it from your iPhone or Telegram, not in that window. It keeps the tool folders it used in Terminal; other settings your Terminal adds are not carried over.",
-                           "{name} si riavvia una volta. La conversazione resta. Da quel momento gli parli dal tuo iPhone o da Telegram, non in quella finestra. Mantiene le cartelle degli strumenti che usava nel Terminale; le altre impostazioni aggiunte dal Terminale non vengono trasferite."),
+                 detail: l("{name} restarts once. Your conversation is kept. It keeps the tool folders it used in Terminal; other settings your Terminal adds are not carried over.",
+                           "{name} si riavvia una volta. La conversazione resta. Mantiene le cartelle degli strumenti che usava nel Terminale; le altre impostazioni aggiunte dal Terminale non vengono trasferite."),
                  confirm: l("Run in the background", "Esegui in background"), cancel: l("Not now", "Non ora"), action: .move(instance: instance))
     }
 

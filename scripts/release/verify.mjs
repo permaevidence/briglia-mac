@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { join, resolve } from "node:path";
 import { chmodSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync, readdirSync, readlinkSync, symlinkSync } from "node:fs";
 import { expectedFiles, bundle, starter, requirement, sha256, staging } from "./config.mjs";
-import { run, inventory, appPath, hostPath, scratch, cdhash, Refused } from "./bundle.mjs";
+import { run, inventory, appPath, hostPath, scratch, cdhash, signedRights, Refused } from "./bundle.mjs";
 
 // A failed invocation (missing tool, crash, missing input) isn't evidence
 // that the verifier rejected a forgery.
@@ -54,6 +54,8 @@ export function verifyApp(app, record, tool = run, { dmg = false } = {}) {
       // An unreadable executable alone can't detect a dropped requirement
       // or a skipped comparison. Also forge the claims on valid code.
       const signed = join(app, file);
+      assert.deepEqual(signedRights(tool, signed), id === bundle ? { "com.apple.security.device.audio-input": true } : {},
+        "Unexpected entitlements for " + id);
       pair("identity claim", id, id + ".other", claimed =>
         tool("codesign", "--verify", "--strict", "-R=" + requirement(claimed), signed));
       pair("CDHash claim", hash, hash.replace(/^./, c => c === "0" ? "1" : "0"),

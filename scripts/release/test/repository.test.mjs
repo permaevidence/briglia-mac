@@ -228,7 +228,10 @@ test("testAssemblyIsTheBytesTheLocalSigningSigns", () => {
   assert(!/\b(codesign|security|notarytool)\b/.test(assembly));
   assert.equal(local.match(/assemble_app\.sh/g).length, 1);
   assert.match(local, /assemble_app\.sh" "\$FLAVOR" "\$OUT"\nAPP="\$OUT\/\$NAME\.app"\n\nsecurity unlock-keychain/);
-  assert.match(local, /sign -i \$LABEL "\$APP\/Contents\/MacOS\/BrigliaHost"\nsign -i \$BUNDLE_ID "\$APP"/);
+  // The microphone belongs to the app alone, and nothing else may be added to either program.
+  assert.deepEqual(local.match(/^sign -i .*$/gm), [
+    'sign -i $LABEL "$APP/Contents/MacOS/BrigliaHost"', 'sign -i $BUNDLE_ID --entitlements "$RIGHTS/app.plist" "$APP"']);
+  assert.deepEqual(local.match(/Add :\S+ \S+ \S+(?=")/g), ["Add :com.apple.security.device.audio-input bool true"]);
   assert(!/swift build|\bcp |strip -/.test(local));
   const ci = read("./build.sh");
   assert(ci.includes("scripts/assemble_app.sh release") && !ci.includes("build_app.sh"));
@@ -408,6 +411,36 @@ test("promotion rejects receiver contract path variants and symlinks even with t
     await assert.rejects(verifyContract({ path }), /off-list/);
   }
   await assert.rejects(verifyContract({ mode: "120000" }), /off-list/);
+});
+
+const chatPath = "App/Tests/HostKitTests/Resources/app-chat-contract.jsonl";
+const chatBlob = "bc334f45011ccb69c30fbc8bc18f6ec00149f73b";
+
+function verifyChat({ path = chatPath, mode = "100644", id = chatBlob } = {}) {
+  const bytes = readFileSync(new URL("../../../" + chatPath, import.meta.url));
+  const original = history();
+  const git = (cmd, option, object, tip) => {
+    if (cmd === "cat-file" && option === "blob" && object === chatBlob) return bytes.toString();
+    const result = original(cmd, option, object, tip);
+    return cmd === "ls-tree" ? result + mode + " blob " + id + "\t" + path + "\0" : result;
+  };
+  return guard({ ...candidate, git, api: { call: () => promotion } });
+}
+
+test("promotion accepts exactly the shared chat examples of the checkout", async () => {
+  const bytes = readFileSync(new URL("../../../" + chatPath, import.meta.url));
+  assert.equal(createHash("sha1").update("blob " + bytes.length + "\0").update(bytes).digest("hex"), chatBlob);
+  assert.deepEqual(await verifyChat(), plan(sha, tag));
+  // Neither other bytes nor the bytes of the other example file.
+  for (const id of ["f".repeat(40), "e".repeat(40), contractBlob]) {
+    await assert.rejects(verifyChat({ id }), /unexpected receiver contract blob/);
+  }
+  for (const path of [chatPath.replace("app-chat", "other"), chatPath + ".bak", chatPath.replace(".jsonl", ".json"),
+    chatPath.replace("Resources/", "Resources/sub/"), "App/Resources/app-chat-contract.jsonl"]) {
+    assert(!allowed(path), path);
+    await assert.rejects(verifyChat({ path }), /off-list/);
+  }
+  await assert.rejects(verifyChat({ mode: "120000" }), /off-list/);
 });
 
 test("testNoWorkflowPathPublishesStaging", async t => {

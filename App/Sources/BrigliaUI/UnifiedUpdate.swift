@@ -26,6 +26,8 @@ struct UpdateRow: Equatable, Sendable {
     let line: String
     let button: Button?
     var warning = false
+    /// Only says that a check failed. The chat leaves this to Settings.
+    var onlyCheckFailed = false
 }
 
 /// The app supplies its verified offer, routing and check predicates. Rendering
@@ -49,6 +51,8 @@ struct UnifiedUpdate: Equatable, Sendable {
     var now: Int
     var changedAlreadyShown = false
     var waitsForAll = false
+    var switching = false
+    var engineAdded = false
 
     static func needsNewerHost(_ updates: OwnerUpdates?, sequence: Int?, settled: OwnerUpdates.Intent? = nil) -> Bool {
         let intent = updates?.active ?? settled
@@ -69,12 +73,16 @@ struct UnifiedUpdate: Equatable, Sendable {
         let canInstall = route.asksEngine ? selection.request != nil && (digest == nil || selection.offerID != nil)
             : digest != nil && (route.isLocal || selection.request != nil)
         let update = UpdateRow.Button(title: l.updateBriglia, command: install, disabled: busy || !canInstall)
+        // The token covered the displayed offer. Keep the explanation beside
+        // its replacement button across polls until the user chooses again.
+        let newer = UpdateRow(line: l("There is a newer version. Click once more.",
+                                     "È disponibile una versione più recente. Fai clic ancora una volta."), button: update)
         // Without an actionable selection a retry first refreshes both checks.
         let retry = UpdateRow.Button(title: l("Try again", "Riprova"), command: canInstall ? install : .check, disabled: busy)
-        let checkFailure = UpdateRow(line: l.checkFailed, button: nil, warning: true)
+        let checkFailure = UpdateRow(line: l.checkFailed, button: nil, warning: true, onlyCheckFailed: true)
 
         if damaged { return UpdateRow(line: Questions.updateDamaged(l).title, button: nil, warning: true) }
-        if appStep { return UpdateRow(line: running, button: nil) }
+        if switching || appStep { return UpdateRow(line: running, button: nil) }
         if answer == .notSaved { return UpdateRow(line: l.engineNotSaved, button: nil) }
         if route == .off && (saved || answer == .saved) { return UpdateRow(line: l.offSubmission, button: nil) }
         if installing {
@@ -101,6 +109,7 @@ struct UnifiedUpdate: Equatable, Sendable {
             let ended = shown.steps.allSatisfy(\.terminal)
             if ended && states.contains(.cancelled) { return nil }
             if ended && states.contains(.superseded) {
+                if engineAdded && canInstall { return newer }
                 if !changedAlreadyShown { return UpdateRow(line: l.offerChanged, button: nil) }
             } else {
                 let cancel = shown.canCancel
@@ -111,8 +120,7 @@ struct UnifiedUpdate: Equatable, Sendable {
                 if shown.waitingFor == .free {
                     // A ready update waits only for the others.
                     let line = waitsForAll || states.contains(.accepted)
-                        ? l("The update will finish when every assistant is free.",
-                            "L'aggiornamento si completerà quando tutti gli assistenti avranno finito il lavoro in corso.")
+                        ? l.waitingForAssistants
                         : l("The update will finish when {name} is free.", "L'aggiornamento si completerà quando {name} avrà finito il lavoro in corso.")
                     return UpdateRow(line: line, button: cancel)
                 }
@@ -141,6 +149,7 @@ struct UnifiedUpdate: Equatable, Sendable {
                 return UpdateRow(line: l("Briglia's engine was updated, but Briglia for Mac couldn't be.",
                                          "Il motore di Briglia è stato aggiornato, ma Briglia per Mac no."), button: retry)
             case .superseded:
+                if engineAdded && canInstall { return newer }
                 if !changedAlreadyShown { return UpdateRow(line: l.offerChanged, button: nil) }
             default: return UpdateRow(line: failed, button: retry, warning: true)
             }
@@ -171,6 +180,11 @@ private extension OwnerUpdates.Step {
 }
 
 extension L {
+    var waitingForAssistants: String {
+        self("The update will finish when every assistant is free.",
+             "L'aggiornamento si completerà quando tutti gli assistenti avranno finito il lavoro in corso.")
+    }
+
     var brigliaCurrent: String { self("Briglia is up to date.", "Briglia è aggiornato.") }
 
     var offerChanged: String {

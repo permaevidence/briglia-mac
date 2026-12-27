@@ -1,0 +1,15 @@
+# The first VM build has the multi-assistant starter from 0.1.7.
+wait 60 version=1.0.1
+wait 120 engine=0.2.87
+wait 120 assistants=Vera:on,Work:on
+wait 90 updateCheck=ready
+vm checkForUpdates
+wait 90 updateCheck=ready
+wait 90 offer=1.0.2
+wait 90 assistants=Vera:on,Work:on
+vm showUpdateNotice
+shot two-before-exchange
+answer yes installUpdate
+wait 720 transaction=verified
+sleep 10
+quit

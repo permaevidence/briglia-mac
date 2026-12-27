@@ -453,6 +453,11 @@ extension AssistantCreationHost {
         return PickerWorker(host: self, row: row, roster: roster, endpoint: endpoint)
     }
 
+    func verifiesChatPeer(_ peer: Proc.Info, for row: PickerRow) -> Bool {
+        guard let endpoint = workerStatus(row, expected: nil, active: { true }) else { return false }
+        return peer.pid == endpoint.pid && peer.startTime == endpoint.started
+    }
+
     private func workerStatus(_ row: PickerRow, expected: WorkerEndpoint?, active: @escaping @Sendable () -> Bool,
                               silent: () -> Void = {}) -> WorkerEndpoint? {
         guard active() else { return nil }

@@ -80,6 +80,7 @@ final class WindowModelTests: XCTestCase {
         XCTAssertEqual(face(setup).banner?.action, .addProvider)
         let less = Screenshots.snap(view: "running", owner: Screenshots.owner(awake: false, confirmed: "no"), own: true, permissions: "less")
         XCTAssertEqual(face(less).banner?.action, .giveAccess)
+        XCTAssertEqual(face(less).banner?.text.hasPrefix("Briglia cannot"), false)
         let awakeFailed = Screenshots.snap(view: "running", owner: Screenshots.owner(awake: true, confirmed: "no"), own: true)
         XCTAssertEqual(face(awakeFailed).banner?.action, .showDetails)
         let awakeUnknown = Screenshots.snap(view: "running", owner: Screenshots.owner(awake: true, confirmed: "unknown"), own: true)

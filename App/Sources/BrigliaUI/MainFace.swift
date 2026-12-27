@@ -127,6 +127,8 @@ public struct MainFace: Equatable, Sendable {
     var providerAction: Action { .chooseRoute }
     public var talk: String
     var hasExtras = false
+    /// Off, but an assistant is still open in a Terminal window of its own.
+    var partlyOff = false
     /// What the button does comes from a status that is a moment too old. A press waits for the next one.
     var awaitsStatus = false
     /// Off would ask first, only because the status is a moment too old. When it was read, nobody was working.
@@ -221,6 +223,7 @@ public enum WindowModel {
             }
             if base.row == "15", input.snapshot?.extras?.rows.contains(where: { $0.state == "elsewhere" }) == true {
                 let names = input.openInTerminal
+                base.partlyOff = true
                 base.title = l("Not all assistants are off", "Non tutti gli assistenti sono spenti")
                 base.line = names.isEmpty ? l("One is still open in its own Terminal window.", "Uno è ancora in una sua finestra del Terminale.")
                     : openLine(names, l)
@@ -581,8 +584,13 @@ public enum WindowModel {
             }
         }
 
+        // Row 7 as well: On was pressed, and the child is not there yet.
+        if pending == nil ? s.view == "starting" : pending?.kind == "start" && pending?.cancelling == false {
+            return face("7", .pulsingOn, l("Starting…", "Avvio…"), "", press: .stop(instance: nil, confirmed: false))
+        }
+
         // Row 8: another operation the starter owns, with no child of its own running.
-        if pending != nil || s.view == "starting" {
+        if pending != nil {
             let again = s.desired == "running" ? l("{name} starts again by itself.", "{name} riparte da solo.") : ""
             return face("8", .pulsingOn, l("One moment…", "Un momento…"), again, press: .stop(instance: nil, confirmed: false))
         }
@@ -806,7 +814,10 @@ public enum WindowModel {
                           button: l("Try again", "Riprova"), action: .setUpToolsAgain)
         }
         if let passed = s.adoption?.permissionsPassed, passed != "full", s.adoption?.hostedConsent == true {
-            return Banner(icon: .folder, text: l("{name} cannot open some of your folders.", "{name} non può aprire alcune tue cartelle."),
+            // All of them share the app's access. Their list is empty for a moment while they start.
+            let several = s.extras?.rows.isEmpty == false || (s.owner?.runner ?? s.stored?.runner)?.hasExtras == true
+            let who = several ? "Briglia" : "{name}"
+            return Banner(icon: .folder, text: l(who + " cannot open some of your folders.", who + " non può aprire alcune tue cartelle."),
                           button: l("Give access", "Concedi l'accesso"), action: .giveAccess)
         }
         if terminal, let instance = owner?.instanceID {
@@ -824,14 +835,14 @@ public enum WindowModel {
         let telegram: Bool? = owner != nil ? owner?.telegram : s.stored?.telegram
         let phones: Int? = owner != nil ? owner?.phonesPaired : s.stored?.phonesPaired
         let saved: Bool? = owner != nil ? owner?.phoneSwitchSaved : s.stored?.phoneSwitchSaved
-        if let telegram, let phones, let saved, !telegram, !(phones >= 1 && saved) {
+        if !s.hasChat, let telegram, let phones, let saved, !telegram, !(phones >= 1 && saved) {
             if phones >= 1 {
                 // The switch is in Briglia's full settings: that is where the button goes (the pairing window cannot turn
                 // it on).
                 return Banner(icon: .person, text: l("The phone app is switched off.", "L'app per il telefono è disattivata."),
                               button: l("Open full settings", "Apri impostazioni complete"), action: .openFullSettings)
             }
-            return Banner(icon: .person, text: l("Pair your iPhone or Telegram to talk to {name}.", "Abbina il tuo iPhone o Telegram per parlare con {name}."),
+            return Banner(icon: .person, text: l("Update Briglia to chat here, or pair your iPhone or Telegram.", "Aggiorna Briglia per scrivere qui oppure abbina il tuo iPhone o Telegram."),
                           button: l("Pair", "Abbina"), action: .pair)
         }
         if let owner, owner.keepAwakeWanted == false, !off {

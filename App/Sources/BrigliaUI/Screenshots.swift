@@ -14,6 +14,7 @@ public enum Screenshots {
         /// For a main-window picture: what it was drawn from.
         public var input: WindowInput?
         var settingsInput: SettingsState?
+        var question: ((L) -> Question)?
     }
 
     // MARK: fixtures
@@ -79,7 +80,7 @@ public enum Screenshots {
         return Shot(name: "main-" + name, size: Theme.mainSize, view: { lang in
             let face = WindowModel.face(input, lang: lang)
             return AnyView(MainWindowView(face: face, lang: lang, question: question?(L(lang, name: face.name))))
-        }, input: input)
+        }, input: input, question: question)
     }
 
     static func setup(_ name: String, _ screen: SetupScreen, step: Int) -> Shot {
@@ -278,6 +279,7 @@ public enum Screenshots {
             setup("05-run-in-the-background", .move(busy: false, problem: nil), step: 3),
             setup("05b-run-in-the-background-busy", .move(busy: true, problem: nil), step: 3),
             setup("05c-run-in-the-background-no-channel", .move(busy: false, problem: "channel"), step: 3),
+            setup("06-chat", .done(.init(state: "off", keepAwake: true, laptop: false, chat: true)), step: 4),
             setup("06-done-on", .done(.init(state: "on", keepAwake: true, laptop: false)), step: 4),
             setup("06d-done-moving", .done(.init(state: "moving", keepAwake: true, laptop: false)), step: 4),
             setup("06b-done-still-in-terminal", .done(.init(state: "terminal", keepAwake: true, laptop: true)), step: 4),
@@ -403,7 +405,7 @@ public enum Screenshots {
             channels("30d-failed-briglia-changed", .init(list: channelList(), screen: .failed(code: "briglia_changed", message: nil))),
             channels("30e-failed-now-last-on-again", .init(list: channelList(), screen: .failed(code: "now_last_on_again", message: nil))),
         ]
-        return shots + unifiedShots + routeShots
+        return shots + unifiedShots + routeShots + chatShots
     }
 
     static var unifiedShots: [Shot] {

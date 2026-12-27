@@ -244,6 +244,52 @@ final class UnifiedWindowTests: XCTestCase {
         XCTAssertTrue(m.settings.updateUpToDate)
     }
 
+    /// macOS can take its time to say whether the background item is on. The window must not stand still for it.
+    func testThePollNeverWaitsForTheBackgroundItem() async throws {
+        final class Slow: @unchecked Sendable {
+            private let lock = NSLock()
+            private var item = BackgroundItem.enabled, count = 0
+            let gate = DispatchSemaphore(value: 0)
+            var asked: Int { lock.withLock { count } }
+            func say(_ new: BackgroundItem) { lock.withLock { item = new } }
+            func read(wait: Bool) -> BackgroundItem {
+                let now = lock.withLock { count += 1; return item }
+                if wait { _ = gate.wait(timeout: .now() + 20) }
+                return now
+            }
+        }
+        let slow = Slow()
+        var outside = try window().outside
+        outside.background = nil
+        outside.backgroundStatus = { slow.read(wait: !Thread.isMainThread) }
+        let m = AppModel(outside: outside)
+        m.refreshBackground()
+        XCTAssertEqual(m.background, .enabled)
+        slow.say(.requiresApproval)
+        let start = ContinuousClock.now
+        for _ in 0..<5 { m.pollBackground() }
+        XCTAssertLessThan(ContinuousClock.now - start, .milliseconds(500))
+        try await settle { slow.asked == 2 }
+        // Five polls ask once, and the last known answer stands meanwhile.
+        XCTAssertEqual(m.background, .enabled)
+        slow.gate.signal()
+        try await settle { m.background == .requiresApproval }
+        XCTAssertEqual(m.background, .requiresApproval)
+        XCTAssertEqual(slow.asked, 2)
+
+        // An answer that was on its way when the app looked by itself is the older one.
+        m.pollBackground()
+        try await settle { slow.asked == 3 }
+        slow.say(.enabled)
+        m.refreshBackground()
+        XCTAssertEqual(m.background, .enabled)
+        slow.gate.signal()
+        m.pollBackground()
+        try await settle { m.pollBackground(); return slow.asked == 5 }
+        XCTAssertEqual(m.background, .enabled)
+        slow.gate.signal()
+    }
+
     func testRelaunchRequiresCurrentSuccessfulObservationsOfBothParts() async throws {
         let original = try window()
         checks.answer = { _ in UpdateWindowTests.upToDate() }
@@ -274,6 +320,13 @@ final class UnifiedWindowTests: XCTestCase {
             XCTAssertEqual(m.settings.updateCouldNotCheck, check != "ok")
             XCTAssertEqual(m.settings.updateUpToDate, check == "ok")
         }
+        // The first minutes of a new engine: nothing failed, and nothing is known yet.
+        s.owner?.updates = OwnerUpdates.parse(["schema": 1, "managed": true, "generation": 0, "active": NSNull(), "cli": ["check": "none", "checked_at": NSNull(), "eligible": false,
+                                                                                        "latest": NSNull()] as [String: Any]] as [String: Any])
+        m.take(s)
+        XCTAssertFalse(m.settings.updateCouldNotCheck)
+        XCTAssertFalse(m.settings.updateUpToDate)
+        XCTAssertNil(m.face.update)
         s.owner?.updates = nil
         m.background = .requiresApproval
         m.take(s)
@@ -700,6 +753,29 @@ extension UnifiedWindowTests {
         try XCTUnwrap(respond)(reply)
         XCTAssertEqual(m.face.updateAction, .update(.install(digest: nil, selection: m.updateSelection)))
         XCTAssertEqual(m.settings.updateRow(m.l), m.face.update)
+    }
+
+    func testEngineAddedToTheSameAppOfferExplainsTheSecondPress() async throws {
+        let m = try window()
+        m.startUpdates()
+        try await settle { m.settings.updateOffered != nil }
+        let press = m.updateSelection
+        let pending = try engineSnapshot(m, state: "checking")
+        answer = .accepted(try XCTUnwrap(pending.updates?.active))
+        _ = await m.installUpdate(UpdateWindowTests.digest, displayed: press).value
+        var changed = try engineSnapshot(m, state: "superseded", outcome: "superseded")
+        changed.owner?.updates?.token = "both"
+        m.take(changed)
+        m.take(changed)
+        XCTAssertEqual(sent, [try XCTUnwrap(press.request)])
+        XCTAssertEqual(m.face.update?.line, "There is a newer version. Click once more.")
+        XCTAssertEqual(m.settings.updateRow(m.l), m.face.update)
+        m.lang = .it
+        XCTAssertEqual(m.face.update?.line, "È disponibile una versione più recente. Fai clic ancora una volta.")
+        let again = try XCTUnwrap(m.face.updateAction)
+        m.perform(again)
+        try await settle { !m.updateInstalling }
+        XCTAssertEqual(sent, [try XCTUnwrap(press.request), .unifiedUpdate(token: "both", generation: "4", offerID: press.offerID)])
     }
 
     func testPollAfterSupersededRestoresOfferAndFailedEvidenceBeatsDone() async throws {

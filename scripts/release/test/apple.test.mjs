@@ -1,11 +1,14 @@
 // All Apple and filesystem-tool invocations here are in-process stubs.
 // No PATH changes, keychain, mounts, developer tools or Apple traffic.
+// Only testRealToolsReadTheSignedRights asks the real codesign and plutil,
+// about a small copy that it signs without a certificate.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { join, basename } from "node:path";
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { bundle, expectedFiles, requirement, team, starter, sha256, read, releaseTag, stamp } from "../config.mjs";
-import { createRunner, inventory, scratch, Refused, appPath, hostPath } from "../bundle.mjs";
+import { appEntitlements, createRunner, inventory, scratch, signedRights, Refused, appPath, hostPath } from "../bundle.mjs";
 import { digest } from "../github.mjs";
 import { signCandidate, signingTools } from "../sign.mjs";
 import { verifyCandidate, pair } from "../verify.mjs";
@@ -92,7 +95,10 @@ function tools(app, fail = false, product = ctx.product) {
       if (fail) throw new Error("stub notary refusal");
       return '{"status":"Accepted"}';
     } else if (tool === "plutil") {
-      const plist = JSON.parse(readFileSync(last));
+      const text = readFileSync(last, "utf8");
+      // Like the real one: a list for people is refused.
+      const plist = text === appEntitlements ? { "com.apple.security.device.audio-input": true } : JSON.parse(text);
+      if (args[0] === "-convert") return JSON.stringify(plist);
       if (args[0] === "-extract") {
         assert.deepEqual(args, ["-extract", args[1], "raw", last]);
         return plist[args[1]];
@@ -105,6 +111,13 @@ function tools(app, fail = false, product = ctx.product) {
       if (JSON.parse(readFileSync(join(path, "Contents/Info.plist"))).CFBundleIdentifier !== bundle) refuse(tool);
     } else if (tool === "codesign" && args[0] === "--force") {
       assert(args.includes("--timestamp") && args.includes("runtime"));
+      const rights = args.indexOf("--entitlements");
+      if (last.endsWith(".app")) {
+        assert(rights >= 0);
+        const plist = readFileSync(args[rights + 1], "utf8");
+        assert.match(plist, /<key>com\.apple\.security\.device\.audio-input<\/key><true\/>/);
+        assert.equal(plist.match(/<key>/g).length, 1);
+      } else assert.equal(rights, -1);
       // macOS 15 also needs the explicit --keychain on the user search list.
       const index = args.indexOf("--keychain");
       if (index < 0 || !search.paths.includes(args[index + 1])) {
@@ -119,6 +132,10 @@ function tools(app, fail = false, product = ctx.product) {
       else if (tool === "xcrun") assert.deepEqual(args, ["stapler", "validate", last]);
       else {
         assert.equal(tool, "codesign");
+        if (args[1] === "--entitlements") {
+          assert.deepEqual(args, ["-d", "--entitlements", "-", "--xml", last]);
+          return host ? "" : appEntitlements;
+        }
         if (args[0] === "-d") assert.deepEqual(args, ["-d", "--verbose=4", last]);
         else if (args[2]?.startsWith("-R=")) {
           const id = host ? starter : bundle;
@@ -416,6 +433,37 @@ test("testTheCandidateVerifierFailsEveryForgedCopyControl", () => {
     assert.throws(() => pair("broken tool", 1, 2, x => { if (x === 2) throw new Error("missing"); }), /missing/);
     assert.throws(() => verifyCandidate(record, (name, ...args) => name === "spctl" ?
       "source=Notarized Developer ID" : fake.stub(name, ...args)), /forgery accepted by Gatekeeper/);
+  });
+});
+
+test("testRealToolsReadTheSignedRights", { skip: process.platform !== "darwin" }, () => {
+  const run = createRunner(spawnSync, () => {});
+  scratch(dir => {
+    const rights = join(dir, "rights.plist"), app = join(dir, "app"), host = join(dir, "host");
+    writeFileSync(rights, appEntitlements);
+    for (const file of [app, host]) cpSync("/usr/bin/true", file);
+    run("codesign", "--force", "--sign", "-", "--entitlements", rights, app);
+    run("codesign", "--force", "--sign", "-", host);
+    let found;
+    assert.doesNotThrow(() => { found = signedRights(run, app); }, "plutil can't read what codesign printed");
+    assert.deepEqual(found, { "com.apple.security.device.audio-input": true });
+    assert.deepEqual(signedRights(run, host), {});
+  });
+});
+
+test("testOnlyTheAppHasAudioInput", () => {
+  inFolder((app, build) => {
+    const fake = tools(app);
+    const record = signCandidate(ctx, build, "--test", fake.stub, env);
+    const input = { "com.apple.security.device.audio-input": true };
+    for (const [host, rights] of [[false, {}], [false, { ...input, surplus: true }], [true, input]]) {
+      assert.throws(() => verifyCandidate(record, (tool, ...args) => {
+        if (tool === "codesign" && args[1] === "--entitlements" && host === (basename(args.at(-1)) === "BrigliaHost")) {
+          return JSON.stringify(rights);
+        }
+        return fake.stub(tool, ...args);
+      }), /Unexpected entitlements/);
+    }
   });
 });
 

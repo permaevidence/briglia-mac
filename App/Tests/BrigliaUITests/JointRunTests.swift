@@ -23,6 +23,8 @@ final class JointRunTests: XCTestCase {
         /// run without the app), "beside" (the same, and it stays like that) or "restarted" (the app was used before, and the
         /// Mac has restarted).
         let finds: String
+        /// The window's chat is open during the whole run.
+        let chats: Bool
         /// Seconds the iPhone's part may take. The script gives up earlier and says so.
         let limit: Double
         let environment: [String: String]
@@ -50,6 +52,7 @@ final class JointRunTests: XCTestCase {
             after = list("JOINT_AFTER")
             running = all["JOINT_RUNNING"].flatMap(Int.init) ?? after.count
             finds = all["JOINT_FINDS"] ?? ""
+            chats = all["JOINT_CHAT"] == "1"
             limit = all["JOINT_LIMIT"].flatMap(Double.init) ?? 330
             environment = all.filter { $0.key.hasPrefix("BRIGLIA_") || $0.key.hasPrefix("XDG_") || $0.key == "CFFIXED_USER_HOME" }
         }
@@ -134,10 +137,13 @@ final class JointRunTests: XCTestCase {
                 try await turnOn(driver, count: lab.running)
             default:
                 try await turnOn(driver, count: 1)
+                if lab.chats { try await chatAlone(driver, lab) }
                 for assistant in lab.made { try await create(assistant, driver, lab) }
+                if lab.chats { try await chatWithSeveral(driver, lab) }
                 try await publishCode(driver, lab)
             }
             try await waitForPhone(driver, lab)
+            if lab.chats { try await chatAfterThePhone(driver, lab) }
             if !left {
                 try await wait("the Mac's list showing " + lab.after.joined(separator: ", "), 60, driver) {
                     await self.list(driver).sorted() == lab.after.sorted() && self.running(driver) == lab.running
@@ -147,6 +153,7 @@ final class JointRunTests: XCTestCase {
         } catch {
             troubles.append((error as? Stop)?.text ?? "The test itself: \(error)")
         }
+        closeChat()
         do {
             if !left { try await turnOff(driver) }
         } catch {
@@ -782,6 +789,167 @@ final class JointRunTests: XCTestCase {
             leaveChecks: LeaveChecks(labelLoaded: { false }, starterRunning: { false }, brigliaRunning: look.brigliaRunning,
                                      othersRunning: look.othersRunning),
             onboardingFile: lab.support.appendingPathComponent("joint-app.json")))
+    }
+
+    // MARK: the chat in the Mac's window
+
+    private var chatWindow: AppModel?
+    private var chatPolls: Task<Void, Never>?
+    /// What was sent on the Mac, to whom, and what stood in that conversation at the last look.
+    private var written: [(name: String, text: String)] = []
+    private var stood: [String: [String]] = [:]
+    private static let chatAnswer = "Nothing is planned today."
+
+    /// The window with its chat, as the app opens it. It stays open and looks once a second, like the real one.
+    private func openChat(_ driver: Driver, _ lab: Lab) {
+        let app = window(driver, lab)
+        app.enableWindowDisplayForTesting(acquire: { ListReader(driver) }, capture: lab.reader)
+        app.followChatForTesting(nil)
+        app.mainWindow(visible: true)
+        chatWindow = app
+        chatPolls = Task {
+            while !Task.isCancelled {
+                app.poll()
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+    }
+
+    private func closeChat() {
+        chatPolls?.cancel()
+        chatWindow?.mainWindow(visible: false)
+        chatWindow = nil
+    }
+
+    private func screen() throws -> ChatScreen {
+        guard let app = chatWindow else { throw Stop(text: "The test itself: the chat isn't open") }
+        return app.chat.screen(face: app.face, question: app.question, lang: .en)
+    }
+
+    private func conversation(_ name: String) throws -> ChatModel.Conversation? {
+        guard let id = try screen().assistants.first(where: { $0.name == name })?.id else { return nil }
+        return chatWindow?.chat.chats[id]
+    }
+
+    private func rows(_ name: String) throws -> [ChatRow] { try conversation(name)?.page?.rows.filter { $0.history == nil } ?? [] }
+
+    private func chatReady(_ names: [String], _ driver: Driver) async throws {
+        for name in names {
+            try await wait("the Mac's chat with \(name) being open", 60, driver) {
+                guard let chat = try self.conversation(name) else { return false }
+                return chat.field == .write && chat.page != nil && chat.connected
+            }
+        }
+    }
+
+    private func write(_ text: String, to name: String, file: URL? = nil, _ driver: Driver) async throws {
+        guard let app = chatWindow, let id = try conversation(name)?.member.assistant.id else { throw Stop(text: "The test itself: no chat with \(name)") }
+        func input(_ what: ChatEvent.Input) throws {
+            app.chat.handle(.input(try screen().selected, what)) { _ in XCTFail("The chat asked for something else than sending") }
+        }
+        app.chat.handle(.select(id)) { _ in }
+        if let file {
+            try input(.attach([file]))
+            try await wait("the file beside the text for \(name)", 10, driver) { try self.screen().files.count == 1 }
+        }
+        try input(.edit(text))
+        try input(.send(text, try screen().files))
+        written.append((name, text))
+    }
+
+    /// The message is in the conversation once, the assistant has it, and nothing waits on the Mac any more.
+    private func arrived(_ text: String, _ name: String) throws -> Bool {
+        let own = try rows(name).filter { $0.sender == .user && $0.text == text }
+        guard own.count <= 1 else { throw Stop(text: "\(name)'s chat on the Mac: \(own.count) times \"\(text)\"") }
+        let left = try conversation(name)?.entries.count
+        return own.first.map { !$0.queued && $0.delivery == nil } == true && left == 0
+    }
+
+    private func answers(_ name: String) throws -> Int { try rows(name).filter { $0.sender == .assistant && $0.text == Self.chatAnswer }.count }
+
+    /// One assistant, before there is any list of assistants on this computer.
+    private func chatAlone(_ driver: Driver, _ lab: Lab) async throws {
+        openChat(driver, lab)
+        try await chatReady(["First"], driver)
+        let text = "Written on the Mac, First, when you were alone."
+        try await write(text, to: "First", driver)
+        try await wait("First's answer on the Mac", 40, driver) { try self.arrived(text, "First") && self.answers("First") == 1 }
+    }
+
+    private func chatWithSeveral(_ driver: Driver, _ lab: Lab) async throws {
+        let names = ["First"] + lab.made.map { String($0.split(separator: " ")[0]) }
+        try await chatReady(names, driver)
+        guard try rows("First").count == 2 else { throw Stop(text: "First's chat on the Mac after New assistant: \(try rows("First").count) messages instead of 2") }
+
+        // While Work is at work a second message with a file waits for it.
+        let slow = "Take your time, Work.", more = "And what does this say?"
+        try await write(slow, to: "Work", driver)
+        try await wait("Work being at work", 40, driver) { FileManager.default.fileExists(atPath: lab.exchange.appendingPathComponent("asked-Work").path) }
+        let file = URL(fileURLWithPath: lab.home).appendingPathComponent("tmp/Quote for the roof.txt")
+        try Data("The roof costs 1,840 euros.".utf8).write(to: file)
+        try await write(more, to: "Work", file: file, driver)
+        try await wait("the second message waiting for Work", 20, driver) {
+            try self.rows("Work").contains { $0.text == more && $0.queued } && self.conversation("Work")?.entries.isEmpty == true
+        }
+        // The other chat goes on meanwhile.
+        let beside = "Written on the Mac, First, while Work is busy."
+        try await write(beside, to: "First", driver)
+        try await wait("First's answer while Work is busy", 40, driver) { try self.arrived(beside, "First") && self.answers("First") == 2 }
+        guard FileManager.default.createFile(atPath: lab.exchange.appendingPathComponent("please-answer-Work").path, contents: nil) else {
+            throw Stop(text: "The test itself: no word for the AI")
+        }
+        try await wait("Work's answers on the Mac", 60, driver) {
+            try self.arrived(slow, "Work") && self.arrived(more, "Work") && self.answers("Work") >= 1 && self.conversation("Work")?.work == nil
+        }
+        let kept = try rows("Work").first { $0.text == more }?.files.first
+        guard kept?.name.hasSuffix("txt") == true, let url = kept?.url, try Data(contentsOf: url) == Data(contentsOf: file) else {
+            throw Stop(text: "Work's chat on the Mac: the file isn't there as it was sent")
+        }
+        try apart(names)
+
+        for name in names { stood[name] = try rows(name).map(\.id) }
+        try await turnOff(driver)
+        try await turnOn(driver, count: names.count)
+        try await chatReady(names, driver)
+        for name in names where try rows(name).map(\.id) != stood[name] {
+            throw Stop(text: "\(name)'s chat on the Mac after Off and On: \(try rows(name).count) messages instead of \(stood[name]?.count ?? 0), or in another order")
+        }
+    }
+
+    /// Nobody's message is in somebody else's chat.
+    private func apart(_ names: [String]) throws {
+        for (name, text) in written {
+            for other in names where other != name {
+                guard try rows(other).contains(where: { $0.text == text }) else { continue }
+                throw Stop(text: "\(other)'s chat on the Mac shows what was written to \(name)")
+            }
+        }
+    }
+
+    /// What was written on the iPhone and what was written here are in the same conversation, each once.
+    private func chatAfterThePhone(_ driver: Driver, _ lab: Lab) async throws {
+        let names = ["First"] + lab.made.map { String($0.split(separator: " ")[0]) }.filter { name in lab.after.contains { $0.hasPrefix(name + " ") } }
+        // The iPhone's test turns Home off at the end.
+        try await chatReady(names.filter { $0 != "Home" }, driver)
+        for name in names where name != "Home" {
+            let here = written.filter { $0.name == name }.map(\.text)
+            for round in 1...3 {
+                let there = "Round \(round), \(name)?"
+                try await wait("the iPhone's \"\(there)\" in the Mac's chat", 30, driver) {
+                    try self.rows(name).filter { $0.text.hasPrefix(there) && $0.sender == .user }.count == 1
+                }
+            }
+            for text in here where try !arrived(text, name) { throw Stop(text: "\(name)'s chat on the Mac: \"\(text)\" isn't there once") }
+            let all = try rows(name)
+            guard Array(all.map(\.id).prefix(stood[name]?.count ?? 0)) == stood[name] else {
+                throw Stop(text: "\(name)'s chat on the Mac: what stood there before the iPhone came has changed")
+            }
+            guard Set(all.map(\.id)).count == all.count else {
+                throw Stop(text: "\(name)'s chat on the Mac: a message twice")
+            }
+            note("\(name)'s chat on the Mac has \(all.count) messages, \(here.count) of them written here")
+        }
+        try apart(names)
     }
 
     // MARK: what the Mac app shows

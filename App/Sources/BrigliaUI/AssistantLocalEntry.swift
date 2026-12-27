@@ -547,6 +547,7 @@ final class AssistantLocalEntry {
                 }, onRefresh: follow, onReconcile: follow)
             }
             guard let result, let lifetime = result.attachToGrid(onDismiss: { [weak self] closed in
+                if let new = closed.created { self?.model?.chat.show(new.profile, new.generation) }
                 if self?.panel === closed { self?.retire() }
             }) else {
                 var reason: String?

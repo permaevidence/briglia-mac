@@ -8,8 +8,8 @@ extension AssistantCreationHost {
         let revision: Int
         let profile: String
         let generation: String
-        private let digest: String
-        private let primary: Primary
+        let digest: String
+        let primary: Primary
 
         package init?(_ s: Snapshot, index: Int, revision: Int, now: Double) {
             guard index > 0, let primary = Primary(s, now: now),

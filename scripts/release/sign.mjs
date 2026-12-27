@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { join, resolve } from "node:path";
 import { readFileSync, writeFileSync, mkdirSync, symlinkSync } from "node:fs";
 import { bundle, starter, team, expectedFiles, staging } from "./config.mjs";
-import { scratch, hostPath, inventory, run, cdhash } from "./bundle.mjs";
+import { scratch, hostPath, appEntitlements, inventory, run, cdhash } from "./bundle.mjs";
 import { digest } from "./github.mjs";
 
 // A test must supply its own in-process stand-in. No PATH lookup or
@@ -97,7 +97,9 @@ export function signCandidate(ctx, build, flag, stub, env = process.env) {
       identity = matches[0].match(/\b[A-F0-9]{40}\b/i)[0];
       const host = join(app, hostPath);
       sign("-i", starter, host);
-      sign("-i", bundle, app);
+      const rights = join(dir, "Briglia.entitlements");
+      writeFileSync(rights, appEntitlements);
+      sign("-i", bundle, "--entitlements", rights, app);
       const submission = join(dir, "submit.zip");
       zip(submission);
       notarize(submission, app);

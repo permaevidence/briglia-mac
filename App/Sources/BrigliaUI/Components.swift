@@ -138,8 +138,10 @@ public struct BannerView: View {
     var banner: Banner
     var perform: (Action) -> Void
     var wrapActions: Bool
-    public init(_ banner: Banner, wrapActions: Bool = false, perform: @escaping (Action) -> Void) {
+    var oneRow: Bool
+    public init(_ banner: Banner, wrapActions: Bool = false, oneRow: Bool = false, perform: @escaping (Action) -> Void) {
         self.banner = banner
+        self.oneRow = oneRow
         self.wrapActions = wrapActions
         self.perform = perform
     }
@@ -165,6 +167,28 @@ public struct BannerView: View {
     }
 
     public var body: some View {
+        Group {
+            if oneRow {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 9) {
+                        Image(systemName: symbol).font(.system(size: 13)).foregroundStyle(Theme.warn).frame(width: 16)
+                        Text(banner.text).font(Theme.body(12.5)).foregroundStyle(Theme.ink).lineLimit(1)
+                        Spacer(minLength: 8)
+                        actions
+                    }
+                    stacked
+                }
+            } else {
+                stacked
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.warnBackground))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.warnLine, lineWidth: 1))
+    }
+
+    private var stacked: some View {
         VStack(alignment: .trailing, spacing: 8) {
             HStack(alignment: .top, spacing: 9) {
                 Image(systemName: symbol).font(.system(size: 13)).foregroundStyle(Theme.warn).frame(width: 16)
@@ -180,10 +204,6 @@ public struct BannerView: View {
                 HStack(spacing: 8) { actions }
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.warnBackground))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.warnLine, lineWidth: 1))
     }
 }
 

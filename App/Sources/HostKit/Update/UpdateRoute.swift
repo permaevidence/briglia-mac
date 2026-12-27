@@ -35,6 +35,7 @@ public enum UpdateRoute: String, Codable, Equatable, Sendable {
 /// token is deliberately absent. Only the starter chooses and consumes it.
 public struct UpdateSelection: Equatable, Sendable {
     public let route: UpdateRoute
+    public let engineVersionKnown: Bool
     public let token: String?
     public let generation: Int?
     public let offerID: String?
@@ -42,6 +43,7 @@ public struct UpdateSelection: Equatable, Sendable {
 
     public init(snapshot: Snapshot?, enabled: Bool, offerID: String?) {
         route = UpdateRoute(snapshot, enabled: enabled)
+        engineVersionKnown = snapshot?.updates?.cli?.latest != nil
         token = snapshot?.updates?.token
         generation = route == .off ? snapshot?.lastGeneration : snapshot?.updates?.generation
         self.offerID = offerID

@@ -3,6 +3,32 @@ import XCTest
 @testable import HostKit
 
 extension UpdateWindowTests {
+    func testWaitingForTheStarterReplacesTheSupervisedHeadline() async throws {
+        for idle in [false, true] {
+            let w = world { u in
+                u.windowPass = { _ in idle ? .waiting : .waitingForIdle }
+            }
+            let m = w.model
+            m.lang = .en
+            m.background = .enabled
+            var s = Snapshot.empty(at: 1)
+            s.view = "supervised"
+            s.owner = OwnerStatus.decode(["instance_id": "first", "pid": 42, "start_time": 30,
+                                          "owner": ["kind": "host"], "display": ["assistant_name": "Vera"]])
+            m.snapshot = s
+            XCTAssertEqual(m.face.press, .openFullSettings)
+            m.startUpdates()
+            try await settle { m.settings.updateInstalling }
+            XCTAssertEqual(m.face.name, "Vera")
+            XCTAssertEqual(m.face.title, "Updating Briglia…")
+            XCTAssertEqual(m.face.line, idle ? "" : "The update will finish when every assistant is free.")
+            XCTAssertEqual(m.face.press, .none)
+            XCTAssertNil(m.face.updateAction)
+            m.lang = .it
+            XCTAssertEqual(m.face.title, "Aggiornamento di Briglia…")
+        }
+    }
+
     func testTheSecondCheckRunsUnderTheLockRightBeforeTheSwap() async throws {
         let entered = Switch(), swapped = Switch(), gate = Gate()
         gate.arm()

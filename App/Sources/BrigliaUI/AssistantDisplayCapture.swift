@@ -5,6 +5,23 @@ import os
 /// One local display observation. The binding supplies every destination
 /// and code pin. Only the suspended child can supply the running hash.
 struct AssistantDisplayCapture: Sendable {
+    // The old starter can lose every row after the exchange. Read the complete
+    // list independently so a partial activity answer cannot look idle.
+    static func switchRoster(_ s: Snapshot, environment: [String: String]) -> UpdateStarter.Roster? {
+        guard let a = s.adoption, let call = Call(executable: a.executable, cliEnvironment: environment),
+              let homePath = environment["HOME"], let pid = s.owner?.pid, let image = Proc.image(of: pid) else { return nil }
+        let home = URL(fileURLWithPath: homePath, isDirectory: true)
+        guard Finder.fixedPlaces(home: home).contains(a.executable), Finder.pathProblem(a.executable, home: home) == nil,
+              let hash = UpdateIdentity.cdhash(URL(fileURLWithPath: a.executable)),
+              Spawn.cdhash(of: image, runningFile: a.executable) == hash,
+              let reply = Spawn.captureChecked(executable: call.executable, arguments: call.arguments,
+                  environment: call.environment, input: nil, limit: call.limit, maxBytes: call.maxBytes,
+                  check: { Spawn.cdhash(of: $0, runningFile: call.executable) == hash }),
+              reply.status == 0, let list = AssistantDisplayRoster(line: reply.output, expectedCDHash: hash)
+        else { return nil }
+        return (list.revision, Dictionary(uniqueKeysWithValues: list.members.map { ($0.id, $0.generation) }))
+    }
+
     typealias Evidence = AssistantDisplayRoster.Evidence
     final class Generation: Sendable {}
 

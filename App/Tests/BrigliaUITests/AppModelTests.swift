@@ -621,8 +621,9 @@ final class AppModelTests: XCTestCase {
     // MARK: setup's last step without a working channel (design §20.6; the coordinator, 2026-12-08)
 
     /// An adopted install, off, with its permissions decision stored and these stored channel facts; setup ends after its email step.
-    func lastStep(_ o: Outside, telegram: Bool?, phones: Int?, saved: Bool?) -> AppModel {
+    func lastStep(_ o: Outside, telegram: Bool?, phones: Int?, saved: Bool?, version: String? = nil) -> AppModel {
         var s = off
+        if let version { s.stored?.version = version; s.adoption?.hostedEstablished = false }
         s.stored?.telegram = telegram; s.stored?.phonesPaired = phones; s.stored?.phoneSwitchSaved = saved
         o.answer = { $0 == .snapshot ? .some(HostReply(code: "ok", snapshot: s)) : .some(HostReply(code: "ok")) }
         let m = model(o, setupDone: false)
@@ -667,6 +668,48 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(m.onboarding.setupCompleted)
         XCTAssertTrue(m.pairingWanted, "the view layer opens the pairing window")
         XCTAssertEqual(o.opened, [], "nothing else is opened")
+    }
+
+    /// The page says what being on means. Its one button is the consent and the first start, without a second question.
+    func testTheLastStepTurnsBrigliaOnWhenOneCanChatHere() {
+        func last(_ o: Outside, version: String = "0.2.88") -> AppModel {
+            let m = lastStep(o, telegram: false, phones: 0, saved: true, version: version)
+            o.sent = []
+            return m
+        }
+        var o = Outside(), m = last(o)
+        guard case .done(let d) = m.setup, d.turnsOn, !d.noChannel else { return XCTFail("not the last step: \(m.setup)") }
+        XCTAssertEqual(m.setup.primary?.event, .turnOn)
+        m.setup(.turnOn)
+        XCTAssertTrue(m.onboarding.setupCompleted)
+        XCTAssertNil(m.question)
+        XCTAssertEqual(o.sent.filter { $0 != .snapshot }, [.setConsent, .start])
+
+        // The consent is not saved: nothing starts, and the window says why.
+        o = Outside(); m = last(o)
+        let snapshot = o.answer
+        o.answer = { $0 == .setConsent ? .some(HostReply(code: "error", refusal: "could_not_save")) : snapshot($0) }
+        m.setup(.turnOn)
+        XCTAssertEqual(o.sent.filter { $0 != .snapshot }, [.setConsent])
+
+        // Pairing first, or an older CLI: nothing is turned on.
+        o = Outside(); m = last(o)
+        m.setup(.pair)
+        XCTAssertTrue(m.pairingWanted)
+        XCTAssertEqual(o.sent.filter { $0 != .snapshot }, [])
+        o = Outside(); m = last(o, version: "0.2.87")
+        XCTAssertEqual(m.setup.primary?.event, .pair)
+
+        // It runs by now: the button only ends the setup.
+        o = Outside(); m = last(o)
+        guard var running = m.snapshot else { return XCTFail("no status") }
+        (running.view, running.desired, running.owner, running.ownerIsOwnChild) = ("running", "running", Screenshots.owner(), true)
+        o.answer = { $0 == .snapshot ? .some(HostReply(code: "ok", snapshot: running)) : .some(HostReply(code: "ok")) }
+        m.settings.providers.status = ProviderStatus.parse(ProvidersTests.status(rows: true, active: "openrouter"))
+        m.poll()
+        m.setup(.turnOn)
+        XCTAssertTrue(m.onboarding.setupCompleted)
+        XCTAssertEqual(o.sent.filter { $0 != .snapshot }, [])
     }
 
     func testAWorkingChannelOrFactsThatAreNotKnownEndOnAPlainDone() {

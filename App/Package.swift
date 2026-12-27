@@ -22,7 +22,8 @@ let package = Package(
         .executableTarget(name: "Briglia", dependencies: ["BrigliaUI", "HostKit"]),
         .executableTarget(name: "FakeBriglia", dependencies: ["HostKit"]),
         .executableTarget(name: "ProcStandIn"),
-        .testTarget(name: "HostKitTests", dependencies: ["HostKit", "ProcStandIn"], resources: [.copy("Resources")]),
-        .testTarget(name: "BrigliaUITests", dependencies: ["BrigliaUI", "ProcStandIn"]),
+        .target(name: "ChatTestSupport", path: "Tests/ChatTestSupport"),
+        .testTarget(name: "HostKitTests", dependencies: ["HostKit", "ProcStandIn", "ChatTestSupport"], resources: [.copy("Resources")]),
+        .testTarget(name: "BrigliaUITests", dependencies: ["BrigliaUI", "ProcStandIn", "ChatTestSupport"]),
     ]
 )

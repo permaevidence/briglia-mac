@@ -81,6 +81,10 @@ public struct UpdateTransaction: Codable, Equatable, Sendable {
     public var switchedAt: Date?
     /// The run already in progress before asking for the switch belongs to the previous starter.
     public var starterRuns: Int?
+    /// A window can disappear on either side of the launchd request. Charge
+    /// the attempt before sending it, even if its delivery will never be known.
+    public var starterRestarts: Int?
+    public var starterRestartAt: Date?
     /// Set before a bounded swap-back so a window can finish the registration after an interruption.
     public var restoreStarter: Bool?
     /// The restored window saw an enabled item and may already have unregistered it.

@@ -8,13 +8,18 @@ import { parseRecord, readRecord } from "./prepromote.mjs";
 import { repo, productForTag, selection } from "./config.mjs";
 import { checkHistoryWorkflow } from "./check_workflows.mjs";
 
-const receiverContractPath = "App/Tests/HostKitTests/Resources/c2_receiver_contract.json";
-const receiverContractBlob = "4c1c58e2f842444b2258a8963db39334340fdcf8";
+// Examples that the app shares with the CLI, each with every version that
+// has been public or is about to be. A new version is added, never replaced:
+// the whole history is checked.
+const contracts = new Map([
+  ["App/Tests/HostKitTests/Resources/c2_receiver_contract.json", ["4c1c58e2f842444b2258a8963db39334340fdcf8"]],
+  ["App/Tests/HostKitTests/Resources/app-chat-contract.jsonl", ["bc334f45011ccb69c30fbc8bc18f6ec00149f73b"]],
+]);
 
 export function allowed(path) {
   if (workflows.includes(path)) return true;
   if (!/^[\w.+/-]+$/.test(path) || /(?:private|\.claude|\.codex|node_modules|agents\.md|\.\.)/i.test(path)) return false;
-  if (path === receiverContractPath) return true;
+  if (contracts.has(path)) return true;
   return [
     /^(LICENSE|README\.md|\.gitignore)$/,
     /^(App|StarterCore)\/(Package\.swift|(Sources|Tests)\/[\w+/-]+\.swift)$/,
@@ -64,8 +69,8 @@ function inspectHistory(git, sha) {
       assert(match && allowed(match[2]), "off-list tree entry in " + commit);
       const [, id, path] = match;
       inspect(path, commit);
-      if (path === receiverContractPath) {
-        assert(id === receiverContractBlob, "unexpected receiver contract blob in " + commit);
+      if (contracts.has(path)) {
+        assert(contracts.get(path).includes(id), "unexpected receiver contract blob in " + commit);
       }
       if (workflows.includes(path) && !checkedWorkflows.has(path + id)) {
         checkHistoryWorkflow(path, git("cat-file", "blob", id), commit === sha, id);

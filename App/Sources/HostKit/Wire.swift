@@ -1,6 +1,22 @@
 import Foundation
 import StarterCore
 
+extension Finder {
+    /// The first CLI with the Mac chat contract. An unreadable version cannot establish either answer.
+    package static func supportsChat(_ version: String) -> Bool? {
+        let number = String(version.prefix { $0 != "-" && $0 != "+" })
+        guard UpdateProducts.isVersion(number) else { return nil }
+        return isAtLeast(number, "0.2.88")
+    }
+}
+
+extension Snapshot {
+    package var hasChat: Bool {
+        guard let version = owner?.version ?? stored?.version else { return false }
+        return Finder.supportsChat(version) == true
+    }
+}
+
 /// What Briglia says about itself, decoded. Anything it reports as
 /// "not_known" stays unknown here (nil); it never becomes false or zero.
 public struct Display: Codable, Equatable, Sendable {
@@ -176,7 +192,8 @@ public struct OwnerStatus: Codable, Equatable, Sendable {
     public var core: HostStatus {
         HostStatus(instanceID: instanceID, pid: pid, startTime: startTime, ownerKind: OwnerKind(rawValue: ownerKind) ?? .terminalDaemon,
                    taskActive: taskActive, admissionOpen: admissionOpen, telegram: telegram, phonesPaired: phonesPaired,
-                   phoneSwitchSaved: phoneSwitchSaved, pairingOpen: pairingOpen, pairingSerial: pairingSerial)
+                   phoneSwitchSaved: phoneSwitchSaved, pairingOpen: pairingOpen, pairingSerial: pairingSerial,
+                   chat: Finder.supportsChat(version))
     }
 }
 
@@ -222,7 +239,7 @@ public struct Discovered: Codable, Equatable, Sendable {
 
     public var facts: Facts {
         Facts(telegram: telegram, phonesPaired: phonesPaired, phoneSwitchSaved: phoneSwitchSaved, telegramPairOperation: telegramPairOperation,
-              telegramPairOperationKnown: telegramPairOperationKnown)
+              telegramPairOperationKnown: telegramPairOperationKnown, chat: Finder.supportsChat(version))
     }
 }
 

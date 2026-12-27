@@ -175,10 +175,13 @@ public enum SetupScreen: Equatable, Sendable {
         /// The saved choice; nil when it is not known (then the screen says nothing about sleep).
         public var keepAwake: Bool?
         public var laptop: Bool
-        /// It is known that the install has no working channel (design §20.6): setup does not end on a plain
-        /// "Done" but on the one step that is left, with Open full settings and Later. Not known is not "none".
+        public var chat: Bool
+        /// Older installations may still need pairing before the first start.
         public var noChannel: Bool
-        public init(state: String, keepAwake: Bool?, laptop: Bool, noChannel: Bool = false) {
+        /// Off, and ready to chat here: the page's button turns it on.
+        public var turnsOn: Bool { chat && state == "off" }
+        public init(state: String, keepAwake: Bool?, laptop: Bool, noChannel: Bool = false, chat: Bool = false) {
+            self.chat = chat
             self.state = state; self.keepAwake = keepAwake; self.laptop = laptop; self.noChannel = noChannel
         }
 
@@ -236,6 +239,8 @@ public enum SetupEvent: Equatable, Sendable {
     case openFullSettings
     /// The same step: setup ends, and the pairing window opens (Beta B design §6).
     case pair
+    /// The last step says what being on means, so its button is the consent too: setup ends, and Briglia starts.
+    case turnOn
 }
 
 extension SetupScreen {
@@ -265,7 +270,7 @@ extension SetupScreen {
         case .move(let busy, _):
             return Primary(event: busy ? .moveWhenIdle : .moveNow, enabled: true)
         case .done(let d):
-            return Primary(event: d.noChannel ? .pair : .finish, enabled: true)
+            return Primary(event: d.turnsOn ? .turnOn : !d.chat && d.noChannel ? .pair : .finish, enabled: true)
         case .reinstall(let r):
             return Primary(event: .checkAgain, enabled: !r.checking)
         case .installing(let i):
@@ -508,8 +513,8 @@ public struct SetupView: View {
         VStack(spacing: 0) {
             Mascot(size: 76)
             Text(l("Welcome to Briglia", "Benvenuto in Briglia")).font(Theme.title(23)).foregroundStyle(Theme.ink).padding(.top, 12)
-            Text(l("An assistant that lives on this Mac and remembers.\nYou talk to it from your iPhone or from Telegram.",
-                   "Un assistente che vive su questo Mac e ricorda.\nGli parli dal tuo iPhone o da Telegram."))
+            Text(l("An assistant that lives on this Mac and remembers.\nChat here, on your iPhone or on Telegram.",
+                   "Un assistente che vive su questo Mac e ricorda.\nScrivigli qui, dal tuo iPhone o su Telegram."))
                 .font(Theme.body(12.5)).foregroundStyle(Theme.soft).multilineTextAlignment(.center).padding(.top, 8)
             Card(padding: 16) {
                 VStack(alignment: .leading, spacing: 8) {
@@ -1027,8 +1032,8 @@ public struct SetupView: View {
     private func moveProblem(_ problem: String?) -> String? {
         switch problem {
         case nil: return nil
-        case "channel"?: return l("{name} has no phone or Telegram to talk through yet. Pair one in its full settings first; in the background there is no Terminal window to talk in.",
-                                  "{name} non ha ancora un telefono né Telegram con cui parlare. Abbinane uno dalle impostazioni complete; in background non c'è una finestra del Terminale in cui farlo.")
+        case "channel"?: return l("Update Briglia to chat here, or pair an iPhone or Telegram in the full settings.",
+                                  "Aggiorna Briglia per scrivere qui oppure abbina un iPhone o Telegram nelle impostazioni complete.")
         case "not_known"?: return l("Briglia could not read its pairing data. Nothing was changed. Try again in a moment.", "Briglia non è riuscito a leggere i dati di abbinamento. Non è stato cambiato nulla. Riprova tra poco.")
         case "could_not_save"?: return l("Briglia could not save this. Nothing was changed. Try again.", "Briglia non è riuscito a salvare. Non è stato cambiato nulla. Riprova.")
         case "supervised"?: return WindowModel.otherRunner(l)
@@ -1060,8 +1065,8 @@ public struct SetupView: View {
                       : l("Right now {name} runs in a Terminal window and stops when that window closes. This app can keep it running in the background and start it when you log in.",
                           "Ora {name} è in esecuzione in una finestra del Terminale e si ferma quando la chiudi. Questa app può tenerlo in funzione in background e avviarlo quando accedi."))
                 .font(Theme.body(12.5)).foregroundStyle(Theme.ink).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true).padding(.top, 14)
-            Text(l("{name} restarts once. Your conversation is kept. From then on you talk to it from your iPhone or Telegram, not in that window. It keeps the tool folders it used in Terminal; other settings your Terminal adds are not carried over.",
-                   "{name} si riavvia una volta. La conversazione resta. Da quel momento gli parli dal tuo iPhone o da Telegram, non in quella finestra. Mantiene le cartelle degli strumenti che usava nel Terminale; le altre impostazioni aggiunte dal Terminale non vengono trasferite."))
+            Text(l("{name} restarts once. Your conversation is kept. It keeps the tool folders it used in Terminal; other settings your Terminal adds are not carried over.",
+                   "{name} si riavvia una volta. La conversazione resta. Mantiene le cartelle degli strumenti che usava nel Terminale; le altre impostazioni aggiunte dal Terminale non vengono trasferite."))
                 .font(Theme.body(11.5)).foregroundStyle(Theme.soft).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true).padding(.top, 12)
             if let text = moveProblem(problem) {
                 Text(text).font(Theme.body(11.5)).foregroundStyle(Theme.warn).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true).padding(.top, 10)
@@ -1139,10 +1144,11 @@ public struct SetupView: View {
                  : d.state == "off" ? l("{name} is ready", "{name} è pronto")
                  : d.state == "moving" ? l("{name} is moving to the background…", "{name} sta passando in background…")
                  : l("{name} is on", "{name} è acceso")).font(Theme.title(23)).foregroundStyle(Theme.ink).padding(.top, 12)
-            Text(d.noChannel ? l("Pair your iPhone or Telegram so you can talk to {name}.", "Abbina il tuo iPhone o Telegram per parlare con {name}.")
+            Text(d.noChannel ? l("Update Briglia to chat here, or pair your iPhone or Telegram.", "Aggiorna Briglia per scrivere qui oppure abbina il tuo iPhone o Telegram.")
+                 : d.chat ? l("You can also pair your iPhone or Telegram.", "Puoi anche abbinare il tuo iPhone o Telegram.")
                  : d.state == "off" ? l("Turn it on from Briglia's window whenever you like.", "Accendilo dalla finestra di Briglia quando vuoi.")
                  : d.state == "moving" ? l("It restarts once. This takes a moment; you can close this window.", "Si riavvia una volta. Ci vuole un momento; puoi chiudere questa finestra.")
-                 : l("Say hello from your iPhone or Telegram.", "Salutalo dal tuo iPhone o da Telegram."))
+                 : l("Update Briglia to chat on this Mac.", "Aggiorna Briglia per scrivere da questo Mac."))
                 .font(Theme.body(12.5)).foregroundStyle(Theme.soft).padding(.top, 8)
             Card(padding: 16) {
                 VStack(alignment: .leading, spacing: 11) {
@@ -1167,7 +1173,10 @@ public struct SetupView: View {
             Spacer(minLength: 10)
             HStack(spacing: 10) {
                 Spacer()
-                if d.noChannel {
+                if d.chat {
+                    Button(l("Pair iPhone or Telegram…", "Abbina iPhone o Telegram…")) { send(.pair) }.buttonStyle(Pill(filled: false))
+                    primaryButton(d.turnsOn ? l("Turn on and chat", "Accendi e scrivi") : l("Open chat", "Apri chat"))
+                } else if d.noChannel {
                     Button(l("Later", "Più tardi")) { send(.finish) }.buttonStyle(Pill(filled: false))
                     primaryButton(l("Pair…", "Abbina…"))
                 } else {

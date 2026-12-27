@@ -21,15 +21,17 @@ public enum Checks {
         if a.hostedEstablished { return nil }
         if !a.hostedConsent { return .consent }
         if a.permissionsPassed == nil { return .permissions }
-        let telegram: Bool?, phones: Int?, saved: Bool?
+        let telegram: Bool?, phones: Int?, saved: Bool?, chat: Bool?
         if let r = running {
+            chat = r.chat
             telegram = r.telegram; phones = r.phonesPaired; saved = r.phoneSwitchSaved
         } else {
+            chat = facts?.chat
             telegram = facts?.telegram; phones = facts?.phonesPaired; saved = facts?.phoneSwitchSaved
         }
-        if telegram == true { return nil }
+        if chat == true || telegram == true { return nil }
         if let p = phones, let s = saved, p >= 1, s { return nil }
-        if telegram == nil || phones == nil || saved == nil { return .notKnown }
+        if chat == nil || telegram == nil || phones == nil || saved == nil { return .notKnown }
         return .channel
     }
 }

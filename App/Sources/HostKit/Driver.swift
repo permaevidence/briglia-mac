@@ -38,10 +38,22 @@ public struct DriverConfig: Sendable {
         self.extraEnvironment = extraEnvironment; self.starterExecutable = starterExecutable; self.exitStarter = exitStarter
     }
 
-    static func liveStarter(_ path: String) -> Bool {
-        guard let image = Proc.image(of: getpid()),
-              Spawn.cdhash(of: image, runningFile: path) != nil else { return false }
-        return Proc.image(of: getpid()) == image
+    // The exchange moves the running executable. Only the current transaction can
+    // name its second location. The journal's "other" string is for logging only.
+    static func liveStarter(_ path: String, hash: String, updater: UpdateSwapper?,
+                            runningHash: (String) -> String?) -> Bool {
+        if runningHash(path) == hash { return true }
+        guard let updater, let t = UpdateTransactionFile.read(updater.paths).value,
+              t.schema == 1, t.unfinished, t.replacement == nil,
+              t.previous?.starterCDHash == hash,
+              URL(fileURLWithPath: t.installed).appendingPathComponent(UpdateStagedCheck.starterPath).path == path,
+              case .open(let folder) = updater.openUnpacked(t) else { return false }
+        defer { close(folder) }
+        guard let base = UpdateSwapper.folderPath(folder) else { return false }
+        let moved = URL(fileURLWithPath: base).appendingPathComponent(t.appName)
+            .appendingPathComponent(UpdateStagedCheck.starterPath).path
+        return Driver.resolved(moved).utf8.elementsEqual(moved.utf8) && runningHash(moved) == hash
+            && UpdateTransactionFile.read(updater.paths).value?.txn == t.txn
     }
 
     /// The configuration of the real starter (and, in a lab build, of the lab's).
@@ -53,7 +65,16 @@ public struct DriverConfig: Sendable {
         config.expectedDataRoot = Flavor.expectedDataRoot(home: home)
         config.standardFolders = Flavor.addsStandardFolders
         config.readsShell = Flavor.readsShell
-        config.runnerParent = { liveStarter(starterExecutable) }
+        let paths = config.paths
+        let updater = updatePolicy.map { UpdateSwapper(paths: paths, policy: $0, proofs: .system()) }
+        let original = Proc.image(of: getpid()).flatMap { Spawn.cdhash(of: $0, runningFile: starterExecutable) }
+        config.runnerParent = {
+            guard let original, let image = Proc.image(of: getpid()),
+                  liveStarter(starterExecutable, hash: original, updater: updater, runningHash: {
+                      Spawn.cdhash(of: image, runningFile: $0)
+                  }) else { return false }
+            return Proc.image(of: getpid()) == image
+        }
         if let policy = updatePolicy {
             config.updaterConfigured = !policy.releaseKeys.isEmpty && policy.bundleID == Flavor.bundleID && policy.starterID == Flavor.hostLabel
         }
@@ -437,6 +458,12 @@ public final class Driver: @unchecked Sendable {
             records.adoption = .value(adoption)
         }
         obs.answering = owner?.core
+        // A Terminal process may predate an upgrade or downgrade. A move
+        // launches the installed executable, so ask that copy about chat.
+        if owner != nil, !adoption.hostedEstablished, forRequest || records.pending.value?.kind == .move {
+            // A move can wait long for a task to end. The launch asks once more.
+            obs.answering?.chat = discover(adoption, fresh: forRequest, maxAge: 5)?.facts.chat
+        }
         // A pairing start with its child ready needs the child's phone ids (the baseline, then a new phone): read
         // from the child's own `phone` status. A list it cannot read stays "not known".
         if let pending = records.pending.value, pending.kind == .pairing, pending.phase == .code, ownAlive, obs.answering != nil {
@@ -472,7 +499,7 @@ public final class Driver: @unchecked Sendable {
                 stoppedDiscovery = intent
                 fresh = discover(adoption, fresh: true)
             } else if forRequest || records.pending.value != nil {
-                fresh = discover(adoption)
+                fresh = discover(adoption, fresh: !adoption.hostedEstablished)
             } else if mayLaunch {
                 fresh = discover(adoption, maxAge: records.launch.value?.hold == nil ? 5 : 60)
             } else if config.runnerParent != nil, obs.intent.value?.desired == .stopped,
@@ -1133,6 +1160,10 @@ public final class Driver: @unchecked Sendable {
         guard let version = Finder.version(of: adoption.executable, environment: environment(for: adoption, nonce: nil)),
               Finder.isAtLeast(version, config.minimumVersion) else { return fail("executable:version") }
         guard let current = discover(adoption, fresh: true) else { return fail("discover") }
+        if purpose == .ordinary, !adoption.hostedEstablished {
+            guard current.version == version,
+                  Checks.mayStartOrdinary(adoption, running: nil, facts: current.facts) == nil else { return false }
+        }
         var plan: RunnerLaunch?
         if purpose == .ordinary, let intent = intent.value, current.runner != nil,
            current.version.utf8.elementsEqual(version.utf8),

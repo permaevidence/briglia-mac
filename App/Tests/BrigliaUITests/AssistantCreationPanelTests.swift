@@ -183,8 +183,10 @@ final class AssistantCreationPanelTests: XCTestCase {
         XCTAssertEqual(it.message(panel.phase), "Creazione dell’assistente…")
         XCTAssertFalse(f.lifetime.isRetired)
         XCTAssertNil(en.create(from: en.draft.display) { XCTFail() })
+        XCTAssertNil(panel.created)
         await work.value
         XCTAssertEqual(panel.phase, .applied)
+        XCTAssertEqual(panel.created?.profile, "work")
         XCTAssertEqual(en.message(panel.phase), "Cafe\u{301}  \"月\" was created and is starting.")
         XCTAssertEqual(it.message(panel.phase), "Cafe\u{301}  \"月\" è stato creato e si sta avviando.")
         XCTAssertTrue(f.lifetime.isRetired)

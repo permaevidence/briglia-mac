@@ -29,6 +29,8 @@ final class AssistantCreationPanel: ObservableObject {
     private(set) var phase = Phase.editing
     /// Create found no fresh status. Nothing was sent and the form stays.
     private(set) var waiting = false
+    /// The new assistant, once the computer has confirmed it.
+    private(set) var created: (profile: String, generation: String)?
     private var keeps = true
     /// Nothing is kept after Cancel, or once the assistant may exist.
     var typed: AssistantTyped? { keeps && phase != .submitting ? draft.typed : nil }
@@ -179,7 +181,9 @@ final class AssistantCreationPanel: ObservableObject {
         }
         guard phase == .submitting else { return }
         switch outcome {
-        case .applied: finish(.applied)
+        case .applied(let profile, let generation, _):
+            created = (profile, generation)
+            finish(.applied)
         case .rejected(let failure): finish(.refused(failure))
         case .unconfirmed: finish(.unconfirmed)
         }

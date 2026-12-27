@@ -1,4 +1,5 @@
 import Foundation
+import StarterCore
 
 /// What the window can learn about the starter. Each request gets a fresh connection with exactly the requirement
 /// supplied here. Losing a reply is evidence of neither a different build nor a failed launch.
@@ -7,6 +8,10 @@ public struct UpdateStarter: Sendable {
     public var request: @Sendable (String, HostRequest) async -> HostReply?
     public var launches: @Sendable () -> Launches?
     public var restore: @Sendable () async -> Bool
+    package typealias Roster = (revision: Int, generations: [String: String])
+    package var roster: @Sendable (Snapshot) -> Roster? = { _ in nil }
+    var status: @Sendable (Snapshot) -> [String: Any]? = { UpdateStarter.liveStatus($0) }
+    var tools = UpdateTools.system
     #if DRIVER
     var injectMismatch: @Sendable () -> Bool = { VMRun.take("proof_c") }
     #endif
@@ -15,6 +20,41 @@ public struct UpdateStarter: Sendable {
                 request: @escaping @Sendable (String, HostRequest) async -> HostReply?,
                 launches: @escaping @Sendable () -> Launches?, restore: @escaping @Sendable () async -> Bool) {
         self.enabled = enabled; self.request = request; self.launches = launches; self.restore = restore
+    }
+
+    // The displaced starter has forgotten the runner. Its published snapshot
+    // can identify First, but even a new XPC connection can return old activity.
+    private static func liveStatus(_ s: Snapshot) -> [String: Any]? {
+        guard let a = s.adoption, let owner = s.owner, let image = Proc.image(of: owner.pid),
+              Spawn.cdhash(of: image, runningFile: a.executable) != nil else { return nil }
+        let result = AppSocket.request(["type": "host_status", "display_activity_api": 1],
+            on: DataRoot(a.dataRoot).socket, expecting: "host_status_result", ref: UpdateNotice.freshID(),
+            limit: 2, verifyPeer: { fd in
+                guard let peer = AppSocket.peer(fd), !peer.stopped, peer.pid == owner.pid,
+                      peer.startTime == owner.startTime, peer.ppid > 1 else { return false }
+                return Proc.image(of: peer.pid) == image
+            })
+        guard case .success(let reply) = result, Proc.image(of: owner.pid) == image else { return nil }
+        return reply
+    }
+
+    func allIdle(_ s: Snapshot, roster: Roster) -> Bool {
+        guard let first = s.owner, let reply = status(s),
+              reply["error"] == nil, reply["refused"] == nil,
+              reply["ok"] == nil || JSONValue.bool(reply["ok"]) == true,
+              let owner = OwnerStatus.decode(reply), owner.ownerKind == "host", owner.pid == first.pid,
+              owner.startTime == first.startTime, owner.instanceID == first.instanceID,
+              (owner.image ?? 0) > 0, owner.image == first.image, owner.dataRoot == s.adoption?.dataRoot,
+              owner.supervisor == true, owner.runner == first.runner, owner.activity?.state == .idle,
+              JSONValue.bool((reply["task"] as? [String: Any])?["active"]) == false,
+              let activity = AssistantDisplayActivity(reply["display_activity"]),
+              activity.mainGeneration == owner.runner?.mainGeneration,
+              activity.mainGeneration == roster.generations["default"], activity.revision == roster.revision,
+              activity.extras.count + 1 == roster.generations.count else { return false }
+        // The display maps unrecognised words to off. Here they must block.
+        return activity.extras.allSatisfy {
+            roster.generations[$0.id] == $0.generation && ["free", "off", "failed"].contains($0.word)
+        }
     }
 
     /// The run already in progress at the switch belongs to the baseline. A subsequent run still starting or
@@ -48,7 +88,7 @@ public struct UpdateStarter: Sendable {
 }
 
 public enum UpdateSwitchResult: Equatable, Sendable {
-    case done, waiting, damaged, reopen, keptPrevious, replacementFailed
+    case done, waiting, waitingForIdle, damaged, reopen, keptPrevious, replacementFailed
 }
 
 extension UpdateSwapper {
@@ -139,18 +179,25 @@ extension UpdateSwapper {
         if let previous, old != new, let reply = await starter.request(previous, .snapshot) {
             // A missed reply on an earlier pass may have been transient. The old starter still has time to
             // finish its task, however long that takes.
-            if t.switchedAt != nil, !markSwitched(&t) { return .waiting }
-            guard let snapshot = reply.snapshot, snapshot.recordsReadable, snapshot.pending == nil else { return .waiting }
+            if t.starterRestarts != 3 || reply.snapshot?.pending != nil {
+                if t.switchedAt != nil, !markSwitched(&t) { return .waiting }
+            }
+            guard reply.code == "ok", let snapshot = reply.snapshot, snapshot.recordsReadable, snapshot.pending == nil else { return .waiting }
             // The starter can exit before the reply. Save the baseline before asking, and pin the request too.
             if t.starterRuns == nil, let runs = starter.launches()?.runs {
                 t.starterRuns = runs
                 guard UpdateTransactionFile.write(t, paths) else { return .waiting }
             }
             guard await starter.enabled() else { return waitDisabled(&t) }
-            // A lost reply, "nothing" or a refusal leaves both copies. Next pass authenticates again and asks
-            // again only if the previous starter still answers with no pending operation.
-            if await starter.request(previous, .beginSwitch)?.code == "recorded" {
+            // Only the specific refusal of the two affected builds can lead
+            // to a restart. A missing reply always leaves the job alone.
+            let answer = await starter.request(previous, .beginSwitch)
+            if answer?.code == "recorded" {
                 _ = markSwitched(&t)
+            } else if answer?.code == "refused", answer?.refusal == "supervised", answer?.snapshot?.pending == nil,
+                      snapshot.owner?.runner?.hasExtras == true, snapshot.owner?.supervisor == true,
+                      needsRestart(t.previous.version) {
+                return await restartPrevious(&t, starter, previous, snapshot, holding: hold)
             }
             return .waiting
         }
@@ -179,7 +226,62 @@ extension UpdateSwapper {
         #if DRIVER
         if injectedMismatch && mismatch { VMRun.proved("C mismatch rollback") }
         #endif
-        switch rollbackStarter(&t, reason: failed ? "starter_launches" : "proof_c", holding: hold) {
+        return await failedProof(&t, starter, reason: failed ? "starter_launches" : "proof_c", holding: hold)
+    }
+
+    private func needsRestart(_ version: String) -> Bool {
+        #if DRIVER
+        if version == "1.0.1" { return true }
+        #endif
+        return version == "0.1.6" || version == "0.1.7"
+    }
+
+    private func restartPrevious(_ t: inout UpdateTransaction, _ starter: UpdateStarter, _ previous: String,
+                                 _ before: Snapshot, holding hold: UpdateLockHold) async -> UpdateSwitchResult {
+        guard let id = before.starter, !id.isEmpty, before.ownerIsOwnChild, before.ownerParentedHere == true,
+              let roster = starter.roster(before),
+              let reply = await starter.request(previous, .snapshot), reply.code == "ok", let s = reply.snapshot,
+              s.starter == id, s.observed == true, s.recordsReadable, !s.shuttingDown, s.pending == nil,
+              s.adoption == before.adoption, s.adoption != nil, s.ownerIsOwnChild, s.ownerParentedHere == true,
+              s.owner?.instanceID == before.owner?.instanceID, s.owner?.runner == before.owner?.runner,
+              s.owner?.supervisor == true else { return .waitingForIdle }
+        let started = Driver.monotonicSeconds()
+        guard starter.allIdle(s, roster: roster) else {
+            if t.switchedAt != nil { _ = markSwitched(&t) }
+            return .waitingForIdle
+        }
+        guard await starter.enabled() else { return waitDisabled(&t) }
+        guard AssistantDisplayActivity.fresh(started, now: Driver.monotonicSeconds()),
+              JSONFile.read(PendingOperation.self, at: paths.pending) == .absent else { return .waiting }
+        let attempts = t.starterRestarts ?? 0
+        let observed = now()
+        if attempts >= 3 {
+            let since = t.switchedAt ?? observed
+            guard markSwitched(&t, since: since), observed.timeIntervalSince(since) >= 300 else { return .waiting }
+            return await failedProof(&t, starter, reason: "proof_c", holding: hold)
+        }
+        guard attempts >= 0, t.starterRestartAt.map({ observed.timeIntervalSince($0) >= 30 }) ?? (attempts == 0),
+              hold.claim(for: paths) else { return .waiting }
+        defer { hold.unclaim() }
+        t.starterRestarts = attempts + 1
+        t.starterRestartAt = observed
+        t.phase = .switched
+        t.switchedAt = attempts == 2 ? observed : nil
+        guard UpdateTransactionFile.write(t, paths), stopAt?("restartRequested") != true else { return .waiting }
+        // A directory flush can take time. If work began meanwhile, spend
+        // the reservation but leave the job alone.
+        guard starter.allIdle(s, roster: roster),
+              JSONFile.read(PendingOperation.self, at: paths.pending) == .absent else { return .waitingForIdle }
+        // KeepAlive starts the installed build after the old starter's normal
+        // shutdown. Only its recorded child receives SIGTERM. Proof C still
+        // requires a separate authenticated reply, whatever launchctl says.
+        _ = starter.tools.run("/bin/launchctl", ["kill", "SIGTERM", "gui/\(getuid())/\(Flavor.hostLabel)"], 5)
+        return .waiting
+    }
+
+    private func failedProof(_ t: inout UpdateTransaction, _ starter: UpdateStarter, reason: String,
+                             holding hold: UpdateLockHold) async -> UpdateSwitchResult {
+        switch rollbackStarter(&t, reason: reason, holding: hold) {
         case .rolledBack: return await restore(&t, starter)
         case .damaged: return .damaged
         case .failed, .verified: return .waiting
