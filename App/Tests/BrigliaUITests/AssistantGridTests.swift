@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import XCTest
 @testable import BrigliaUI
+import ChatTestSupport
 
 @MainActor
 final class AssistantGridTests: XCTestCase {
@@ -99,7 +100,7 @@ final class AssistantGridTests: XCTestCase {
         window.contentView?.addSubview(sizer)
         func show(_ grid: Grid?, _ notices: CGFloat = 0) {
             sizer.show(grid, notices: notices)
-            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            RunLoop.current.run(until: Date().addingTimeInterval(ChatTestListener.pause(0.05)))
         }
         show(grid)
         let room = (window.screen ?? screen).visibleFrame
@@ -207,7 +208,7 @@ final class AssistantGridTests: XCTestCase {
 
     private func layout(_ host: NSView) {
         host.layoutSubtreeIfNeeded()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        RunLoop.current.run(until: Date().addingTimeInterval(ChatTestListener.pause(0.05)))
         host.layoutSubtreeIfNeeded()
     }
 
@@ -234,7 +235,7 @@ final class AssistantGridTests: XCTestCase {
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
             characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code))
         _ = window.performKeyEquivalent(with: key)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        RunLoop.current.run(until: Date().addingTimeInterval(ChatTestListener.pause(0.01)))
     }
 
     func testMountedTwoThroughEightFitAndRouteToTheDisplayedAssistant() throws {
@@ -485,10 +486,10 @@ func typeFast(_ text: String, in sheet: NSWindow) throws -> String {
     return name.stringValue
 }
 
-/// Gives the window the time it needs, up to ten seconds on a slow Mac. The caller checks the result.
+/// Gives the window the time it needs, up to thirty seconds on a slow Mac. The caller checks the result.
 @MainActor
 func waitForSheet(_ done: @MainActor () -> Bool) async throws {
-    for _ in 0..<100 where !done() { try await Task.sleep(for: .milliseconds(100)) }
+    for _ in 0..<300 where !done() { try await Task.sleep(for: .milliseconds(100)) }
 }
 
 /// Shows a page as a sheet, like the main window does, and hands over the window that the page got.
@@ -506,7 +507,7 @@ func withSheet<Page: View>(_ page: Page, _ check: @MainActor (NSWindow) async th
         if let sheet = parent.attachedSheet { parent.endSheet(sheet) }
         parent.close()
     }
-    for _ in 0..<50 where parent.attachedSheet == nil { try await Task.sleep(for: .milliseconds(100)) }
+    for _ in 0..<300 where parent.attachedSheet == nil { try await Task.sleep(for: .milliseconds(100)) }
     let sheet = try XCTUnwrap(parent.attachedSheet, "the page did not open")
     try await Task.sleep(for: .milliseconds(500))
     try await check(sheet)

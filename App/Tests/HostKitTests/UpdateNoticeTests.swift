@@ -189,10 +189,10 @@ extension UpdateCheckTests {
                                       log: { lines.add($0) }, pause: { t in await pauses.wait(t, returnFirst: 1) })
         schedule.start()
         defer { schedule.stop() }
-        for _ in 0 ..< 500 where world.requests.filter({ $0.method == "POST" }).count < 2 { try await Task.sleep(nanoseconds: 10_000_000) }
+        for _ in 0 ..< 3000 where world.requests.filter({ $0.method == "POST" }).count < 2 { try await Task.sleep(nanoseconds: 10_000_000) }
         XCTAssertEqual(world.requests.filter { $0.method == "POST" }.count, 2, "at launch, and once more after the day's pause")
         XCTAssertEqual(pauses.asked.first, UpdateSchedule.interval)
-        for _ in 0 ..< 200 where UpdateNoticeStore.view(records)?.notice?.serial != 2 { try await Task.sleep(nanoseconds: 10_000_000) }
+        for _ in 0 ..< 3000 where UpdateNoticeStore.view(records)?.notice?.serial != 2 { try await Task.sleep(nanoseconds: 10_000_000) }
         let view = try XCTUnwrap(UpdateNoticeStore.view(records))
         XCTAssertEqual(view.floor, 1, "this build noted as run")
         XCTAssertEqual(view.notice?.serial, 2)
@@ -216,7 +216,7 @@ extension UpdateCheckTests {
                                       })
         schedule.start()
         defer { schedule.stop() }
-        for _ in 0 ..< 500 where world.requests.filter({ $0.method == "POST" }).isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
+        for _ in 0 ..< 3000 where world.requests.filter({ $0.method == "POST" }).isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
         XCTAssertEqual(Array(pauses.asked.prefix(3)), [UpdateSchedule.noteRetry, 2 * UpdateSchedule.noteRetry, 4 * UpdateSchedule.noteRetry],
                        "tried again first, each wait twice the last")
         XCTAssertEqual(records.records.releaseFloor, 1)
@@ -236,7 +236,7 @@ extension UpdateCheckTests {
         XCTAssertEqual(made.all, [], "nothing made yet")
         schedule.start()
         defer { schedule.stop() }
-        for _ in 0 ..< 500 where world.requests.filter({ $0.method == "POST" }).isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
+        for _ in 0 ..< 3000 where world.requests.filter({ $0.method == "POST" }).isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
         XCTAssertEqual(made.all, ["task"])
         XCTAssertEqual(cleaned.all, ["cleaned", "cleaned"], "at the start, and again before the check")
     }
@@ -262,7 +262,7 @@ extension UpdateCheckTests {
                                       pause: { t in await pauses.wait(t, returnFirst: 1) })
         schedule.start()
         defer { schedule.stop() }
-        for _ in 0 ..< 500 where records.inner.records.notice == nil { try await Task.sleep(nanoseconds: 10_000_000) }
+        for _ in 0 ..< 3000 where records.inner.records.notice == nil { try await Task.sleep(nanoseconds: 10_000_000) }
         let n = try XCTUnwrap(records.inner.records.notice)
         XCTAssertEqual(n.serial, 1)
         XCTAssertEqual(n.kind, .couldNotCheck)

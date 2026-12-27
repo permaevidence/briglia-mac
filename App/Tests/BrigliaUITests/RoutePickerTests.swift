@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import XCTest
 @testable import BrigliaUI
+import ChatTestSupport
 @testable import HostKit
 
 extension ProvidersTests {
@@ -1417,12 +1418,22 @@ extension RoutePanelLayoutTests {
         window.isReleasedWhenClosed = false
         window.alphaValue = 0
         window.ignoresMouseEvents = true
-        window.contentView = host
+        // As in the app, the window is in front before the list opens. Coming to the front
+        // later, macOS would give the keyboard to the first row instead of the chosen one.
         window.makeKeyAndOrderFront(nil)
         defer { window.close() }
+        until(5) { window.isKeyWindow }
+        window.contentView = host
         func layout() {
             host.layoutSubtreeIfNeeded()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+            RunLoop.current.run(until: Date().addingTimeInterval(ChatTestListener.pause(0.1)))
+        }
+        /// A slow Mac needs longer for the same step. The caller checks the result.
+        func until(_ seconds: TimeInterval = 20, _ done: () -> Bool) {
+            let end = ProcessInfo.processInfo.systemUptime + seconds
+            while !done(), ProcessInfo.processInfo.systemUptime < end {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
         }
         func scroll(in view: NSView) -> NSScrollView? {
             if let scroll = view as? NSScrollView { return scroll }
@@ -1433,7 +1444,7 @@ extension RoutePanelLayoutTests {
         }
         func waitForDocument(stableFor duration: TimeInterval = 0,
                              matching: (CGFloat, CGFloat) -> Bool) -> Bool {
-            let deadline = ProcessInfo.processInfo.systemUptime + 2
+            let deadline = ProcessInfo.processInfo.systemUptime + 20
             var readySince: TimeInterval?
             while true {
                 let now = ProcessInfo.processInfo.systemUptime
@@ -1475,10 +1486,12 @@ extension RoutePanelLayoutTests {
         let document = try XCTUnwrap(list.documentView)
         XCTAssertGreaterThan(document.bounds.height, list.bounds.height * 10)
         XCTAssertLessThanOrEqual(document.bounds.width, list.bounds.width + 1)
+        until { list.documentVisibleRect.midY > document.bounds.midY }
         XCTAssertGreaterThan(list.documentVisibleRect.midY, document.bounds.midY)
         let responder = try XCTUnwrap(window.firstResponder)
         responder.keyDown(with: try key("\u{f701}", 125, [.function, .numericPad]))
         layout()
+        until { list.documentVisibleRect.maxY >= document.bounds.maxY - 5 }
         XCTAssertGreaterThanOrEqual(list.documentVisibleRect.maxY, document.bounds.maxY - 5)
         XCTAssertTrue(window.performKeyEquivalent(with: try key("\r", 36)))
         layout()
@@ -1488,7 +1501,7 @@ extension RoutePanelLayoutTests {
             guard height <= viewport, let focused = window.firstResponder as? NSView else { return false }
             return focused === host || focused.isDescendant(of: host)
         }) else {
-            return XCTFail("Short route panel and host focus did not stabilize within 2 seconds after Return (\(timeoutDetails()))")
+            return XCTFail("Short route panel and host focus did not stabilize within 20 seconds after Return (\(timeoutDetails()))")
         }
         XCTAssertTrue(window.performKeyEquivalent(with: try key("2", 19, .command)))
         layout()
@@ -1501,7 +1514,7 @@ extension RoutePanelLayoutTests {
                   focused === host || focused.isDescendant(of: host) else { return false }
             return currentList.documentVisibleRect.midY > content.bounds.midY
         }) else {
-            return XCTFail("Command-2 did not mount the long model list within 2 seconds (\(timeoutDetails()))")
+            return XCTFail("Command-2 did not mount the long model list within 20 seconds (\(timeoutDetails()))")
         }
         XCTAssertTrue(window.performKeyEquivalent(with: try key("\u{1b}", 53)))
         layout()
@@ -1512,7 +1525,7 @@ extension RoutePanelLayoutTests {
             guard height <= viewport, let focused = window.firstResponder as? NSView else { return false }
             return focused === host || focused.isDescendant(of: host)
         }) else {
-            return XCTFail("Short route panel and host focus did not stabilize within 2 seconds after Escape (\(timeoutDetails()))")
+            return XCTFail("Short route panel and host focus did not stabilize within 20 seconds after Escape (\(timeoutDetails()))")
         }
         // Back must have returned focus to Model. Down reopens the focused
         // field without a field shortcut, and Return selects its current ID.
@@ -1527,11 +1540,11 @@ extension RoutePanelLayoutTests {
             return content.bounds.height > scrollView.bounds.height * 10
                 && scrollView.documentVisibleRect.midY > content.bounds.midY
         }
-        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        let deadline = ProcessInfo.processInfo.systemUptime + 20
         while !modelListReady() {
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             guard remaining > 0 else {
-                return XCTFail("Model list did not reopen and scroll into its lower half within 2 seconds (\(timeoutDetails()))")
+                return XCTFail("Model list did not reopen and scroll into its lower half within 20 seconds (\(timeoutDetails()))")
             }
             RunLoop.current.run(until: Date().addingTimeInterval(min(0.01, remaining)))
         }

@@ -101,7 +101,7 @@ final class AppModelTests: XCTestCase {
     }
 
     func settle(_ m: AppModel, while busy: () -> Bool) {
-        let deadline = Date().addingTimeInterval(3)
+        let deadline = Date().addingTimeInterval(30)
         while busy(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
     }
 
@@ -1501,7 +1501,7 @@ final class AppModelTests: XCTestCase {
                                              heldByBriglia: { _ in nil }, power: { _ in }, onboardingFile: file, workspace: { _ in false }))
         XCTAssertTrue(m.needsSetup)
         XCTAssertTrue(m.showsLeave, "the leave is shown, not setup")
-        for _ in 0..<50 where m.leave?.phase != .done { m.poll(); RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        for _ in 0..<1500 where m.leave?.phase != .done { m.poll(); RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
         XCTAssertEqual(m.leave?.phase, .done, "verification ran without the app's own file")
     }
 

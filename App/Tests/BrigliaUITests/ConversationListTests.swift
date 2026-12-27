@@ -3,6 +3,7 @@ import Darwin
 import SwiftUI
 import XCTest
 @testable import BrigliaUI
+import ChatTestSupport
 
 private enum TrialMessages {
     static func make(_ range: Range<Int>) -> [ChatRow] {
@@ -70,7 +71,7 @@ final class ConversationListTests: XCTestCase {
     }
 
     private func settle(_ list: ConversationList) {
-        RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        RunLoop.current.run(until: Date().addingTimeInterval(ChatTestListener.pause(0.02)))
         list.layoutSubtreeIfNeeded()
         list.window?.displayIfNeeded()
     }

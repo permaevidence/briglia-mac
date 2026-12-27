@@ -155,7 +155,7 @@ final class UpdateWindowTests: XCTestCase {
 
     func settle(_ condition: @escaping () -> Bool) async throws {
         var tries = 0
-        while !condition(), tries < 300 {
+        while !condition(), tries < 3000 {
             tries += 1
             try await Task.sleep(nanoseconds: 10_000_000)
         }

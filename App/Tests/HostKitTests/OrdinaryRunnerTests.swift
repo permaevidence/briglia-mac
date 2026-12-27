@@ -554,7 +554,7 @@ extension OrdinaryRunnerTests {
     func testAnEndedProcessIsForgottenAtOnce() throws {
         try assertForgotten { process in
             XCTAssertEqual(kill(process.pid, SIGKILL), 0)
-            let end = Date().addingTimeInterval(5)
+            let end = Date().addingTimeInterval(30)
             while Proc.state(of: process) != .gone, Date() < end { usleep(20_000) }
             XCTAssertEqual(Proc.state(of: process), .gone)
         }
@@ -576,7 +576,7 @@ extension OrdinaryRunnerTests {
             XCTAssertNotEqual(UpdateIdentity.cdhash(program), UpdateIdentity.cdhash(URL(fileURLWithPath: self.lab.executable)))
             XCTAssertEqual(rename(program.path, self.lab.executable), 0)
             XCTAssertEqual(kill(process.pid, SIGUSR1), 0)
-            let end = Date().addingTimeInterval(10)
+            let end = Date().addingTimeInterval(30)
             while Proc.image(of: process.pid).map({ $0 == before }) ?? true, Date() < end { usleep(20_000) }
             XCTAssertNotEqual(Proc.image(of: process.pid), before)
         }

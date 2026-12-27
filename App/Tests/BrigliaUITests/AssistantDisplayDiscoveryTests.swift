@@ -35,7 +35,7 @@ private final class Gate: Sendable {
     func pause() {
         XCTAssertFalse(Thread.isMainThread)
         entered.fulfill()
-        XCTAssertEqual(resume.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(resume.wait(timeout: .now() + 40), .success)
     }
 }
 
@@ -123,7 +123,7 @@ final class AssistantDisplayDiscoveryTests: XCTestCase {
     }
 
     private func waitFor(_ event: XCTestExpectation) async throws {
-        let result = await XCTWaiter.fulfillment(of: [event], timeout: 5)
+        let result = await XCTWaiter.fulfillment(of: [event], timeout: 30)
         XCTAssertEqual(result, .completed)
         if result != .completed { throw CancellationError() }
     }

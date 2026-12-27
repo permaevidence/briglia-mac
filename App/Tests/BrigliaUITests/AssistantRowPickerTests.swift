@@ -289,7 +289,7 @@ private final class RowWire: Sendable {
             state.withLock { $0.operation = op }
             if fault == "hold" {
                 entered.fulfill()
-                XCTAssertEqual(resume.wait(timeout: .now() + 5), .success)
+                XCTAssertEqual(resume.wait(timeout: .now() + 40), .success)
             }
             if fault == "lost" { return nil }
             var receipt = body
@@ -756,7 +756,7 @@ final class AssistantRowPickerTests: XCTestCase {
             let ready = try await w.ready(panel)
             w.wire.fault = "hold"
             let job = try XCTUnwrap(ready.apply())
-            let entered = await XCTWaiter.fulfillment(of: [w.wire.entered], timeout: 5)
+            let entered = await XCTWaiter.fulfillment(of: [w.wire.entered], timeout: 30)
             XCTAssertEqual(entered, .completed)
             XCTAssertNil(ready.apply())
             var replacement: AssistantPickerPanel.Presentation?

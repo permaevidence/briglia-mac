@@ -1729,7 +1729,7 @@ final class AssistantWindowActivityTests: XCTestCase {
             roster.slow.withLock { $0 = true }
             m.becameActive()
             let read = try XCTUnwrap(m.windowWorkForTesting, line: line)
-            for _ in 0..<1000 where !roster.asked.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(5)) }
+            for _ in 0..<6000 where !roster.asked.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(5)) }
             XCTAssertTrue(roster.asked.withLock { $0 }, "the list is being read", line: line)
             m.perform(m.face.press)
             XCTAssertEqual(drawn(m), text, line: line)

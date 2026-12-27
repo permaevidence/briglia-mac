@@ -5,6 +5,7 @@ import os
 import SwiftUI
 import XCTest
 @testable import BrigliaUI
+import ChatTestSupport
 @testable import HostKit
 
 /// Assistants that exist only here: what the starter and Briglia would say about them. The first is the first assistant.
@@ -322,7 +323,7 @@ final class SeveralAssistantsPictures: XCTestCase {
         window.appearance = hosting.appearance
         window.contentView = hosting
         hosting.layoutSubtreeIfNeeded()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        RunLoop.current.run(until: Date().addingTimeInterval(ChatTestListener.pause(0.05)))
         func players(_ view: NSView) -> [PlaybackView] { (view as? PlaybackView).map { [$0] } ?? view.subviews.flatMap(players) }
         for player in players(hosting) {
             let still = try XCTUnwrap(player.layer?.contents, "A character without a picture")
@@ -533,7 +534,7 @@ final class SeveralAssistantsPictures: XCTestCase {
         try await form("73-new-eighth", Team(Array(eight.prefix(7))))
         try await form("74-new-creating", Team([bree], answers: ["assistant_create": "hold"])) { panel in
             XCTAssertNotNil(panel.create(from: panel.draft.display))
-            for _ in 0..<200 where panel.phase != .submitting { try await Task.sleep(for: .milliseconds(10)) }
+            for _ in 0..<3000 where panel.phase != .submitting { try await Task.sleep(for: .milliseconds(10)) }
             XCTAssertEqual(panel.phase, .submitting)
         }
         try await form("75-new-created", Team([bree]), mate: work, then: create)

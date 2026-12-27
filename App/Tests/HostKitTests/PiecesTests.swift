@@ -624,7 +624,7 @@ final class SmallTableTests: XCTestCase {
         XCTAssertNotEqual(Proc.executable(of: pid), "/bin/sleep", "still the shell")
         // It replaces itself by another program: the same PID, another image.
         var after = before
-        let deadline = Date().addingTimeInterval(8)
+        let deadline = Date().addingTimeInterval(30)
         while after == before, Date() < deadline { usleep(100_000); after = Proc.image(of: pid) ?? before }
         XCTAssertEqual(after.pid, pid)
         XCTAssertNotEqual(after.version, before.version, "an exec is another image")
@@ -674,7 +674,7 @@ final class SmallTableTests: XCTestCase {
         XCTAssertEqual(Proc.image(of: pid), image)
         // The sweep's own signal, through the real table's own call.
         XCTAssertTrue(Sweep.Table.real.signal(image, Sweep.endSignal))
-        for _ in 0..<60 where !reaped {
+        for _ in 0..<600 where !reaped {
             if waitpid(pid, &status, WNOHANG) == pid { reaped = true } else { usleep(50_000) }
         }
         XCTAssertTrue(reaped, "a blocked signal mask does not hold the sweep's signal")

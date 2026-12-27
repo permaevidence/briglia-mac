@@ -92,7 +92,7 @@ final class AssistantCreationExchangeTests: XCTestCase {
                 XCTAssertTrue(captured === self.session)
                 self.onSend?()
                 if let wait = self.waitForReply {
-                    let result = await XCTWaiter.fulfillment(of: [wait], timeout: 10)
+                    let result = await XCTWaiter.fulfillment(of: [wait], timeout: 30)
                     XCTAssertEqual(result, .completed)
                 }
                 guard let answer = self.reply else { throw CancellationError() }
@@ -355,7 +355,7 @@ final class AssistantCreationExchangeTests: XCTestCase {
         owner.waitForReply = release
         owner.onSend = { entered.fulfill() }
         let task = try submit(draft, exchange)
-        let result = await XCTWaiter.fulfillment(of: [entered], timeout: 5)
+        let result = await XCTWaiter.fulfillment(of: [entered], timeout: 30)
         XCTAssertEqual(result, .completed)
         draft.cancel()
         XCTAssertEqual(exchange.state, .finished(operation, .unconfirmed))

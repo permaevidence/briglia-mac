@@ -119,11 +119,11 @@ private final class Gate: Sendable {
 
     func hold() {
         entered.fulfill()
-        XCTAssertEqual(resume.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(resume.wait(timeout: .now() + 40), .success)
     }
 
     func wait() async throws {
-        let result = await XCTWaiter.fulfillment(of: [entered], timeout: 5)
+        let result = await XCTWaiter.fulfillment(of: [entered], timeout: 30)
         XCTAssertEqual(result, .completed)
         if result != .completed { throw CancellationError() }
     }

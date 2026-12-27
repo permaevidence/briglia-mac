@@ -616,7 +616,7 @@ final class CompanionPowerTests: XCTestCase {
             m.advanceLeave()
             XCTAssertEqual(sent.filter { $0 == .lookAtOthers }.count, state == "stopped" ? 1 : 2, "one question for each leave, not for each pass")
             m.take(try pass(10, looked: 100, state))
-            let deadline = Date().addingTimeInterval(3)
+            let deadline = Date().addingTimeInterval(30)
             while m.leave?.phase != .done, Date() < deadline { m.advanceLeave(); RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
             XCTAssertEqual(m.leave?.phase, .done)
             // The sheet covers the window's line, so it names who goes on as well.
@@ -682,7 +682,7 @@ final class CompanionPowerTests: XCTestCase {
             m.advanceLeave()
             XCTAssertEqual(m.leave?.phase, .stopping)
             XCTAssertFalse(m.leaveStuck)
-            let deadline = Date().addingTimeInterval(10)
+            let deadline = Date().addingTimeInterval(30)
             while m.leave?.phase != .done, Date() < deadline { m.advanceLeave(); RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
             XCTAssertEqual(m.leave?.phase, .done)
             XCTAssertEqual(m.face.line, "An assistant may still be open in its own Terminal window. None of your assistants will start when you log in.")

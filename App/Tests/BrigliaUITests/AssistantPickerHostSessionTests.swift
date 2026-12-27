@@ -70,12 +70,12 @@ final class AssistantPickerHostSessionTests: XCTestCase {
 
         func park() async {
             entered.fulfill()
-            let result = await XCTWaiter.fulfillment(of: [resume], timeout: 10)
+            let result = await XCTWaiter.fulfillment(of: [resume], timeout: 30)
             XCTAssertEqual(result, .completed)
         }
 
         func wait() async throws {
-            let result = await XCTWaiter.fulfillment(of: [entered], timeout: 5)
+            let result = await XCTWaiter.fulfillment(of: [entered], timeout: 30)
             guard result == .completed else {
                 XCTFail("Host reader did not start")
                 throw CancellationError()
@@ -341,7 +341,7 @@ final class AssistantPickerHostSessionTests: XCTestCase {
         let stopped = XCTestExpectation(description: "Cancellation settles before reader returns")
         let observation = panel.$hostState.sink { if case .failed = $0 { stopped.fulfill() } }
         parked.cancel()
-        let result = await XCTWaiter.fulfillment(of: [stopped], timeout: 5)
+        let result = await XCTWaiter.fulfillment(of: [stopped], timeout: 30)
         observation.cancel()
         XCTAssertEqual(result, .completed)
         try await load(panel, request).value

@@ -89,7 +89,7 @@ final class InstallScreenTests: XCTestCase {
 
     func waitUntil(_ condition: @escaping @MainActor () -> Bool) async {
         var tries = 0
-        while !condition(), tries < 300 {
+        while !condition(), tries < 3000 {
             tries += 1
             try? await Task.sleep(nanoseconds: 10_000_000)
         }

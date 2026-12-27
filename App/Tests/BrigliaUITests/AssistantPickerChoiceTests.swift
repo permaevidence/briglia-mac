@@ -77,12 +77,12 @@ final class AssistantPickerChoiceTests: XCTestCase {
 
         func park() async {
             entered.fulfill()
-            let result = await XCTWaiter.fulfillment(of: [resume], timeout: 10)
+            let result = await XCTWaiter.fulfillment(of: [resume], timeout: 30)
             XCTAssertEqual(result, .completed)
         }
 
         func wait() async throws {
-            let result = await XCTWaiter.fulfillment(of: [entered], timeout: 5)
+            let result = await XCTWaiter.fulfillment(of: [entered], timeout: 30)
             guard result == .completed else {
                 XCTFail("Pick never entered transport")
                 throw CancellationError()

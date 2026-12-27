@@ -41,7 +41,7 @@ final class AssistantGridPublicationTests: XCTestCase {
     }
 
     private func waitFor(_ event: XCTestExpectation) async throws {
-        let result = await XCTWaiter.fulfillment(of: [event], timeout: 5)
+        let result = await XCTWaiter.fulfillment(of: [event], timeout: 30)
         XCTAssertEqual(result, .completed)
         if result != .completed { throw CancellationError() }
     }

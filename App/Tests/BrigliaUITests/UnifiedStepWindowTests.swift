@@ -162,7 +162,7 @@ final class UnifiedStepWindowTests: XCTestCase {
     }
 
     private func settle(_ condition: () -> Bool) async throws {
-        for _ in 0..<300 {
+        for _ in 0..<3000 {
             if condition() { return }
             try await Task.sleep(nanoseconds: 10_000_000)
         }

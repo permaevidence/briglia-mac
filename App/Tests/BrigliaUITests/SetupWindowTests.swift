@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import XCTest
 @testable import BrigliaUI
+import ChatTestSupport
 
 final class SetupWindowTests: XCTestCase {
     @MainActor
@@ -68,7 +69,7 @@ extension XCTestCase {
         window.makeKeyAndOrderFront(nil)
         defer { window.close() }
         host.layoutSubtreeIfNeeded()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        RunLoop.current.run(until: Date().addingTimeInterval(ChatTestListener.pause(0.05)))
         events.removeAll()
         beforeReturn()
         let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
@@ -77,7 +78,7 @@ extension XCTestCase {
                                                 characters: "\r", charactersIgnoringModifiers: "\r",
                                                 isARepeat: false, keyCode: 36))
         _ = window.performKeyEquivalent(with: key)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        RunLoop.current.run(until: Date().addingTimeInterval(ChatTestListener.pause(0.05)))
         return events
     }
 }

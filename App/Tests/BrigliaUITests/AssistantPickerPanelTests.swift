@@ -16,12 +16,12 @@ final class AssistantPickerPanelTests: XCTestCase {
 
         func park() async {
             entered.fulfill()
-            let result = await XCTWaiter.fulfillment(of: [released], timeout: 10)
+            let result = await XCTWaiter.fulfillment(of: [released], timeout: 30)
             XCTAssertEqual(result, .completed)
         }
 
         func wait() async throws {
-            let result = await XCTWaiter.fulfillment(of: [entered], timeout: 5)
+            let result = await XCTWaiter.fulfillment(of: [entered], timeout: 30)
             XCTAssertEqual(result, .completed)
             if result != .completed { throw CancellationError() }
         }

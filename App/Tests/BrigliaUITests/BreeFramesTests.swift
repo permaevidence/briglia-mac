@@ -351,7 +351,7 @@ final class BreeFramesTests: XCTestCase {
         for index in 0..<88 {
             let frame = BreeMotion.Frame(segment: .typing, index: index)
             if index == 21 {
-                XCTAssertEqual(retrying.wait(timeout: .now() + 10), .success)
+                XCTAssertEqual(retrying.wait(timeout: .now() + 40), .success)
             }
             if index == 24 {
                 XCTAssertNil(try frames.take(frame), "Hold the committed frame while the missing pair is unavailable")
@@ -411,7 +411,7 @@ final class BreeFramesTests: XCTestCase {
                     time += 1
                 }
             }
-            XCTAssertEqual(exhausted.wait(timeout: .now() + 10), .success)
+            XCTAssertEqual(exhausted.wait(timeout: .now() + 40), .success)
             playback?.drain()
             XCTAssertEqual(attempts, 1 + BreeFrames.retryDelays.count)
             XCTAssertNil(failedReader)

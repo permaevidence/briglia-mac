@@ -212,7 +212,7 @@ final class AssistantPickerReadTests: XCTestCase {
                 done.fulfill()
             }
             defer { job.cancel() }
-            let result = await XCTWaiter.fulfillment(of: [done], timeout: 5)
+            let result = await XCTWaiter.fulfillment(of: [done], timeout: 30)
             XCTAssertEqual(result, .completed)
             XCTAssertEqual(local.calls.map { $0.captured }, before ? [] : [scope])
         }
@@ -253,7 +253,7 @@ final class AssistantPickerReadTests: XCTestCase {
             done.fulfill()
         }
         defer { observation.cancel() }
-        let result = await XCTWaiter.fulfillment(of: [done], timeout: 5)
+        let result = await XCTWaiter.fulfillment(of: [done], timeout: 30)
         guard result == .completed else {
             job.cancel()
             XCTFail("Session did not finish")

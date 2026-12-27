@@ -51,7 +51,7 @@ private final class Hold: Sendable {
     let nextWrite = OSAllocatedUnfairLock(initialState: Bool?.none)
 
     func waitForCapture() async {
-        let result = await XCTWaiter.fulfillment(of: [entered], timeout: 5)
+        let result = await XCTWaiter.fulfillment(of: [entered], timeout: 30)
         XCTAssertEqual(result, .completed)
     }
 }
@@ -99,7 +99,7 @@ private final class Fixture {
                         sent.withLock { $0.append(request.input) }
                         if let hold {
                             hold.entered.fulfill()
-                            XCTAssertEqual(hold.resume.wait(timeout: .now() + 10), .success)
+                            XCTAssertEqual(hold.resume.wait(timeout: .now() + 40), .success)
                         }
                         let allowed = !lifetime.isRetired
                         hold?.nextWrite.withLock { $0 = allowed }

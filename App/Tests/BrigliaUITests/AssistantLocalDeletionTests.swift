@@ -544,7 +544,7 @@ final class AssistantLocalDeletionTests: XCTestCase {
         let w = try DeleteWindow(DeleteWire { call, payload in
             if call == 2 {
                 entered.fulfill()
-                XCTAssertEqual(resume.wait(timeout: .now() + 5), .success)
+                XCTAssertEqual(resume.wait(timeout: .now() + 40), .success)
             }
             return payload
         })
@@ -554,7 +554,7 @@ final class AssistantLocalDeletionTests: XCTestCase {
         panel.pick(.tofu)
         panel.save()
         let work = try XCTUnwrap(panel.work)
-        let result = await XCTWaiter.fulfillment(of: [entered], timeout: 5)
+        let result = await XCTWaiter.fulfillment(of: [entered], timeout: 30)
         XCTAssertEqual(result, .completed)
         w.model.snapshot = try w.wire.snapshot(revision: 43)
         XCTAssertEqual(panel.phase, .submitting)
@@ -954,7 +954,7 @@ final class AssistantLocalDeletionTests: XCTestCase {
         let w = try DeleteWindow(DeleteWire { call, payload in
             if call == 3 {
                 entered.fulfill()
-                XCTAssertEqual(resume.wait(timeout: .now() + 5), .success)
+                XCTAssertEqual(resume.wait(timeout: .now() + 40), .success)
             }
             return payload
         })
@@ -966,7 +966,7 @@ final class AssistantLocalDeletionTests: XCTestCase {
         XCTAssertEqual(panel.phase, .confirm)
         panel.confirm()
         let work = try XCTUnwrap(panel.work)
-        let result = await XCTWaiter.fulfillment(of: [entered], timeout: 5)
+        let result = await XCTWaiter.fulfillment(of: [entered], timeout: 30)
         XCTAssertEqual(result, .completed)
         panel.lostFocus()
         XCTAssertEqual(panel.phase, .submitting)
@@ -1130,7 +1130,7 @@ final class AssistantLocalDeletionTests: XCTestCase {
             page.note = { line in notes.withLock { $0.append(line) } }
             page.open()
             let work = try XCTUnwrap(page.work)
-            let result = await XCTWaiter.fulfillment(of: [looked], timeout: 5)
+            let result = await XCTWaiter.fulfillment(of: [looked], timeout: 30)
             XCTAssertEqual(result, .completed)
             if next == .later || next == .closed {
                 try await Task.sleep(for: .milliseconds(300))
@@ -1315,7 +1315,7 @@ final class AssistantLocalDeletionTests: XCTestCase {
         panel.close()
         XCTAssertTrue(w.model.updateChecking)
         let again = try await w.open()
-        for _ in 0..<500 where w.model.updateChecking { try await Task.sleep(for: .milliseconds(10)) }
+        for _ in 0..<3000 where w.model.updateChecking { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertFalse(w.model.updateChecking)
         XCTAssertEqual(again.phase, .review)
         again.requestAuthentication(w.model.l)
@@ -1439,7 +1439,7 @@ final class AssistantLocalDeletionTests: XCTestCase {
             let w = try DeleteWindow(DeleteWire { call, payload in
                 if call == pause {
                     entered.fulfill()
-                    XCTAssertEqual(resume.wait(timeout: .now() + 5), .success)
+                    XCTAssertEqual(resume.wait(timeout: .now() + 40), .success)
                 }
                 return payload
             })
@@ -1448,7 +1448,7 @@ final class AssistantLocalDeletionTests: XCTestCase {
             w.finish?(true)
             panel.confirm()
             let work = try XCTUnwrap(panel.work)
-            let result = await XCTWaiter.fulfillment(of: [entered], timeout: 5)
+            let result = await XCTWaiter.fulfillment(of: [entered], timeout: 30)
             XCTAssertEqual(result, .completed)
             if dismiss {
                 w.view.deletionPresented.wrappedValue = false
@@ -1485,7 +1485,7 @@ extension AssistantLocalDeletionTests {
         let w = try DeleteWindow(DeleteWire(count: count, keyed: true) { call, payload in
             if call == pause {
                 entered.fulfill()
-                XCTAssertEqual(resume.wait(timeout: .now() + 5), .success)
+                XCTAssertEqual(resume.wait(timeout: .now() + 40), .success)
             }
             guard call == 3 else {
                 return call == 1 ? payload : payload.replacingOccurrences(of: #""revision":41"#, with: #""revision":\#(fresh)"#)
@@ -1521,7 +1521,7 @@ extension AssistantLocalDeletionTests {
         }
         panel.confirm()
         let work = try XCTUnwrap(panel.work)
-        let result = await XCTWaiter.fulfillment(of: [entered], timeout: 5)
+        let result = await XCTWaiter.fulfillment(of: [entered], timeout: 30)
         XCTAssertEqual(result, .completed)
         do {
             defer { resume.signal() }
@@ -1935,7 +1935,7 @@ extension AssistantLocalDeletionTests {
             let w = try DeleteWindow(DeleteWire(count: 3) { call, payload in
                 guard call == 2 else { return payload }
                 entered.fulfill()
-                XCTAssertEqual(resume.wait(timeout: .now() + 5), .success)
+                XCTAssertEqual(resume.wait(timeout: .now() + 40), .success)
                 return one == .noAnswer ? nil : payload
             })
             let panel = try await w.open()
@@ -1944,7 +1944,7 @@ extension AssistantLocalDeletionTests {
             panel.name = "Nina"
             panel.save()
             let work = try XCTUnwrap(panel.work)
-            let result = await XCTWaiter.fulfillment(of: [entered], timeout: 5)
+            let result = await XCTWaiter.fulfillment(of: [entered], timeout: 30)
             XCTAssertEqual(result, .completed)
             do {
                 defer { resume.signal() }

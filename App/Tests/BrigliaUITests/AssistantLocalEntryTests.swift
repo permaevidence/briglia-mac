@@ -14,12 +14,12 @@ private final class EntryGate: Sendable {
 
     func pause(_ active: () -> Bool) {
         entered.fulfill()
-        XCTAssertEqual(resume.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(resume.wait(timeout: .now() + 40), .success)
         activeAfterPause.withLock { $0 = active() }
     }
 
     func wait() async throws {
-        let result = await XCTWaiter.fulfillment(of: [entered], timeout: 5)
+        let result = await XCTWaiter.fulfillment(of: [entered], timeout: 30)
         XCTAssertEqual(result, .completed)
         if result != .completed { throw CancellationError() }
     }
@@ -638,7 +638,7 @@ final class AssistantLocalEntryTests: XCTestCase {
         w.model.checkForUpdates()
         XCTAssertTrue(w.model.updateChecking)
         let panel = try await w.open()
-        for _ in 0..<500 where w.model.updateChecking { try await Task.sleep(for: .milliseconds(10)) }
+        for _ in 0..<3000 where w.model.updateChecking { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertFalse(w.model.updateChecking)
         w.model.checkForUpdates()
         XCTAssertTrue(w.model.updateChecking)

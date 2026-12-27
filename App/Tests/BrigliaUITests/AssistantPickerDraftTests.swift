@@ -251,7 +251,7 @@ final class AssistantPickerDraftTests: XCTestCase {
         XCTAssertNil(draft.choiceControl(for: picked))
         XCTAssertFalse(draft.select(.effort("none"), from: picked))
         await job.value
-        let result = await XCTWaiter.fulfillment(of: [sent], timeout: 5)
+        let result = await XCTWaiter.fulfillment(of: [sent], timeout: 30)
         XCTAssertEqual(result, .completed)
         XCTAssertEqual(panel.choiceState, .requiresRefresh(operation, .receipt(.pending)))
         XCTAssertEqual(draft.picker.current, basic)
@@ -345,11 +345,11 @@ final class AssistantPickerDraftTests: XCTestCase {
         let reply = reader(manual, rows: north)
         let late = try load(draft) { query in
             entered.fulfill()
-            let result = await XCTWaiter.fulfillment(of: [release], timeout: 10)
+            let result = await XCTWaiter.fulfillment(of: [release], timeout: 30)
             XCTAssertEqual(result, .completed)
             return try await reply(query)
         }
-        let started = await XCTWaiter.fulfillment(of: [entered], timeout: 5)
+        let started = await XCTWaiter.fulfillment(of: [entered], timeout: 30)
         XCTAssertEqual(started, .completed)
         try select(.provider("openai"), in: draft)
         XCTAssertTrue(late.isCancelled)

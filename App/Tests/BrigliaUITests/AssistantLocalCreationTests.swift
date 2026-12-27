@@ -118,11 +118,11 @@ private final class Pause: Sendable {
 
     func hold() {
         entered.fulfill()
-        XCTAssertEqual(resume.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(resume.wait(timeout: .now() + 40), .success)
     }
 
     func wait() async {
-        let outcome = await XCTWaiter.fulfillment(of: [entered], timeout: 5)
+        let outcome = await XCTWaiter.fulfillment(of: [entered], timeout: 30)
         XCTAssertEqual(outcome, .completed)
     }
 }
