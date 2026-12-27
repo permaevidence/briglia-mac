@@ -33,6 +33,17 @@ open class ChatTestListener {
         guard result == 0, Darwin.listen(listener, 8) == 0 else { throw POSIXError(.EADDRINUSE) }
     }
 
+    /// GitHub's shared Macs need several times as long as a real one.
+    package static let slow: Double = ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == nil ? 1 : 5
+    /// A short wait only lets the window catch up. From 0.3 s on, the test
+    /// means that length itself, for example an interruption.
+    package static func pause(_ seconds: Double) -> Double { seconds < 0.3 ? seconds * slow : seconds }
+    /// How long the main thread may be busy at once.
+    package static let smoothMS: Double = slow == 1 ? 50 : 500
+
+    /// Milliseconds. Only a busy Mac needs them.
+    private static let patience: Int32 = 10_000
+
     private func ready(_ fd: Int32, timeout: Int32 = 0) -> Bool {
         var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         return poll(&p, 1, timeout) > 0
@@ -41,16 +52,22 @@ open class ChatTestListener {
     package var hasConnection: Bool { ready(listener) }
     package var hasRequest: Bool { !pending.isEmpty || ready(client) }
 
-    package func accept() throws {
+    /// The app gives up a connection that stays silent, and then macOS refuses
+    /// to set its options. Like the CLI, go on to the next one.
+    /// `leaving`: the app is expected to turn this peer away at once.
+    package func accept(leaving: Bool = false) throws {
         hangUp()
-        guard ready(listener, timeout: 1000) else { throw POSIXError(.ETIMEDOUT) }
-        client = Darwin.accept(listener, nil, nil)
-        var one: Int32 = 1
-        var limit = timeval(tv_sec: 1, tv_usec: 0)
-        guard client >= 0,
-              setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) == 0,
-              setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size)) == 0
-        else { throw POSIXError(.ENOTCONN) }
+        while ready(listener, timeout: Self.patience) {
+            client = Darwin.accept(listener, nil, nil)
+            var one: Int32 = 1
+            var limit = timeval(tv_sec: 10, tv_usec: 0)
+            guard client >= 0 else { throw POSIXError(.ENOTCONN) }
+            if setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) == 0,
+               setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size)) == 0 { return }
+            hangUp()
+            if leaving { return }
+        }
+        throw POSIXError(.ETIMEDOUT)
     }
 
     package func hangUp() {
@@ -76,7 +93,7 @@ open class ChatTestListener {
 
     package func readRequest() throws -> [String: Any] {
         while pending.firstIndex(of: 10) == nil {
-            guard ready(client, timeout: 1000) else { throw POSIXError(.ETIMEDOUT) }
+            guard ready(client, timeout: Self.patience) else { throw POSIXError(.ETIMEDOUT) }
             var buffer = [UInt8](repeating: 0, count: 4096)
             let n = Darwin.read(client, &buffer, buffer.count)
             guard n > 0 else { throw POSIXError(.ECONNRESET) }

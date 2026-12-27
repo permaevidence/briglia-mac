@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
+import ChatTestSupport
 import XCTest
 @testable import BrigliaUI
 
@@ -36,9 +37,16 @@ private final class MountedChat {
         settle()
     }
 
+    /// For what the app does a little later on purpose, as the keyboard focus.
+    func until(_ condition: () -> Bool) -> Bool {
+        let end = Date().addingTimeInterval(20)
+        while !condition() && Date() < end { settle() }
+        return condition()
+    }
+
     func settle() {
         host.layoutSubtreeIfNeeded()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.04))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.04 * ChatTestListener.slow))
         host.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
     }
@@ -113,7 +121,7 @@ final class ChatWindowTests: XCTestCase {
         let chat = try MountedChat(screen)
         defer { chat.window.close() }
         let field = try XCTUnwrap(chat.find(ChatTextView.self))
-        XCTAssertTrue(chat.window.firstResponder === field)
+        XCTAssertTrue(chat.until { chat.window.firstResponder === field })
         XCTAssertNil(chat.control("Send"))
         let text = "  Caffè ☕️  "
         field.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
@@ -138,7 +146,7 @@ final class ChatWindowTests: XCTestCase {
         screen.draft = "別の下書き"
         chat.show(screen)
         let second = try XCTUnwrap(chat.find(ChatTextView.self))
-        XCTAssertTrue(chat.window.firstResponder === second)
+        XCTAssertTrue(chat.until { chat.window.firstResponder === second })
         XCTAssertEqual(second.string, screen.draft)
         second.insertText("！", replacementRange: NSRange(location: NSNotFound, length: 0))
         XCTAssertEqual(chat.events.last, .input(other, .edit(screen.draft + "！")))
@@ -198,7 +206,7 @@ final class ChatWindowTests: XCTestCase {
         screen.selected = .init(target: screen.assistants[1].id, epoch: 42)
         screen.files = []
         chat.show(screen)
-        let deadline = Date().addingTimeInterval(2)
+        let deadline = Date().addingTimeInterval(20)
         while chat.events.last != .input(old, .attach(urls)) && Date() < deadline { chat.settle() }
         XCTAssertEqual(chat.events.last, .input(old, .attach(urls)))
         XCTAssertNil(chat.control("Send"))

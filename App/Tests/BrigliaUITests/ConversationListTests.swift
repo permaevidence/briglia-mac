@@ -81,7 +81,7 @@ final class ConversationListTests: XCTestCase {
     }
 
     private func waitForRows(_ count: Int, in list: ConversationList) {
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(20)
         while hosts(list).count < count && Date() < deadline {
             RunLoop.current.run(until: Date().addingTimeInterval(0.002))
         }
@@ -140,7 +140,7 @@ final class ConversationListTests: XCTestCase {
         let start = ProcessInfo.processInfo.systemUptime
         let first = String(expected.lowerBound)
         let last = String(expected.upperBound - 1)
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(20)
         repeat {
             RunLoop.current.run(until: Date().addingTimeInterval(0.002))
             let current = hosts(list)

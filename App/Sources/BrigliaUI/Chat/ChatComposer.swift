@@ -120,11 +120,12 @@ struct ChatComposer: View {
                 .font(Theme.body(14 * scale)).monospacedDigit()
             // The newest at the right end, the time before it as dots.
             Canvas { context, size in
-                let step = 4.0, count = max(0, Int(size.width / step))
+                // All in Double: Swift before 6.4 finds a mix with CGFloat ambiguous.
+                let tall = Double(size.height), step = 4.0, count = max(0, Int(Double(size.width) / step))
                 let shown = Array(levels.suffix(count)), quiet = count - shown.count
                 for i in 0..<count {
-                    let height = i < quiet ? 2 : max(2, shown[i - quiet] * size.height)
-                    let bar = CGRect(x: Double(i) * step, y: (size.height - height) / 2, width: 2, height: height)
+                    let height: Double = i < quiet ? 2 : max(2, shown[i - quiet] * tall)
+                    let bar = CGRect(x: Double(i) * step, y: (tall - height) / 2, width: 2, height: height)
                     context.fill(Path(roundedRect: bar, cornerRadius: 1), with: .color(i < quiet ? Theme.line : Theme.chestnut))
                 }
             }

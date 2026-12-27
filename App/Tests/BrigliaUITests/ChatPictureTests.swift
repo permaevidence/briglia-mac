@@ -1,6 +1,7 @@
 #if DEBUG
 import AppKit
 import SwiftUI
+import ChatTestSupport
 import XCTest
 @testable import BrigliaUI
 
@@ -40,7 +41,7 @@ final class ChatPictureTests: XCTestCase {
         let height = document.frame.height
         var longest = 0.0
         func waitForImage(_ index: Int) throws {
-            let end = Date().addingTimeInterval(4)
+            let end = Date().addingTimeInterval(20)
             repeat {
                 let start = ProcessInfo.processInfo.systemUptime
                 RunLoop.current.run(until: Date().addingTimeInterval(0.002))
@@ -67,7 +68,7 @@ final class ChatPictureTests: XCTestCase {
         }
         XCTAssertTrue(hosts[59].rootView.pictures.isEmpty)
         XCTAssertNil(lastImage, "The original decoded thumbnail stayed resident after scrolling away")
-        XCTAssertLessThan(longest, 50)
+        XCTAssertLessThan(longest, ChatTestListener.smoothMS)
     }
 }
 #endif

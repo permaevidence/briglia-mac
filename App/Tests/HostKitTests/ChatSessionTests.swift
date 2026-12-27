@@ -29,7 +29,7 @@ final class ChatSessionTests: XCTestCase {
     }
 
     private func until(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) throws {
-        let end = Date().addingTimeInterval(1)
+        let end = Date().addingTimeInterval(10)
         while !condition() {
             if Date() >= end {
                 XCTFail("Expected observation did not arrive", file: file, line: line)
@@ -367,7 +367,7 @@ final class ChatSessionTests: XCTestCase {
     func testPeerVetoAndOversizeLine() throws {
         let server = try ChatTestServer()
         let refused = start(server) { _ in false }
-        try server.accept()
+        try server.accept(leaving: true)
         try until { last?.link == .unreachable }
         XCTAssertTrue(states.allSatisfy { $0.rows.isEmpty })
         refused.stop()

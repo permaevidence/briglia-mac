@@ -42,7 +42,7 @@ private final class SendLab {
         input(.send(text, screen.files))
     }
 
-    func wait(_ seconds: Double = 3, _ condition: () -> Bool) throws {
+    func wait(_ seconds: Double = 15, _ condition: () -> Bool) throws {
         let until = Date().addingTimeInterval(seconds)
         while !condition() {
             if Date() >= until { throw POSIXError(.ETIMEDOUT) }
@@ -50,7 +50,7 @@ private final class SendLab {
         }
     }
 
-    func settle(_ delay: Double = 0.1) { RunLoop.current.run(until: Date().addingTimeInterval(delay)) }
+    func settle(_ delay: Double = 0.1) { RunLoop.current.run(until: Date().addingTimeInterval(ChatTestListener.pause(delay))) }
 
     func hello(first: Int = 6, last: Int? = nil, unsettled: Bool = false, history: [[String: Any]] = [],
                privacy: Bool = false, next: String? = nil) throws {

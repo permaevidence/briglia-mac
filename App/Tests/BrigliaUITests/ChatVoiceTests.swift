@@ -85,10 +85,10 @@ private final class VoiceLab {
         try greet(history: history)
     }
 
-    func settle() { RunLoop.current.run(until: Date().addingTimeInterval(0.18)) }
+    func settle() { RunLoop.current.run(until: Date().addingTimeInterval(0.18 * ChatTestListener.slow)) }
 
     func wait(_ condition: () -> Bool) throws {
-        let until = Date().addingTimeInterval(4)
+        let until = Date().addingTimeInterval(20)
         while !condition() {
             if Date() >= until { throw POSIXError(.ETIMEDOUT) }
             RunLoop.current.run(until: Date().addingTimeInterval(0.005))

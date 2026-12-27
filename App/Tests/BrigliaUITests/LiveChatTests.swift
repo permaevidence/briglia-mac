@@ -104,13 +104,13 @@ final class LiveChatFixture {
     }
 
     func settle(_ delay: Double = 0.06) {
-        RunLoop.current.run(until: Date().addingTimeInterval(delay))
+        RunLoop.current.run(until: Date().addingTimeInterval(ChatTestListener.pause(delay)))
         host.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
     }
 
     func until(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) throws {
-        let end = Date().addingTimeInterval(4)
+        let end = Date().addingTimeInterval(20)
         while !condition() {
             if Date() > end {
                 XCTFail("Window did not reach the expected state: \(screen.field), \(screen.rows.count) rows, " +
@@ -648,7 +648,7 @@ final class LiveChatTests: XCTestCase {
             let since = 1_700_000_000 + i
             try a.status(started: since)
             if i.isMultiple(of: 5) { try a.line(a.message("Live \(i)")) }
-            let end = Date().addingTimeInterval(2)
+            let end = Date().addingTimeInterval(20)
             repeat {
                 let start = ProcessInfo.processInfo.systemUptime
                 w.settle(0.001)
@@ -660,7 +660,7 @@ final class LiveChatTests: XCTestCase {
         }
         longest = max(longest, list.longestPieceMS)
         print("CHAT-LIVE longest main thread piece (ms) \(longest)")
-        XCTAssertLessThanOrEqual(longest, 50)
+        XCTAssertLessThanOrEqual(longest, ChatTestListener.smoothMS)
         XCTAssertEqual(w.screen.rows.last?.text, "Live 100")
         XCTAssertEqual(w.screen.assistant?.unread, .count(20))
     }

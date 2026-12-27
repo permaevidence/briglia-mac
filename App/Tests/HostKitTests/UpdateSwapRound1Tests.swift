@@ -154,6 +154,9 @@ extension UpdateInstallTests {
                                                  expectedCDHash: "00", requirement: "anchor apple", limit: 1, guardProgram: Self.guardProgram))
         XCTAssertLessThan(Date().timeIntervalSince(started), 6)
         let pid = try XCTUnwrap(Int32(String(decoding: try Data(contentsOf: pidFile), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)))
+        // macOS removes it a moment after its end. By itself it would run for 30 s.
+        let gone = Date().addingTimeInterval(5)
+        while kill(pid, 0) == 0 && Date() < gone { usleep(10_000) }
         XCTAssertEqual(kill(pid, 0), -1, "the child is gone")
         XCTAssertEqual(errno, ESRCH)
         // Proof A's runner: the same deadline, no grace after it.
