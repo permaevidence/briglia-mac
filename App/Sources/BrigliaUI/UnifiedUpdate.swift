@@ -28,6 +28,12 @@ struct UpdateRow: Equatable, Sendable {
     var warning = false
     /// Only says that a check failed. The chat leaves this to Settings.
     var onlyCheckFailed = false
+
+    /// The update was asked for. Only its Cancel is left to press.
+    var canBeCancelled: Bool {
+        if case .cancel? = button?.command { return true }
+        return false
+    }
 }
 
 /// The app supplies its verified offer, routing and check predicates. Rendering
@@ -127,7 +133,8 @@ struct UnifiedUpdate: Equatable, Sendable {
                 return UpdateRow(line: running, button: cancel)
             }
         }
-        if checkNowFailed || answer == .checkFailed { return checkFailure }
+        // What an earlier check found stays; Settings says below it that this one failed.
+        if (checkNowFailed || answer == .checkFailed) && digest == nil && !engineOffered { return checkFailure }
         if route.asksEngine, let shown, let outcome = shown.outcome, shown.settledRecently(at: now) {
             let changed = shown.steps.contains { $0.state == .superseded || $0.outcome == .superseded }
             switch changed ? .superseded : outcome {

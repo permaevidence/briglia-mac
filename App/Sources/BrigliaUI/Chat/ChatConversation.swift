@@ -9,6 +9,7 @@ struct ChatConversation: NSViewRepresentable {
     let work: ChatScreen.Work?
     let previewTyping: Bool
     let page: ChatPage?
+    let more: ChatRow.More?
     let id: ChatScreen.ID
     let send: (ChatEvent) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -18,6 +19,8 @@ struct ChatConversation: NSViewRepresentable {
             send(.older(id))
         })
         list.outgoing = { [send, id] key, action in send(.input(id, .outgoing(key, action))) }
+        list.more = more
+        list.showMore = { [send, id] in send(.input(id, .more($0))) }
         if page != nil { list.seen = { [send, id] in send(.seen(id, $0)) } }
         return list
     }
@@ -27,6 +30,7 @@ struct ChatConversation: NSViewRepresentable {
             ChatWorking(character: character, label: $0.label(l), scale: scale, reduceMotion: reduceMotion, preview: previewTyping,
                         since: page == nil ? nil : $0.since, l: l)
         }
+        list.more = more
         list.display(rows, scale: scale, working: working, publication: page)
     }
 }

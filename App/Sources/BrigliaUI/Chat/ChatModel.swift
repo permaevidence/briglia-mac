@@ -39,6 +39,8 @@ final class ChatModel: ObservableObject {
         var issue: ((L) -> String)?
         var notes: [(L) -> String] = []
         var continuations: [String] = []
+        /// The "Show more" that was pressed, until its part is here.
+        var more: (left: Int, state: ChatRow.More)?
         var noteSession = UUID()
         var preparingFiles: [UUID: Int] = [:]
         var copying: String?
@@ -357,6 +359,7 @@ final class ChatModel: ObservableObject {
             chat.issue = nil
             chat.notes = []
             chat.continuations = []
+            chat.more = nil
             chat.acknowledged = []
             chat.announced = []
             chat.seen = nil
@@ -408,7 +411,8 @@ final class ChatModel: ObservableObject {
             }
             chat.page = page
             chat.acknowledged.removeAll { page.index[$0.id] != nil }
-            chat.continuations.removeAll { line in page.rows.contains { $0.sender == .assistant && $0.text == line } }
+            chat.continuations.removeAll { page.parts.contains($0) }
+            if let more = chat.more, page.open.flatMap({ page.rows[$0].left }) != more.left { chat.more = nil }
             self.pump(chat)
             if !chat.beganReading {
                 chat.beganReading = page.greetingLastID != nil || page.version.cursor == nil
@@ -461,9 +465,15 @@ final class ChatModel: ObservableObject {
         }
         // Neither is a fault, and trying again would change nothing.
         if result.field == .unavailable, updating || active?.member.assistant.state == .starting { result.field = .waiting }
+        // The notice above speaks of the update that brings the chat, with its Cancel.
+        if result.field == .oldCLI, updating || face.update?.canBeCancelled == true { result.field = .waiting }
         result.page = active?.page
         result.rows = active?.page?.rows ?? []
         if result.page != nil { result.work = active?.work }
+        if let active {
+            result.more = !active.commands.contains("/continue") ? nil : active.more?.state
+                ?? (active.connected && active.work == nil && result.field == .write ? .ready : .busy)
+        }
         if let active { present(active, in: &result, l: L(lang, name: active.member.assistant.name)) }
         if let failure = active?.failure {
             result.failure = failure == .stop

@@ -200,6 +200,124 @@ extension UpdateCheckTests {
         XCTAssertTrue(lines.all.contains { $0.hasPrefix("update check: offer") })
     }
 
+    /// While checks fail the starter tries again after 5, 15 and 60 minutes and then every hour. A release that is not
+    /// offered yet is looked at again as soon as its wait is over.
+    func testWhenTheNextCheckComes() {
+        let now = Self.t0
+        func notice(_ outcome: UpdateCheckOutcome) -> UpdateNotice {
+            UpdateNotice(UpdateCheckReport(outcome: outcome, clockBehind: false, checkedAt: now), serial: 1)
+        }
+        let failed = notice(.couldNotCheck(.network("state_unreachable")))
+        var pace = UpdatePace()
+        XCTAssertEqual((0 ..< 5).map { _ in pace.next(after: failed, now: now) }, [300, 900, 3600, 3600, 3600])
+        XCTAssertEqual(pace.next(after: notice(.upToDate), now: now), UpdateSchedule.interval)
+        XCTAssertEqual(pace.next(after: nil, now: now), 300, "one that could not begin counts as failed, and the count began again")
+        XCTAssertEqual(pace.next(after: notice(.couldNotCheck(.records)), now: now), 900)
+        XCTAssertEqual(pace.next(after: notice(.couldNotCheck(.noReleaseKey)), now: now), UpdateSchedule.interval)
+        var kept = UpdateNotice(serial: 1, kind: .offer, checkedAt: now, version: "1.0.2", sequence: 2, digest: String(repeating: "a", count: 64))
+        kept.failure = "network:state_unreachable"
+        XCTAssertEqual(pace.next(after: kept, now: now), 3600, "an offer that a failed check left standing")
+
+        func waiting(_ left: TimeInterval?) -> TimeInterval {
+            pace.next(after: notice(.waiting(eligibleAt: left.map { now.addingTimeInterval($0) })), now: now)
+        }
+        XCTAssertEqual(waiting(4 * 3600), 4 * 3600 + 60)
+        XCTAssertEqual(waiting(-60), 900, "this Mac's clock is ahead: not again at once")
+        XCTAssertEqual(waiting(30 * 3600), UpdateSchedule.interval)
+        XCTAssertEqual(waiting(nil), UpdateSchedule.interval)
+    }
+
+    func testTheStarterChecksAgainSoonAfterAFailure() async throws {
+        let world = World()
+        oneProduct(world)
+        world.stateStatus["briglia-mac"] = 503
+        let records = UpdateRecordsFile(paths: recordsFolder())
+        let pauses = Pauses()
+        let schedule = UpdateSchedule(checker: checker(world, records: records, policy: policy(buildSequence: 1)), log: { _ in },
+                                      pause: { t in
+                                          // The server is back during the third wait.
+                                          if pauses.asked.count == 2 { world.stateStatus = [:] }
+                                          await pauses.wait(t, returnFirst: 3)
+                                      })
+        schedule.start()
+        defer { schedule.stop() }
+        for _ in 0 ..< 3000 where pauses.asked.count < 4 { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(pauses.asked, [300, 900, 3600, UpdateSchedule.interval])
+        XCTAssertEqual(UpdateNoticeStore.view(records)?.notice?.kind, .offer)
+    }
+
+    /// A plain check that got no answer leaves the offer an earlier one made, for the rest of its day. Anything the
+    /// authority said against it, a check bound to a click, and a build that already ran take it away.
+    func testACheckWithoutAnAnswerKeepsTheOffer() throws {
+        let day = UpdateNotice.offerLifetime
+        func publish(_ failure: UpdateCheckFailure, after: TimeInterval = 60, plain: Bool = true, later: Bool = false,
+                     floor: Int = 1) throws -> (UpdateNotice, UpdateRecordsMemory) {
+            var ran = UpdateRecords()
+            ran.releaseFloor = floor
+            let records = UpdateRecordsMemory(ran)
+            var offer = UpdateNotice(serial: try XCTUnwrap(UpdateNoticeStore.ticket(records)), kind: .offer, checkedAt: Self.t0,
+                                     version: "1.0.2", sequence: 2, digest: String(repeating: "a", count: 64))
+            offer.offerID = String(repeating: "b", count: 32)
+            offer.later = later
+            _ = UpdateNoticeStore.publish(offer, records)
+            var n = UpdateNotice(UpdateCheckReport(outcome: .couldNotCheck(failure), clockBehind: false, checkedAt: Self.t0.addingTimeInterval(after)),
+                                 serial: try XCTUnwrap(UpdateNoticeStore.ticket(records)))
+            n.keepsOffer = plain
+            guard case .published(let view) = UpdateNoticeStore.publish(n, records) else { throw CocoaError(.fileNoSuchFile) }
+            XCTAssertEqual(view.current?.serial, 2, "the check is settled either way")
+            return (try XCTUnwrap(view.notice), records)
+        }
+        let down = UpdateCheckFailure.network("state_unreachable")
+        let (kept, records) = try publish(down)
+        XCTAssertEqual(kept.kind, .offer)
+        XCTAssertEqual(kept.checkedAt, Self.t0, "its day does not begin again")
+        XCTAssertEqual(kept.offerID, String(repeating: "b", count: 32))
+        XCTAssertEqual(kept.failure, "network:state_unreachable")
+        XCTAssertTrue(kept.checkFailed)
+        XCTAssertNil(kept.keepsOffer)
+        XCTAssertEqual(kept.offered(now: Self.t0.addingTimeInterval(day - 1), floor: 1, buildVersion: "1.0.1")?.version, "1.0.2")
+        XCTAssertNil(kept.offered(now: Self.t0.addingTimeInterval(day), floor: 1, buildVersion: "1.0.1"))
+        // The next check that works says nothing of the failure.
+        var good = kept
+        good.serial = try XCTUnwrap(UpdateNoticeStore.ticket(records))
+        good.failure = nil
+        guard case .published(let view) = UpdateNoticeStore.publish(good, records) else { return XCTFail("not published") }
+        XCTAssertEqual(view.notice?.checkFailed, false)
+
+        XCTAssertEqual(try publish(down, after: day).0.kind, .couldNotCheck, "a day after its check")
+        XCTAssertEqual(try publish(down, after: -60).0.kind, .couldNotCheck, "a check that seems to lie in the future")
+        XCTAssertEqual(try publish(down, plain: false).0.kind, .couldNotCheck, "a click's own check")
+        XCTAssertEqual(try publish(down, later: true).0.kind, .couldNotCheck, "put off with Later")
+        XCTAssertEqual(try publish(down, floor: 2).0.kind, .couldNotCheck, "that build ran here")
+        for silent in ["manifest_timeout", "state_503"] {
+            XCTAssertEqual(try publish(.network(silent)).0.kind, .offer, silent)
+        }
+        for said in [UpdateCheckFailure.notEligible("withdrawn"), .state("current_withdrawn"), .notCurrent, .records,
+                     .network("manifest_404"), .network("manifest_unpublished"), .network("state_too_large")] {
+            XCTAssertEqual(try publish(said).0.kind, .couldNotCheck, said.code)
+        }
+    }
+
+    /// The authority names another release, or the same one, and then the connection is lost: only the same one is
+    /// still offered.
+    func testAnOfferTheAuthorityReplacedIsNotKept() async throws {
+        let world = World()
+        oneProduct(world)
+        world.answer = nil
+        for (digest, kind) in [(manifest(2).digest, UpdateNotice.Kind.offer), (String(repeating: "a", count: 64), .couldNotCheck)] {
+            var ran = UpdateRecords()
+            ran.releaseFloor = 1
+            let records = UpdateRecordsMemory(ran)
+            _ = UpdateNoticeStore.publish(UpdateNotice(serial: try XCTUnwrap(UpdateNoticeStore.ticket(records)), kind: .offer,
+                                                       checkedAt: clocks.wall.addingTimeInterval(-60), version: "1.0.2", sequence: 2, digest: digest), records)
+            let checked = await UpdateNoticeStore.checkAndPublish(checker(world, records: records, policy: policy(buildSequence: 1)))
+            XCTAssertEqual(checked?.notice.failure, "network:eligibility_503")
+            let stored = try XCTUnwrap(UpdateNoticeStore.view(records)?.notice)
+            XCTAssertEqual(stored.kind, kind)
+            XCTAssertNil(stored.named)
+        }
+    }
+
     /// Finding 5 (round 1): until this build is noted as run, the starter tries again (a minute, doubling) and checks
     /// nothing.
     func testTheStarterNotesItsBuildBeforeItChecks() async throws {

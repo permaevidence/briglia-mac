@@ -1,7 +1,7 @@
 import SwiftUI
 import HostKit
 
-public enum SettingsPane: String, CaseIterable, Sendable { case general, providers, keys, permissions, advanced }
+public enum SettingsPane: String, CaseIterable, Sendable { case general, channels, providers, keys, permissions, advanced }
 
 /// Everything the Settings window shows, as plain values.
 public struct SettingsState: Equatable, Sendable {
@@ -14,6 +14,8 @@ public struct SettingsState: Equatable, Sendable {
     public var keepAwakeEditable: Bool
     public var laptop: Bool
     public var version: String?
+    // iPhone & Telegram
+    public var channels = ChannelList()
     // API keys
     public var agentMail: AgentMail
     // Permissions
@@ -100,6 +102,8 @@ public struct SettingsState: Equatable, Sendable {
 
 public enum SettingsEvent: Equatable, Sendable {
     case pane(SettingsPane), keepAwake(Bool), language(Lang)
+    /// Settings › iPhone & Telegram: the pairing window, on its list or on one of its two ways.
+    case channels(PairingStart)
     case agentMailEdit, agentMailKey(String), agentMailSave, agentMailCancel, agentMailRemove, openAgentMail
     /// The Settings window was closed.
     case closed
@@ -121,7 +125,7 @@ public struct SettingsView: View {
     var lang: Lang
     var send: (SettingsEvent) -> Void
     var checkReference: Date?
-    public static let size = CGSize(width: 520, height: 430)
+    public static let size = CGSize(width: 600, height: 430)
 
     public init(state: SettingsState, lang: Lang, send: @escaping (SettingsEvent) -> Void = { _ in }) {
         self.state = state; self.lang = lang; self.send = send
@@ -132,6 +136,7 @@ public struct SettingsView: View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
                 tab(.general, "gearshape", l("General", "Generali"))
+                tab(.channels, "iphone", l("iPhone & Telegram", "iPhone e Telegram"))
                 tab(.providers, "sparkles", l("Providers", "Fornitori"))
                 tab(.keys, "key", l("API keys", "Chiavi API"))
                 tab(.permissions, "lock.shield", l("Permissions", "Permessi"))
@@ -143,6 +148,7 @@ public struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     switch state.pane {
                     case .general: general
+                    case .channels: ChannelsPaneView(list: state.channels, l: l) { send(.channels($0)) }
                     case .providers: ProvidersPaneView(pane: state.providers, lang: lang, name: state.name) { send(.provider($0)) }
                     case .keys: keys
                     case .permissions: permissions
@@ -182,11 +188,13 @@ public struct SettingsView: View {
         Button { send(.pane(pane)) } label: {
             VStack(spacing: 4) {
                 Image(systemName: symbol).font(.system(size: 17))
-                Text(title).font(Theme.body(11, weight: .medium))
+                Text(title).font(Theme.body(11, weight: .medium)).lineLimit(1).fixedSize()
             }
             .foregroundStyle(state.pane == pane ? Theme.chestnut : Theme.soft)
-            .frame(width: 92, height: 46)
+            .padding(.horizontal, 6).frame(minWidth: 84).frame(height: 46)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(state.pane == pane ? Theme.cream : .clear))
+            // Without it a click between the icon and the word does nothing.
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

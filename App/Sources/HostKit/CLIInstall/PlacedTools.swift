@@ -276,12 +276,15 @@ extension CLIInstaller {
     /// The release whose tools this app still owes (plan §21.7: an app that went away before the CLI recorded the setup
     /// layer as wanted asks again at its next launch): its own complete install, never given up, whose tools were
     /// neither confirmed recorded nor handed over (B2b round 1, note 4). Absent: none owed.
-    public static func toolsOwed(_ paths: HostPaths, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Stored<PlacedRelease> {
+    /// `failed`: one of them could not be installed. Then a recorded wish is not enough either.
+    public static func toolsOwed(_ paths: HostPaths, home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                                 failed: Bool = false) -> Stored<PlacedRelease> {
         switch InstallJournalFile.read(paths, home: home) {
         case .absent: return .absent
         case .notKnown: return .notKnown
         case .value(let journal):
-            guard journal.schema == InstallJournal.currentSchema, journal.phase == .complete, journal.abandoned == nil, journal.tools == nil,
+            guard journal.schema == InstallJournal.currentSchema, journal.phase == .complete,
+                  journal.abandoned == nil, journal.tools == nil || (failed && journal.tools == .marked),
                   let release = journal.supportedRelease else { return .absent }
             return .value(PlacedRelease(version: release.version, sequence: release.sequence))
         }

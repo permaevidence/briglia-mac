@@ -141,6 +141,7 @@ final class OutsideTests: XCTestCase {
         m.perform(.openFullSettings)
         XCTAssertEqual(opened, [.terminal(script)], "while Briglia is off, its own menu in Terminal")
         let text = (try? String(contentsOf: script, encoding: .utf8)) ?? ""
-        XCTAssertEqual(text, "#!/bin/zsh\nexec '/Users/matteo/.local/bin/briglia' menu\n")
+        // The page is told where the app's own access is recorded: Terminal's says nothing about it.
+        XCTAssertEqual(text, "#!/bin/zsh\nexport BRIGLIA_MENU_APP_RECORD='\(m.installPaths.adoption.path)'\nexec '/Users/matteo/.local/bin/briglia' menu\n")
     }
 }

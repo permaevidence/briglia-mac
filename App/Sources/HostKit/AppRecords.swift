@@ -26,6 +26,10 @@ public struct AppOnboarding: Codable, Equatable, Sendable {
     public var language: String?
     /// The Documents folder as the app last found it (`DocumentsAccess`); nil: not asked yet.
     public var documents: String?
+    /// "Not now" was chosen where the chat offers to connect an iPhone.
+    public var phoneOfferClosed: Bool?
+    /// A tool for documents and media could not be installed. Asked for again at the next launch, and said meanwhile.
+    public var toolsFailed: Bool?
     public static let termsVersion = 1
     public static let warningVersion = 1
 }

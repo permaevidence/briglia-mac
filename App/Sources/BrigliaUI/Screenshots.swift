@@ -69,9 +69,10 @@ public enum Screenshots {
     }
 
     static func main(_ name: String, _ snapshot: Snapshot?, background: BackgroundItem = .enabled, since: Int = 0,
-                     documents: DocumentsAccess = .allowed, update: String? = nil, installing: Bool = false,
+                     documents: DocumentsAccess = .allowed, update: String? = nil, installing: Bool = false, toolsFailed: Bool = false,
                      question: ((L) -> Question)? = nil) -> Shot {
         var input = WindowInput(snapshot: snapshot, background: background, sameViewFor: since, documents: documents)
+        input.toolsFailed = toolsFailed
         if update != nil || installing {
             input.update = UnifiedUpdate(selection: UpdateSelection(snapshot: snapshot, enabled: false, offerID: update),
                                          digest: update.map { _ in String(repeating: "d", count: 64) },
@@ -116,6 +117,12 @@ public enum Screenshots {
             setupDefault: .init(model: "deepseek/deepseek-v4.1-flash-1017", hostName: "Together", presetHostPin: true),
             serversDamaged: false, mediaVia: "openrouter", chatgptRoute: nil, chatgptPlanState: nil)
         state.providers.sheet = sheet
+        return state
+    }
+
+    static func channelsSettings(_ list: ChannelList) -> SettingsState {
+        var state = SettingsState(pane: .channels, name: "Bree")
+        state.channels = list
         return state
     }
 
@@ -176,12 +183,15 @@ public enum Screenshots {
                 $0.pending = .init(id: "m", kind: "move", phase: "handover", whenIdle: true, decision: "busy", targetOwned: false)
             }),
             main("05-banner-less-access", snap(view: "running", owner: on, own: true, permissions: "less")),
+            main("05c-banner-tools-failed", snap(view: "running", owner: on, own: true), toolsFailed: true),
             main("06-started-outside", snap(view: "another_owner", owner: owner(kind: "terminal_daemon"))),
             main("07-keep-awake-off", snap(view: "running", owner: owner(awake: false, confirmed: "no"), own: true)),
             main("07b-keep-awake-failed", snap(view: "running", owner: owner(awake: true, confirmed: "no"), own: true)),
             main("08-no-provider", snap(view: "running", owner: owner(mode: "setup"), own: true)),
             main("09-nothing-paired", snap(view: "running", owner: owner(telegram: false, phones: []), own: true)),
             main("10-starting", snap(view: "starting") { $0.launch = .init(phase: "running"); $0.stored = nil }),
+            main("10b-starting-slow", snap(view: "starting") { $0.launch = .init(phase: "running") }, since: 25),
+            main("10c-starting-slow-no-access", snap(view: "starting", permissions: "less") { $0.launch = .init(phase: "running") }, since: 25),
             main("11-turning-off", snap(view: "turning_off", owner: on, own: true) { $0.pending = .init(id: "x", kind: "stop", phase: "ending", targetOwned: true) }),
             main("11b-did-not-answer", snap(view: "did_not_answer", owner: nil) {
                 $0.launch = .init(phase: "running")
@@ -280,6 +290,8 @@ public enum Screenshots {
             setup("05b-run-in-the-background-busy", .move(busy: true, problem: nil), step: 3),
             setup("05c-run-in-the-background-no-channel", .move(busy: false, problem: "channel"), step: 3),
             setup("06-chat", .done(.init(state: "off", keepAwake: true, laptop: false, chat: true)), step: 4),
+            setup("06g-chat-missing", .done(.init(state: "off", keepAwake: true, laptop: false, chat: true, missing: [.access(some: false), .tools])), step: 4),
+            setup("06h-chat-loading", .done(.init(state: "off", keepAwake: true, laptop: true, chat: true, missing: [.toolsLoading])), step: 4),
             setup("06-done-on", .done(.init(state: "on", keepAwake: true, laptop: false)), step: 4),
             setup("06d-done-moving", .done(.init(state: "moving", keepAwake: true, laptop: false)), step: 4),
             setup("06b-done-still-in-terminal", .done(.init(state: "terminal", keepAwake: true, laptop: true)), step: 4),
@@ -311,6 +323,8 @@ public enum Screenshots {
             }()),
             settings("01b-general-keep-awake-off", SettingsState(pane: .general, name: "Bree", keepAwake: false, keepAwakeState: "off", version: "0.2.76")),
             settings("01c-general-starts-when-on", SettingsState(pane: .general, name: "Bree", keepAwake: true, keepAwakeState: "starts_when_on", version: "0.2.76")),
+            settings("05-iphone-telegram-none", channelsSettings(ChannelList(phones: [], telegram: false))),
+            settings("05b-iphone-telegram-both", channelsSettings(ChannelList(phones: [.init(id: nil, name: "Matteo's iPhone")], telegram: true, bot: "@bree_bot"))),
             settings("02-api-keys-none", SettingsState(pane: .keys, name: "Bree")),
             settings("02b-api-keys-adding", SettingsState(pane: .keys, name: "Bree", agentMail: .init(editing: true, key: "am_fixture_0000"))),
             settings("02c-api-keys-saved", SettingsState(pane: .keys, name: "Bree", agentMail: .init(last4: "x7Qd", inbox: "bree@agentmail.to", status: "saved_idle", assistantOn: true))),

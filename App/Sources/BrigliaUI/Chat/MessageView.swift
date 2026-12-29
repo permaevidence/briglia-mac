@@ -12,6 +12,8 @@ struct MessageView: View {
     var retry: (() -> Void)?
     var outgoing: ((String, ChatRow.Action) -> Void)?
     var missing: Set<Int> = []
+    var more: ChatRow.More?
+    var showMore: ((Int) -> Void)?
 
     private var user: Bool { row.sender == .user }
     private var contentWidth: CGFloat { user ? min(430, width * 0.84) : width }
@@ -42,6 +44,40 @@ struct MessageView: View {
         }
     }
 
+    /// Nobody has to press it: with the next answer it goes away. Its height
+    /// never changes, so nothing moves when the assistant starts to work.
+    private func moreButton(_ left: Int, _ state: ChatRow.More) -> some View {
+        let ready = state == .ready
+        let count = max(100, (left + 50) / 100 * 100).formatted(.number.locale(Locale(identifier: l("en_US", "it_IT"))))
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 10) {
+                Button { showMore?(left) } label: {
+                    HStack(spacing: 6) {
+                        Text(l("Show more", "Mostra altro"))
+                        Image(systemName: "chevron.down").font(.system(size: 9 * scale, weight: .bold))
+                    }
+                    .font(Theme.body(12.5 * scale, weight: .semibold))
+                    .foregroundStyle(ready ? Theme.chestnut : Theme.faint)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 6)
+                    .background { Capsule().strokeBorder(ready ? Theme.chestnut.opacity(0.45) : Theme.line, lineWidth: 1) }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!ready)
+                Text(state == .over ? l("The rest is no longer available.", "Il resto non è più disponibile.")
+                                    : l("about \(count) more characters", "ancora circa \(count) caratteri"))
+                    .font(Theme.body(11.5 * scale))
+                    .foregroundStyle(state == .busy ? Theme.faint : Theme.soft)
+            }
+            Text(l("Skip it if you don't need it: long texts dilute memory.", "Se non ti serve, saltalo: i testi lunghi diluiscono la memoria."))
+                .font(Theme.body(11.5 * scale))
+                .foregroundStyle(Theme.soft)
+                .opacity(ready ? 1 : 0)
+                .accessibilityHidden(!ready)
+        }
+    }
+
     private var message: some View {
         VStack(alignment: user ? .trailing : .leading, spacing: 7) {
             if !row.text.isEmpty {
@@ -54,9 +90,10 @@ struct MessageView: View {
                         .padding(.vertical, 10)
                         .background(Theme.cream, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 } else {
-                    Prose(text: row.text, l: l, scale: scale)
+                    Prose(text: row.cut ? row.text + "…" : row.text, l: l, scale: scale)
                 }
             }
+            if let left = row.left, let more { moreButton(left, more) }
             ForEach(Array(row.files.enumerated()), id: \.offset) { i, file in
                 ChatFileView(file: file, l: l, width: contentWidth, scale: scale, missing: missing.contains(i), image: pictures[i])
             }

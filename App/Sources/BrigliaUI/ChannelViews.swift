@@ -13,6 +13,91 @@ public struct ChannelsPage: Equatable, Sendable {
     public var shown: Bool { list.hasAny || screen != .list }
 }
 
+/// Settings › iPhone & Telegram: what is connected, and the way to the pairing window, where it is all done.
+struct ChannelsPaneView: View {
+    var list: ChannelList
+    var l: L
+    var open: (PairingStart) -> Void
+
+    var body: some View {
+        block("iPhone", l("Chat with your assistants from your iPhone. One code connects all of them.",
+                          "Scrivi ai tuoi assistenti dal tuo iPhone. Un solo codice li collega tutti.")) {
+            if let phones = list.phones {
+                ForEach(Array(phones.enumerated()), id: \.offset) { index, phone in
+                    if index > 0 { Divider().overlay(Theme.line) }
+                    ChannelRow(symbol: "iphone", title: phone.name, line: l("Connected", "Collegato")) {
+                        Button(l("Manage…", "Gestisci…")) { open(.list) }.buttonStyle(Pill(filled: false, small: true))
+                            .accessibilityLabel(l("Manage", "Gestisci") + " " + phone.name)
+                    }
+                }
+                if !phones.isEmpty { Divider().overlay(Theme.line) }
+                ChannelRow(symbol: phones.isEmpty ? "iphone" : "plus",
+                           title: phones.isEmpty ? l("No iPhone connected", "Nessun iPhone collegato") : l("Another iPhone", "Un altro iPhone"),
+                           line: phones.isEmpty ? l("Takes about a minute", "Ci vuole circa un minuto") : "") {
+                    Button(l("Connect…", "Collega…")) { open(.iphone) }.buttonStyle(Pill(filled: phones.isEmpty, small: true))
+                        .accessibilityLabel(l("Connect an iPhone", "Collega un iPhone"))
+                }
+            } else {
+                ChannelRow(symbol: "iphone", title: "iPhone", line: l("Not known yet", "Non ancora noto")) { EmptyView() }
+            }
+        }
+        block("Telegram", l("Write to {name} in Telegram, through a bot of your own.",
+                            "Scrivi a {name} su Telegram, tramite un bot tutto tuo.")) {
+            switch list.telegram {
+            case true?:
+                ChannelRow(symbol: "paperplane", title: list.bot ?? "Telegram", line: l("Connected", "Collegato")) {
+                    Button(l("Manage…", "Gestisci…")) { open(.list) }.buttonStyle(Pill(filled: false, small: true))
+                        .accessibilityLabel(l("Manage Telegram", "Gestisci Telegram"))
+                }
+            case false?:
+                ChannelRow(symbol: "paperplane", title: l("Not connected", "Non collegato"), line: "") {
+                    Button(l("Connect…", "Collega…")) { open(.telegram) }.buttonStyle(Pill(filled: false, small: true))
+                        .accessibilityLabel(l("Connect Telegram", "Collega Telegram"))
+                }
+            case nil:
+                ChannelRow(symbol: "paperplane", title: "Telegram", line: l("Not known yet", "Non ancora noto")) { EmptyView() }
+            }
+        }
+    }
+
+    private func block<Rows: View>(_ title: String, _ note: String, @ViewBuilder rows: () -> Rows) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(Theme.body(13, weight: .semibold)).foregroundStyle(Theme.ink)
+            Text(note).font(Theme.body(12)).foregroundStyle(Theme.soft).fixedSize(horizontal: false, vertical: true)
+            VStack(spacing: 0, content: rows)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.surface))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.line, lineWidth: 1))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// One iPhone or the bot, in the pairing window and in Settings.
+struct ChannelRow<Trailing: View>: View {
+    let symbol: String
+    let title: String
+    let line: String
+    @ViewBuilder let trailing: () -> Trailing
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                Circle().fill(Theme.cream)
+                Image(systemName: symbol).font(.system(size: 15, weight: .regular)).foregroundStyle(Theme.chestnut)
+            }
+            .frame(width: 34, height: 34)
+            .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(Theme.body(13, weight: .semibold)).foregroundStyle(Theme.ink).lineLimit(1).truncationMode(.middle)
+                if !line.isEmpty { Text(line).font(Theme.body(11.5)).foregroundStyle(Theme.soft).lineLimit(1).truncationMode(.middle) }
+            }
+            Spacer(minLength: 8)
+            trailing()
+        }
+        .padding(.horizontal, 14).padding(.vertical, 11)
+    }
+}
+
 struct ChannelPageView: View {
     var page: ChannelsPage
     var l: L
@@ -260,22 +345,8 @@ struct ChannelPageView: View {
         return l("Paired {d}", "Abbinato il {d}").replacingOccurrences(of: "{d}", with: f.string(from: Date(timeIntervalSince1970: TimeInterval(at))))
     }
 
-    private func row<Trailing: View>(symbol: String, title: String, line: String, @ViewBuilder trailing: () -> Trailing) -> some View {
-        HStack(spacing: 12) {
-            ZStack {
-                Circle().fill(Theme.cream)
-                Image(systemName: symbol).font(.system(size: 15, weight: .regular)).foregroundStyle(Theme.chestnut)
-            }
-            .frame(width: 34, height: 34)
-            .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(Theme.body(13, weight: .semibold)).foregroundStyle(Theme.ink).lineLimit(1).truncationMode(.middle)
-                Text(line).font(Theme.body(11.5)).foregroundStyle(Theme.soft).lineLimit(1).truncationMode(.middle)
-            }
-            Spacer(minLength: 8)
-            trailing()
-        }
-        .padding(.horizontal, 14).padding(.vertical, 11)
+    private func row<Trailing: View>(symbol: String, title: String, line: String, @ViewBuilder trailing: @escaping () -> Trailing) -> some View {
+        ChannelRow(symbol: symbol, title: title, line: line, trailing: trailing)
     }
 
     // MARK: words

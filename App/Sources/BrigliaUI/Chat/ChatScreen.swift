@@ -64,6 +64,8 @@ struct ChatScreen: Equatable, Sendable {
     var notice: ChatNotice
     var rows: [ChatRow] = []
     var page: ChatPage?
+    /// What "Show more" under a cut answer does now. Nil: this CLI has no such command.
+    var more: ChatRow.More? = .ready
     var failure: String?
     var allowsCreation = true
     var allowsSettings = true
@@ -117,7 +119,7 @@ enum ChatEvent: Equatable {
     enum Input: Equatable {
         case run, asMessage, cancel, providers, discardHeld, switchDraft, dropFailed
         case sendRecording(String), discardRecording(String)
-        case outgoing(String, ChatRow.Action)
+        case outgoing(String, ChatRow.Action), more(Int)
         case edit(String), attach([URL]), picture(Data), remove(String)
         case send(String, [ChatScreen.Attachment]), microphone, stop, show, reconnect
     }

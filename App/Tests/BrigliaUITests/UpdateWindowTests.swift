@@ -336,6 +336,94 @@ final class UpdateWindowTests: XCTestCase {
         try await settle { m.updateNotice?.kind == .upToDate }
     }
 
+    nonisolated static func offline(at: Date = UpdateWindowTests.t0) -> UpdateCheckReport {
+        UpdateCheckReport(outcome: .couldNotCheck(.network("state_unreachable")), clockBehind: false, checkedAt: at)
+    }
+
+    /// A check without an answer hides nothing and is tried again soon, by the window too.
+    func testAFailedCheckKeepsTheOfferAndIsTriedAgainSoon() async throws {
+        let w = world()
+        let m = try await offering(w)
+        var at = Self.t0.addingTimeInterval(UpdateSchedule.interval - 7200)
+        w.clock.now = at
+        w.checks.answer = { [at] _ in Self.offline(at: at) }
+        m.checkForUpdates()
+        try await settle { w.checks.bound.count == 2 && !m.updateChecking }
+        checkCardOffer(m, visible: true)
+        XCTAssertNotNil(m.face.updateAction)
+        XCTAssertEqual(w.stored?.failure, "network:state_unreachable")
+        for (n, wait) in [(3, 300.0), (4, 900.0)] {
+            w.clock.now = at.addingTimeInterval(wait - 1)
+            m.poll()
+            XCTAssertFalse(m.updateChecking, "not before \(wait) s")
+            at = at.addingTimeInterval(wait)
+            w.clock.now = at
+            w.checks.answer = { [at] _ in Self.offline(at: at) }
+            m.poll()
+            try await settle { w.checks.bound.count == n && !m.updateChecking }
+            XCTAssertEqual(w.checks.bound.count, n)
+            checkCardOffer(m, visible: true)
+        }
+    }
+
+    /// The four hours after a release: looked at again when they end, not a day later.
+    func testAReleaseThatWaitsIsLookedAtAgainWhenItsWaitIsOver() async throws {
+        let w = world()
+        let ready = Self.t0.addingTimeInterval(4 * 3600)
+        w.checks.answer = { _ in UpdateCheckReport(outcome: .waiting(eligibleAt: ready), clockBehind: false, checkedAt: Self.t0) }
+        let m = w.model
+        m.startUpdates()
+        try await settle { m.updateNotice?.kind == .waiting && !m.updateChecking }
+        w.clock.now = ready.addingTimeInterval(-60)
+        m.poll()
+        XCTAssertFalse(m.updateChecking)
+        let then = ready.addingTimeInterval(60)
+        w.clock.now = then
+        w.checks.answer = { _ in Self.offer(at: then) }
+        m.poll()
+        try await settle { m.face.updateAction != nil }
+        XCTAssertNotNil(m.face.updateAction)
+        XCTAssertEqual(w.checks.bound.count, 2)
+    }
+
+    /// [Check now] tries twice. Without an answer both times Settings says so, and an offer stays with its button.
+    func testCheckNowTriesTwiceAndKeepsTheOffer() async throws {
+        let waits = Waits()
+        let w = world { $0.pause = { waits.add($0) } }
+        let m = try await offering(w)
+        w.checks.answer = { _ in Self.offline() }
+        m.checkForUpdates(explicit: true)
+        try await settle { w.checks.bound.count == 3 && !m.updateChecking }
+        XCTAssertEqual(w.checks.bound, [nil, nil, nil])
+        XCTAssertEqual(waits.all, [3])
+        checkCardOffer(m, visible: true)
+        XCTAssertNotNil(m.face.updateAction)
+        let lines = SettingsView(state: m.settings, lang: m.lang).updateStatusLines.map(\.text)
+        XCTAssertTrue(lines.contains(m.l.checkFailed), "\(lines)")
+        // The next plain check that fails is no longer the button's: it says nothing beside the offer.
+        m.checkForUpdates()
+        try await settle { w.checks.bound.count == 4 && !m.updateChecking }
+        XCTAssertFalse(SettingsView(state: m.settings, lang: m.lang).updateStatusLines.map(\.text).contains(m.l.checkFailed))
+        // An answer at the second try counts; any other failure is not tried twice.
+        let answers = Tries()
+        w.checks.answer = { _ in answers.next() ? Self.upToDate() : Self.offline() }
+        m.checkForUpdates(explicit: true)
+        try await settle { w.checks.bound.count == 6 && !m.updateChecking }
+        XCTAssertEqual(m.updateNotice?.kind, .upToDate)
+        w.checks.answer = { _ in UpdateCheckReport(outcome: .couldNotCheck(.records), clockBehind: false, checkedAt: Self.t0) }
+        m.checkForUpdates(explicit: true)
+        try await settle { w.checks.bound.count == 7 && !m.updateChecking }
+        XCTAssertEqual(waits.all, [3, 3])
+        XCTAssertEqual(m.settings.updateRow(m.l)?.line, m.l.checkFailed)
+    }
+
+    final class Waits: @unchecked Sendable {
+        private let lock = NSLock()
+        private var list: [TimeInterval] = []
+        func add(_ t: TimeInterval) { lock.lock(); list.append(t); lock.unlock() }
+        var all: [TimeInterval] { lock.lock(); defer { lock.unlock() }; return list }
+    }
+
     /// Both bound checks pass. The stand-in refuses the exchange, so the checked copy must go.
     func testUpdateStagesTheReleaseItWasBoundTo() async throws {
         let w = world()

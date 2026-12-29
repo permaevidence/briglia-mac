@@ -441,6 +441,59 @@ final class ChatSendingTests: XCTestCase {
         XCTAssertFalse(lab.a.hasConnection || lab.a.hasRequest)
     }
 
+    func testShowMoreAsksForItsOwnAnswerOnce() throws {
+        func notice(_ left: Int) -> String {
+            "\n\n[MESSAGE TRUNCATED — \(left) more characters. Send /continue to receive the next part.]"
+        }
+        let lab = try SendLab()
+        defer { lab.close() }
+        try lab.hello(history: [lab.a.message("One tw" + notice(5150))])
+        try lab.wait { lab.screen.rows.count == 1 }
+        XCTAssertEqual(lab.screen.more, .ready)
+        lab.input(.more(12))
+        lab.settle()
+        XCTAssertFalse(lab.a.hasConnection, "a button of another answer")
+        lab.input(.more(5150))
+        XCTAssertEqual(lab.screen.more, .busy)
+        lab.input(.more(5150))
+        try lab.wait { lab.a.hasConnection }
+        let part = CutAnswer.continued + "o three" + notice(900)
+        let request = try lab.a.answer(type: "command_result", lines: [part])
+        XCTAssertEqual(request["line"] as? String, "/continue 5150")
+        lab.settle()
+        XCTAssertFalse(lab.a.hasConnection, "asked once")
+        try lab.a.line(lab.a.message(part))
+        try lab.wait { lab.screen.rows.first?.text == "One two three" }
+        XCTAssertEqual(lab.screen.rows.count, 1)
+        XCTAssertEqual(lab.screen.rows.first?.left, 900)
+        try lab.wait { lab.screen.more == .ready }
+        XCTAssertNil(lab.screen.note)
+
+        // Typed, it does the same and leaves no second copy.
+        lab.send("/continue")
+        try lab.wait { lab.a.hasConnection }
+        let last = CutAnswer.continued + " four" + notice(80)
+        try lab.a.line(lab.a.message(last))
+        try lab.wait { lab.screen.rows.first?.text == "One two three four" }
+        _ = try lab.a.answer(type: "command_result", lines: [last])
+        lab.settle()
+        XCTAssertNil(lab.screen.note)
+
+        lab.input(.more(80))
+        try lab.wait { lab.a.hasConnection }
+        _ = try lab.a.answer(type: "command_result", lines: ["The rest of that answer is no longer kept."])
+        try lab.wait { lab.screen.more == .over }
+        try lab.a.line(lab.a.message("Another answer" + notice(70)))
+        try lab.wait { lab.screen.rows.count == 2 }
+        XCTAssertEqual(lab.screen.rows.map(\.left), [nil, 70])
+        try lab.wait { lab.screen.more == .ready }
+        lab.input(.more(70))
+        try lab.wait { lab.a.hasConnection }
+        _ = try lab.a.answer(type: "command_result", disconnect: true)
+        try lab.wait { lab.screen.more == .ready }
+        XCTAssertEqual(lab.screen.rows.last?.left, 70, "it can be asked again")
+    }
+
     func testCallbackCannotReachDraftAndConfirmationSurvivesRestart() throws {
         let lab = try SendLab()
         defer { lab.close() }

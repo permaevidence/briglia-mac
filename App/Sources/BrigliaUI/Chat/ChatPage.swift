@@ -22,6 +22,10 @@ final class ChatPage: Equatable, Sendable {
     let rows: [ChatRow]
     let index: [String: Int]
     private let replies: [Int]
+    /// The answer whose rest can still be asked for.
+    let open: Int?
+    /// The parts that are here already, as the CLI sent them.
+    let parts: Set<String>
     let last: ChatRow?
     let lastUser: String?
     let preview: String
@@ -35,25 +39,37 @@ final class ChatPage: Equatable, Sendable {
         var rows: [ChatRow]
         var positions: [String: Int]
         var totals: [Int]
+        var open: Int?
+        var parts: Set<String>
+        let new: [ChatRow]
         if let previous, previous.version.base == state.rowBase,
            previous.version.history == state.history, previous.version.count <= state.rows.count {
             rows = previous.rows
             positions = previous.index
             totals = previous.replies
-            rows.append(contentsOf: state.rows.dropFirst(previous.version.count).compactMap { ChatRow($0) })
+            open = previous.open
+            parts = previous.parts
+            new = state.rows.dropFirst(previous.version.count).compactMap { ChatRow($0) }
         } else {
-            rows = ChatRow.rows(from: state)
+            rows = []
             positions = [:]
             totals = []
+            parts = []
+            new = ChatRow.rows(from: state)
         }
-        positions.reserveCapacity(rows.count)
-        totals.reserveCapacity(rows.count)
-        for i in totals.count..<rows.count {
-            let row = rows[i]
-            positions[row.id] = i
+        rows.reserveCapacity(rows.count + new.count)
+        positions.reserveCapacity(rows.count + new.count)
+        totals.reserveCapacity(rows.count + new.count)
+        for row in new {
+            let count = rows.count
+            if row.sender == .assistant, row.text.hasPrefix(CutAnswer.continued) { parts.insert(row.text) }
+            positions[row.id] = CutAnswer.add(row, to: &rows, open: &open)
+            guard rows.count > count else { continue }
             totals.append((totals.last ?? 0) + (row.history == nil && row.sender == .assistant ? 1 : 0))
         }
         self.rows = rows
+        self.open = open
+        self.parts = parts
         index = positions
         replies = totals
         let last = rows.last { $0.history == nil }

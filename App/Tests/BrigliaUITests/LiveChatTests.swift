@@ -592,6 +592,12 @@ final class LiveChatTests: XCTestCase {
         try w.until { w.screen.field == .oldCLI && w.screen.assistants[1].preview == "Hello there" }
         w.settle()
         XCTAssertTrue(w.text().contains("Update Briglia to chat here"))
+        var face = w.app.face
+        for (command, field) in [(UpdateCommand.check, ChatScreen.Field.oldCLI), (nil, .oldCLI), (.cancel(id: "one"), .waiting)] {
+            face.update = UpdateRow(line: "Update", button: command.map { .init(title: "Press", command: $0, disabled: false) })
+            XCTAssertEqual(w.chat.screen(face: face, question: nil, lang: .en).field, field)
+        }
+        XCTAssertEqual(w.chat.screen(face: w.app.face, question: nil, lang: .en, updating: true).field, .waiting)
         for (key, value, expected) in [("images", "a.png", "Picture"), ("documents", "a.txt", "a.txt"), ("voice", "", "Recording")] {
             var msg = b.message(key)
             msg["text"] = ""

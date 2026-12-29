@@ -20,6 +20,16 @@ extension InstallScreenTests {
         XCTAssertTrue(InstallJournalFile.write(journal, m.installPaths))
     }
 
+    /// The app opened again on what `m` left in its folder.
+    func laterLaunch(of m: AppModel, _ f: Fake) -> AppModel {
+        let n = model(f)
+        try? FileManager.default.removeItem(at: n.supportFolder)
+        do { try FileManager.default.copyItem(at: m.supportFolder, to: n.supportFolder) } catch { XCTFail("\(error)") }
+        n.onboarding = JSONFile.read(Onboarding.self, at: n.onboardingFile).value ?? Onboarding()
+        XCTAssertEqual(n.onboarding.warningAccepted, m.onboarding.warningAccepted, "its files were read")
+        return n
+    }
+
     func foundCLI(_ path: String, version: String?, rejected: String? = nil) -> Finder.Candidate {
         var object: [String: Any] = ["path": path, "tooOld": false]
         if let version { object["version"] = version }
@@ -224,7 +234,7 @@ extension InstallScreenTests {
         XCTAssertEqual(journalTools(m), .some(.marked), "confirmed: not owed any more")
         // A later launch asks for nothing.
         let g = Fake()
-        let n = model(g)
+        let n = laterLaunch(of: m, g)
         n.startWatching()
         try? await Task.sleep(nanoseconds: 150_000_000)
         XCTAssertTrue(g.toolsReleases.isEmpty)
@@ -250,6 +260,53 @@ extension InstallScreenTests {
         n.startWatching()
         await waitUntil { self.journalTools(n) == .some(.marked) }
         XCTAssertEqual(n.toolsSetup, "failed")
+    }
+
+    /// A tool that failed is said, can be tried again, and is remembered until it is there.
+    func testAToolThatFailedIsSaidAndTriedAgain() async {
+        let f = Fake()
+        f.toolsReply = ["schema": 1, "ok": false, "marked": true, "packs": [["id": "a", "outcome": "ready"], ["id": "b", "outcome": "failed"]]]
+        let m = model(f)
+        acceptWarning(m)
+        completeJournal(m)
+        m.startWatching()
+        await waitUntil { self.journalTools(m) == .some(.marked) }
+        XCTAssertEqual(m.toolsSetup, "failed")
+        XCTAssertTrue(m.toolsMissing)
+        // Again the same launch, still in vain.
+        m.perform(.setUpToolsAgain)
+        await waitUntil { f.toolsReleases.count == 2 && m.toolsSetup == "failed" }
+        XCTAssertEqual(f.toolsReleases.count, 2)
+        // The next launch tries again by itself, and says nothing more once they are there.
+        let g = Fake()
+        let n = laterLaunch(of: m, g)
+        XCTAssertTrue(n.toolsMissing, "remembered")
+        n.startWatching()
+        await waitUntil { n.toolsSetup == "ready" }
+        XCTAssertEqual(g.toolsReleases.count, 1)
+        XCTAssertFalse(n.toolsMissing)
+        let h = Fake()
+        await waitUntil { n.onboarding.toolsFailed == nil }
+        let last = laterLaunch(of: n, h)
+        XCTAssertFalse(last.toolsMissing)
+        last.startWatching()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertTrue(h.toolsReleases.isEmpty)
+    }
+
+    /// The running Briglia goes on with a tool: not a failure, and looked at again at the next launch.
+    func testAToolStillBeingInstalledIsNoFailure() async {
+        let f = Fake()
+        f.toolsReply = ["schema": 1, "ok": false, "marked": true, "packs": [["id": "a", "outcome": "ready"], ["id": "b", "outcome": "installing"]]]
+        let m = model(f)
+        acceptWarning(m)
+        completeJournal(m)
+        m.startWatching()
+        await waitUntil { m.toolsSetup == "installing" }
+        XCTAssertEqual(m.toolsSetup, "installing")
+        XCTAssertFalse(m.toolsMissing)
+        XCTAssertTrue(m.toolsLoading)
+        XCTAssertEqual(m.onboarding.toolsFailed, true)
     }
 
     func testALaterLaunchFindingTheInstallChangedHandsItsToolsOver() async {

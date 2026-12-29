@@ -24,6 +24,9 @@ public enum Action: Equatable, Sendable {
     case giveAccess
     case keepAwake(Bool)
     case pair
+    /// The pairing window, on the iPhone's page.
+    case connectPhone
+    case closePhoneOffer
     case addProvider
     case chooseRoute
     case openSetup
@@ -73,6 +76,8 @@ extension Action {
         case .giveAccess: return "giveAccess"
         case .keepAwake: return "keepAwake"
         case .pair: return "pair"
+        case .connectPhone: return "connectPhone"
+        case .closePhoneOffer: return "closePhoneOffer"
         case .addProvider: return "addProvider"
         case .chooseRoute: return "chooseRoute"
         case .openSetup: return "openSetup"
@@ -107,6 +112,8 @@ public struct Banner: Equatable, Sendable {
     public var secondary: [(String, Action)] { extra.map { ($0.label, $0.action) } }
     public struct Extra: Equatable, Sendable { public var label: String; public var action: Action }
     public var extra: [Extra] = []
+    /// An offer. Nothing is wrong.
+    var calm = false
 }
 
 /// The whole face of the main window (plan §21.4), as plain values.
@@ -166,6 +173,12 @@ public struct WindowInput: Equatable, Sendable {
     var openInTerminal: [String] = []
     /// Other assistants than the first one still run although the app's background part is gone.
     var othersRunning = false
+    /// "Not now" was not chosen yet for connecting an iPhone.
+    var offersPhone = false
+    /// A tool for documents and media could not be installed.
+    var toolsFailed = false
+    /// Seconds since Off began, while it is under way.
+    var endingFor = 0
     public init(snapshot: Snapshot?, background: BackgroundItem = .enabled, sameViewFor: Int = 0,
                 documents: DocumentsAccess = .allowed, fullAccess: Bool = false, registrationExpected: Bool = false, leave: LeaveFace? = nil,
                 pairingWindowOpen: Bool = false, toolsNotMarked: Bool = false) {
@@ -424,7 +437,7 @@ public enum WindowModel {
                 banner.extra = [Banner.Extra(label: l("Cancel", "Annulla"), action: .cancel(id: id))]
                 return face("3", .pulsingOff, l("Turning off…", "Spegnimento…"), "", banner: banner)
             }
-            return face("3", .pulsingOff, l("Turning off…", "Spegnimento…"), "")
+            return face("3", .pulsingOff, l("Turning off…", "Spegnimento…"), "", banner: longOff(input, l))
         }
 
         // Row 3a: a pairing start, whether its child is starting or ready.
@@ -452,7 +465,7 @@ public enum WindowModel {
             case .stopping:
                 return face("3", .pulsingOff, l("Turning off…", "Spegnimento…"),
                             waiting?.0 ?? (input.turning == nil ? l("Checking that all assistants have stopped.", "Verifica che tutti gli assistenti siano spenti.") : ""),
-                            lineAction: waiting?.1)
+                            banner: longOff(input, l), lineAction: waiting?.1)
             case .checking, .unavailable:
                 if s.ownerOutdated, owner == nil, pending == nil { break }
                 if owner == nil, pending?.kind == "telegram", pending?.phase == "session",
@@ -555,6 +568,9 @@ public enum WindowModel {
                 let q = documentsQuestion(l("{name} is not answering yet.", "{name} non risponde ancora."), input, l)
                 return face("7", .pulsingOn, l("Starting…", "Avvio…"), q.text, press: .stop(instance: nil, confirmed: false), banner: q.banner)
             }
+            if let slow = slowStart(s, input, l) {
+                return face("7", .pulsingOn, l("Starting…", "Avvio…"), slow.text, press: .stop(instance: nil, confirmed: false), banner: slow.banner)
+            }
             return face("7", .pulsingOn, l("Starting…", "Avvio…"), "", press: .stop(instance: nil, confirmed: false))
         }
 
@@ -586,12 +602,20 @@ public enum WindowModel {
 
         // Row 7 as well: On was pressed, and the child is not there yet.
         if pending == nil ? s.view == "starting" : pending?.kind == "start" && pending?.cancelling == false {
+            if let slow = slowStart(s, input, l) {
+                return face("7", .pulsingOn, l("Starting…", "Avvio…"), slow.text, press: .stop(instance: nil, confirmed: false), banner: slow.banner)
+            }
             return face("7", .pulsingOn, l("Starting…", "Avvio…"), "", press: .stop(instance: nil, confirmed: false))
         }
 
         // Row 8: another operation the starter owns, with no child of its own running.
         if pending != nil {
             let again = s.desired == "running" ? l("{name} starts again by itself.", "{name} riparte da solo.") : ""
+            // Something it waits for has its own words (rows 13 and above). This wait has none.
+            if input.sameViewFor >= waitBound {
+                return face("8", .pulsingOn, l("One moment…", "Un momento…"), l("This is taking longer than usual.", "Ci sta mettendo più del solito."),
+                            press: .stop(instance: nil, confirmed: false), banner: longWait(l))
+            }
             return face("8", .pulsingOn, l("One moment…", "Un momento…"), again, press: .stop(instance: nil, confirmed: false))
         }
 
@@ -669,6 +693,29 @@ public enum WindowModel {
         }
     }
 
+    /// A start that takes longer than usual says so, with what is still missing on this Mac or where to look.
+    static func slowStart(_ s: Snapshot, _ input: WindowInput, _ l: L) -> (text: String, banner: Banner)? {
+        guard input.sameViewFor >= 20 else { return nil }
+        let text = l("{name} is taking longer than usual to start.", "{name} ci sta mettendo più del solito ad avviarsi.")
+        guard var missing = banners(s, input, l, terminal: false, off: true), !missing.calm else { return (text, longWait(l)) }
+        missing.extra.append(.init(label: l("Show details", "Mostra dettagli"), action: .showDetails))
+        return (text, missing)
+    }
+
+    /// Off usually takes seconds. When something holds it up, only a restart of the Mac is sure to end it.
+    static func longOff(_ input: WindowInput, _ l: L) -> Banner? {
+        guard input.endingFor >= 60 else { return nil }
+        return Banner(icon: .clock, text: l("This is taking longer than usual. If it stays, restart this Mac.",
+                                            "Ci vuole più del solito. Se resta così, riavvia questo Mac."),
+                      button: l("Show details", "Mostra dettagli"), action: .showDetails)
+    }
+
+    static func longWait(_ l: L) -> Banner {
+        Banner(icon: .clock, text: l("If this stays, turn {name} off and on again.", "Se resta così, spegni e riaccendi {name}."),
+               button: l("Turn off", "Spegni"), action: .stop(instance: nil, confirmed: false),
+               extra: [.init(label: l("Show details", "Mostra dettagli"), action: .showDetails)])
+    }
+
     /// A start that does not answer while macOS's question about the Documents folder may be open: the
     /// question is the likely cause, and the app can ask it itself, in front of the user.
     static func documentsQuestion(_ head: String, _ input: WindowInput, _ l: L) -> (text: String, banner: Banner) {
@@ -694,6 +741,15 @@ public enum WindowModel {
             var b = Banner(icon: .warning, text: l("Nothing was lost. Try again, or look at the details.", "Non è andato perso nulla. Riprova, oppure guarda i dettagli."),
                            button: button, action: action)
             b.extra = [Banner.Extra(label: l("Show details", "Mostra dettagli"), action: .showDetails)]
+            return (text, b)
+        }
+        // A start that failed also says when the access to files is missing. It need not be the cause.
+        func failedStart(_ text: String) -> (String, Banner) {
+            var (text, b) = banner(text, tryAgain, .retry)
+            if let passed = s.adoption?.permissionsPassed, passed != "full" {
+                b.text = l("Try again. Full access to your files is missing too.", "Riprova. Manca anche l'accesso completo ai tuoi file.")
+                b.extra.insert(.init(label: l("Give access", "Concedi l'accesso"), action: .giveAccess), at: 0)
+            }
             return (text, b)
         }
         if s.lastError == "root" {
@@ -733,9 +789,9 @@ public enum WindowModel {
         case ("needs_attention", "not_ready"):
             let silent = l("{name} did not answer.", "{name} non ha risposto.")
             if input.documentsQuestionOpen { return documentsQuestion(silent, input, l) }
-            return banner(s.launch?.answered == true ? silent : l("{name} did not start.", "{name} non si è avviato."), tryAgain, .retry)
+            return s.launch?.answered == true ? banner(silent, tryAgain, .retry) : failedStart(l("{name} did not start.", "{name} non si è avviato."))
         case ("needs_attention", "crash_loop"):
-            return banner(l("{name} keeps stopping.", "{name} continua a fermarsi."), tryAgain, .retry)
+            return failedStart(l("{name} keeps stopping.", "{name} continua a fermarsi."))
         case ("needs_attention", "assistants"):
             // What is not known about the other assistants; while something waits for it, it can be withdrawn.
             let text = l("Briglia could not check whether your other assistants are running, so it has not gone on.",
@@ -762,7 +818,7 @@ public enum WindowModel {
         case ("needs_repair", "reexec"):
             return banner(l("Briglia stopped in the middle of a restart or an update.", "Briglia si è fermato durante un riavvio o un aggiornamento."), tryAgain, .retry)
         case ("needs_repair", _):
-            return banner(l("{name} could not start.", "{name} non è riuscito ad avviarsi."), tryAgain, .retry)
+            return failedStart(l("{name} could not start.", "{name} non è riuscito ad avviarsi."))
         default:
             break
         }
@@ -813,6 +869,11 @@ public enum WindowModel {
                                                   "Briglia non è riuscito a registrare che gli servono i suoi strumenti, quindi non sono installati."),
                           button: l("Try again", "Riprova"), action: .setUpToolsAgain)
         }
+        if input.toolsFailed {
+            return Banner(icon: .warning, text: l("Tools for documents, audio and video could not be installed.",
+                                                  "Non è stato possibile installare gli strumenti per documenti, audio e video."),
+                          button: l("Try again", "Riprova"), action: .setUpToolsAgain)
+        }
         if let passed = s.adoption?.permissionsPassed, passed != "full", s.adoption?.hostedConsent == true {
             // All of them share the app's access. Their list is empty for a moment while they start.
             let several = s.extras?.rows.isEmpty == false || (s.owner?.runner ?? s.stored?.runner)?.hasExtras == true
@@ -844,6 +905,12 @@ public enum WindowModel {
             }
             return Banner(icon: .person, text: l("Update Briglia to chat here, or pair your iPhone or Telegram.", "Aggiorna Briglia per scrivere qui oppure abbina il tuo iPhone o Telegram."),
                           button: l("Pair", "Abbina"), action: .pair)
+        }
+        // The chat works without an iPhone. Last of all, until one is connected or the user closes it.
+        if s.hasChat, input.offersPhone, telegram == false, phones == 0 {
+            return Banner(icon: .person, text: l("You can also chat with Briglia from your iPhone.", "Puoi scrivere a Briglia anche dal tuo iPhone."),
+                          button: l("Connect…", "Collega…"), action: .connectPhone,
+                          extra: [.init(label: l("Not now", "Non ora"), action: .closePhoneOffer)], calm: true)
         }
         if let owner, owner.keepAwakeWanted == false, !off {
             return Banner(icon: .clock, text: l("This Mac may go to sleep while {name} is on.", "Questo Mac potrebbe andare in stop mentre {name} è acceso."),

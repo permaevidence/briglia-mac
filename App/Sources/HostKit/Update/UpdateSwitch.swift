@@ -38,23 +38,29 @@ public struct UpdateStarter: Sendable {
         return reply
     }
 
-    func allIdle(_ s: Snapshot, roster: Roster) -> Bool {
+    func allIdle(_ s: Snapshot, roster: Roster) -> Bool { work(s, roster: roster).state == .idle }
+
+    enum Work { case idle, working, notKnown }
+
+    /// What the assistants do now. `updating`: the engine is being updated, or takes nothing new.
+    func work(_ s: Snapshot, roster: Roster) -> (state: Work, updating: Bool) {
         guard let first = s.owner, let reply = status(s),
               reply["error"] == nil, reply["refused"] == nil,
               reply["ok"] == nil || JSONValue.bool(reply["ok"]) == true,
               let owner = OwnerStatus.decode(reply), owner.ownerKind == "host", owner.pid == first.pid,
               owner.startTime == first.startTime, owner.instanceID == first.instanceID,
               (owner.image ?? 0) > 0, owner.image == first.image, owner.dataRoot == s.adoption?.dataRoot,
-              owner.supervisor == true, owner.runner == first.runner, owner.activity?.state == .idle,
-              JSONValue.bool((reply["task"] as? [String: Any])?["active"]) == false,
+              owner.supervisor == true, owner.runner == first.runner, let state = owner.activity?.state,
+              let task = JSONValue.bool((reply["task"] as? [String: Any])?["active"]),
               let activity = AssistantDisplayActivity(reply["display_activity"]),
               activity.mainGeneration == owner.runner?.mainGeneration,
               activity.mainGeneration == roster.generations["default"], activity.revision == roster.revision,
-              activity.extras.count + 1 == roster.generations.count else { return false }
+              activity.extras.count + 1 == roster.generations.count,
+              activity.extras.allSatisfy({ roster.generations[$0.id] == $0.generation }) else { return (.notKnown, false) }
+        let updating = !owner.admissionOpen || owner.updates.map { $0.explicitlyIdle != true } == true
+        if state == .working || task || activity.extras.contains(where: { $0.word == "working" }) { return (.working, updating) }
         // The display maps unrecognised words to off. Here they must block.
-        return activity.extras.allSatisfy {
-            roster.generations[$0.id] == $0.generation && ["free", "off", "failed"].contains($0.word)
-        }
+        return (activity.extras.allSatisfy { ["free", "off", "failed"].contains($0.word) } ? .idle : .notKnown, updating)
     }
 
     /// The run already in progress at the switch belongs to the baseline. A subsequent run still starting or
@@ -238,13 +244,7 @@ extension UpdateSwapper {
 
     private func restartPrevious(_ t: inout UpdateTransaction, _ starter: UpdateStarter, _ previous: String,
                                  _ before: Snapshot, holding hold: UpdateLockHold) async -> UpdateSwitchResult {
-        guard let id = before.starter, !id.isEmpty, before.ownerIsOwnChild, before.ownerParentedHere == true,
-              let roster = starter.roster(before),
-              let reply = await starter.request(previous, .snapshot), reply.code == "ok", let s = reply.snapshot,
-              s.starter == id, s.observed == true, s.recordsReadable, !s.shuttingDown, s.pending == nil,
-              s.adoption == before.adoption, s.adoption != nil, s.ownerIsOwnChild, s.ownerParentedHere == true,
-              s.owner?.instanceID == before.owner?.instanceID, s.owner?.runner == before.owner?.runner,
-              s.owner?.supervisor == true else { return .waitingForIdle }
+        guard let (s, roster) = await sameRunners(starter, previous, before), s.pending == nil else { return .waitingForIdle }
         let started = Driver.monotonicSeconds()
         guard starter.allIdle(s, roster: roster) else {
             if t.switchedAt != nil { _ = markSwitched(&t) }
@@ -277,6 +277,18 @@ extension UpdateSwapper {
         // requires a separate authenticated reply, whatever launchctl says.
         _ = starter.tools.run("/bin/launchctl", ["kill", "SIGTERM", "gui/\(getuid())/\(Flavor.hostLabel)"], 5)
         return .waiting
+    }
+
+    /// A second reading of the same starter with the same assistants, and the list they must match to count as idle.
+    func sameRunners(_ starter: UpdateStarter, _ requirement: String, _ before: Snapshot) async -> (Snapshot, UpdateStarter.Roster)? {
+        guard let id = before.starter, !id.isEmpty, before.ownerIsOwnChild, before.ownerParentedHere == true,
+              let roster = starter.roster(before),
+              let reply = await starter.request(requirement, .snapshot), reply.code == "ok", let s = reply.snapshot,
+              s.starter == id, s.observed == true, s.recordsReadable, !s.shuttingDown,
+              s.adoption == before.adoption, s.adoption != nil, s.ownerIsOwnChild, s.ownerParentedHere == true,
+              s.owner?.instanceID == before.owner?.instanceID, s.owner?.runner == before.owner?.runner,
+              s.owner?.supervisor == true else { return nil }
+        return (s, roster)
     }
 
     private func failedProof(_ t: inout UpdateTransaction, _ starter: UpdateStarter, reason: String,

@@ -48,6 +48,9 @@ public enum PairingScreen: Equatable, Sendable {
 }
 
 /// What the user does in the pairing window.
+/// Where the pairing window opens.
+public enum PairingStart: Equatable, Sendable { case list, iphone, telegram }
+
 public enum PairingEvent: Equatable, Sendable {
     case iphone
     case confirmIPhone

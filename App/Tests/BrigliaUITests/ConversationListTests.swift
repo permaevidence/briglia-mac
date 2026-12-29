@@ -3,6 +3,7 @@ import Darwin
 import SwiftUI
 import XCTest
 @testable import BrigliaUI
+@testable import HostKit
 import ChatTestSupport
 
 private enum TrialMessages {
@@ -116,6 +117,57 @@ final class ConversationListTests: XCTestCase {
         let host = try XCTUnwrap(hosts(list).first { $0.rootView.row.id == before.id }, file: file, line: line)
         let after = try sample(list, host: host)
         XCTAssertEqual(before.top, after.top, accuracy: 1, "Message \(before.id)", file: file, line: line)
+    }
+
+    func testMoreOfAnAnswerGrowsBelowTheReader() throws {
+        let text = String(repeating: "A sentence that fills the line. ", count: 60)
+        var state = ChatState(target: AssistantTarget(installationID: "test", profileID: "default", generation: "one"))
+        state.link = .connected
+        state.epochs = try JSONDecoder().decode(ChatState.Epochs.self, from: Data(#"{"first":1,"last":1}"#.utf8))
+        func add(_ id: String, _ text: String) {
+            state.rows.append(.message(.init(id: id, role: .assistant, text: text, date: .now, queued: false, voice: false, files: [])))
+        }
+        func notice(_ left: Int) -> String {
+            "\n\n[MESSAGE TRUNCATED — \(left) more characters. Send /continue to receive the next part.]"
+        }
+        for i in 0..<79 { add(String(i), "Message \(i)") }
+        add("79", text + notice(5000))
+        let first = ChatPage(state, previous: nil)
+        let (window, list) = try mount([])
+        defer { window.close() }
+        list.display(first.rows, scale: 1, working: nil, publication: first)
+        settle(list)
+        try assertBottom(list, id: "79")
+        let host = try XCTUnwrap(hosts(list).last)
+        let before = try sample(list, host: host)
+        let height = host.frame.height
+
+        // The assistant starts to work: only the colours change.
+        list.more = .busy
+        settle(list)
+        XCTAssertEqual(try XCTUnwrap(hosts(list).last).fittingSize.height, height, accuracy: 1)
+        list.more = .ready
+
+        add("80", CutAnswer.continued + text + notice(3000))
+        let second = ChatPage(state, previous: first)
+        list.display(second.rows, scale: 1, working: nil, publication: second)
+        settle(list)
+        try assertStationary(before, in: list)
+        XCTAssertGreaterThan(try XCTUnwrap(hosts(list).last).frame.height, height + 100)
+        XCTAssertFalse(list.jump.isHidden)
+
+        // At the end again, the next answer is followed as always.
+        list.jump.performClick(nil)
+        settle(list)
+        // Taller than the window now: only its end can be at the bottom.
+        let clip = try screenRect(list.scroll.contentView)
+        XCTAssertEqual(try screenRect(XCTUnwrap(hosts(list).last)).minY, clip.minY, accuracy: 1)
+        XCTAssertTrue(list.jump.isHidden)
+        add("81", "The next answer")
+        let third = ChatPage(state, previous: second)
+        list.display(third.rows, scale: 1, working: nil, publication: third)
+        settle(list)
+        try assertBottom(list, id: "81")
     }
 
     private func assertBottom(_ list: ConversationList, id: String) throws {
@@ -318,7 +370,10 @@ final class ConversationListTests: XCTestCase {
         XCTAssertFalse(list.jump.isHidden)
         XCTAssertTrue(list.jump.isEnabled)
         XCTAssertTrue(list.bounds.contains(list.jump.frame))
-        XCTAssertEqual(list.jump.title, "Jump to latest")
+        XCTAssertEqual(list.jump.accessibilityLabel(), "Jump to latest")
+        XCTAssertEqual(list.jump.toolTip, "Jump to latest")
+        XCTAssertEqual(list.jump.title, "", "the words are drawn over the arrow")
+        XCTAssertEqual(list.jump.imagePosition, .imageOnly)
         list.jump.performClick(nil)
         settle(list)
         try assertBottom(list, id: "121")
@@ -471,6 +526,13 @@ final class ConversationListTests: XCTestCase {
                     .appendingPathComponent(lang.rawValue).appendingPathComponent(dark ? "dark" : "light")
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 try data.write(to: folder.appendingPathComponent("chat-list.png"))
+                // Scrolled up, with the button that goes back down.
+                let (upper, long) = try mount(TrialMessages.make(0..<60), dark: dark, l: l)
+                defer { upper.close() }
+                scroll(long, to: 900)
+                settle(long)
+                XCTAssertFalse(long.jump.isHidden)
+                try png(long).write(to: folder.appendingPathComponent("chat-list-up.png"))
             }
         }
     }

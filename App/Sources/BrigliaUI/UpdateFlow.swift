@@ -80,6 +80,7 @@ extension UpdateDesk {
     }
 
     func windowPass(_ starter: UpdateStarter) async -> UpdateSwitchResult { await updates.windowPass(starter) }
+    func leftoverPass(_ starter: UpdateStarter) async -> LeftoverLook { await updates.leftoverPass(starter) }
 }
 
 extension L {

@@ -156,7 +156,7 @@ struct ChatWindowView: View {
         } else {
             ChatConversation(rows: screen.rows, l: l, scale: scale, character: assistant.character,
                              work: screen.field == .write ? screen.work : nil, previewTyping: previewTyping,
-                             page: screen.page, id: screen.selected, send: send)
+                             page: screen.page, more: screen.work == nil ? screen.more : screen.more.map { _ in .busy }, id: screen.selected, send: send)
                 .id(screen.selected).id(lang)
         }
     }

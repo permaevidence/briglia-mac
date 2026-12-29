@@ -69,6 +69,8 @@ public struct UpdateCheckReport: Equatable, Sendable {
     /// This Mac's clock when the check decided (an offer's own `checkedAt`): what a notice's 24 hours count from,
     /// however late the result is handled.
     public let checkedAt: Date
+    /// The release the authority names now, when a check that failed got as far as that.
+    var named: String?
     public init(outcome: UpdateCheckOutcome, clockBehind: Bool, checkedAt: Date = Date()) {
         self.outcome = outcome; self.clockBehind = clockBehind; self.checkedAt = checkedAt
     }
@@ -134,7 +136,9 @@ public struct UpdateChecker: Sendable {
         let report = await decide(boundTo: bound)
         // The time the check decided: an offer's own, otherwise now, before anything else happens to the result.
         if case .offer(let o) = report.outcome { return UpdateCheckReport(outcome: report.outcome, clockBehind: report.clockBehind, checkedAt: o.checkedAt) }
-        return UpdateCheckReport(outcome: report.outcome, clockBehind: report.clockBehind, checkedAt: wallClock())
+        var timed = UpdateCheckReport(outcome: report.outcome, clockBehind: report.clockBehind, checkedAt: wallClock())
+        timed.named = report.named
+        return timed
     }
 
     /// Keep the checker's clocks and nonce source when the transaction already holds the lock.
@@ -154,7 +158,12 @@ public struct UpdateChecker: Sendable {
     }
 
     private func decide(boundTo bound: String?, replacement: UpdateIdentity.Pair? = nil) async -> UpdateCheckReport {
-        func closed(_ f: UpdateCheckFailure) -> UpdateCheckReport { UpdateCheckReport(outcome: .couldNotCheck(f), clockBehind: false) }
+        var named: String?
+        func closed(_ f: UpdateCheckFailure) -> UpdateCheckReport {
+            var report = UpdateCheckReport(outcome: .couldNotCheck(f), clockBehind: false)
+            report.named = named
+            return report
+        }
         let walked = await walk()
         guard case .success(let states) = walked else { if case .failure(let f) = walked { return closed(f) }; return closed(.records) }
         let committed = commit(states)
@@ -166,6 +175,7 @@ public struct UpdateChecker: Sendable {
         if let bound, bound != current.manifestSHA256 { return closed(.notCurrent) }
         // A release withdrawn anywhere in the chain is refused (§19).
         guard !withdrawn.contains(current.manifestSHA256) else { return closed(.state("current_withdrawn")) }
+        named = current.manifestSHA256
         // Newer than every build that has run here, and than this one (§8.5 conditions 2–3).
         func clearsFloor(_ records: UpdateRecords) -> Bool {
             let floor = max(records.releaseFloor, policy.buildSequence)

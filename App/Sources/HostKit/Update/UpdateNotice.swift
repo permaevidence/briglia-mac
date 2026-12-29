@@ -2,9 +2,10 @@ import Foundation
 
 /// The last update check's result, as the window shows it (design §8.3 "Recorded notices", §8.5). Whoever checked
 /// publishes it: the starter at its launch and once a day, the window at its launch, once a day while it runs, and on
-/// [Check now] or [Update]. It is kept in the update records (`UpdateRecords.notice`), and results are published in the
-/// order their checks began (`serial`), so a late result never replaces a later check's. An offer is shown for 24 hours
-/// after its check decided; [Later] hides it until a later check.
+/// [Check now] or [Update]; both sooner after a check that failed (`UpdatePace`). It is kept in the update records
+/// (`UpdateRecords.notice`), and results are published in the order their checks began (`serial`), so a late result
+/// never replaces a later check's. An offer is shown for 24 hours after its check decided; [Later] hides it until a
+/// later check.
 public struct UpdateNotice: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable {
         case offer
@@ -34,8 +35,15 @@ public struct UpdateNotice: Codable, Equatable, Sendable {
         var random = SystemRandomNumberGenerator()
         return String(format: "%016llx%016llx", UInt64.random(in: .min ... .max, using: &random), UInt64.random(in: .min ... .max, using: &random))
     }
-    /// Why the check could not decide (for the log; Settings says "Couldn't check for updates").
+    /// Why the check could not decide (for the log; Settings says "Couldn't check for updates"). On an offer: why a
+    /// later check, which got no answer, could not confirm it.
     public var failure: String?
+    /// When the release found is offered (`waiting` only).
+    public var eligibleAt: Date?
+    /// A plain check without an answer leaves an offer standing (`publish`). Never stored.
+    public var keepsOffer: Bool?
+    /// The release the authority named before this check failed. Never stored.
+    var named: String?
     /// This Mac's clock was more than a day behind the authority's: Settings says "Check this Mac's date and time".
     public var clockBehind: Bool
     /// [Later] was pressed on this notice.
@@ -61,10 +69,35 @@ public struct UpdateNotice: Codable, Equatable, Sendable {
             appCDHash = o.manifest.appCDHash
             starterCDHash = o.manifest.starterCDHash
         case .upToDate: self.init(serial: serial, kind: .upToDate, checkedAt: report.checkedAt, clockBehind: report.clockBehind)
-        case .waiting: self.init(serial: serial, kind: .waiting, checkedAt: report.checkedAt, clockBehind: report.clockBehind)
+        case .waiting(let at):
+            self.init(serial: serial, kind: .waiting, checkedAt: report.checkedAt, clockBehind: report.clockBehind)
+            eligibleAt = at
         case .couldNotCheck(let f):
             self.init(serial: serial, kind: .couldNotCheck, checkedAt: report.checkedAt, failure: f.code, clockBehind: report.clockBehind)
+            named = report.named
         }
+    }
+
+    /// The check itself failed, whatever is still offered from an earlier one.
+    public var checkFailed: Bool { kind == .couldNotCheck || failure != nil }
+
+    /// No answer came (no connection, or the server itself was down), so nothing is known against an offer made before.
+    /// Any other status is an answer: a manifest that is gone takes its offer along.
+    public var unanswered: Bool {
+        guard let failure, failure.hasPrefix("network:"), let why = failure.split(separator: "_").last else { return false }
+        return why == "unreachable" || why == "timeout" || why.count == 3 && why.hasPrefix("5")
+    }
+
+    /// This offer after a later check got no answer: the same, for the rest of its 24 hours. Not when that check still
+    /// learned that another release is the current one.
+    func kept(after check: UpdateNotice, floor: Int) -> UpdateNotice? {
+        guard kind == .offer, !later, check.keepsOffer == true, check.kind == .couldNotCheck, check.unanswered, check.named == nil || check.named == digest,
+              let sequence, sequence > floor, check.checkedAt >= checkedAt,
+              check.checkedAt.timeIntervalSince(checkedAt) < Self.offerLifetime else { return nil }
+        var offer = self
+        offer.serial = check.serial
+        offer.failure = check.failure
+        return offer
     }
 
     /// The release this notice offers now to the running build:
@@ -163,6 +196,9 @@ public enum UpdateNoticeStore {
                 notice.offerID = existing
             }
             if let current = r.notice, current.serial > notice.serial { return .superseded(UpdateView(r)) }
+            if let kept = r.notice?.kept(after: notice, floor: r.releaseFloor) { notice = kept }
+            notice.keepsOffer = nil
+            notice.named = nil
             r.notice = UpdateNotice.later(of: r.notice, notice)
             return .published(UpdateView(r))
         } ?? .failed
@@ -181,12 +217,39 @@ public enum UpdateNoticeStore {
     public static func checkAndPublish(_ checker: UpdateChecker, boundTo bound: String? = nil)
         async -> (notice: UpdateNotice, published: Published)? {
         guard let serial = ticket(checker.records) else { return nil }
-        let notice = UpdateNotice(await checker.check(boundTo: bound), serial: serial)
+        var notice = UpdateNotice(await checker.check(boundTo: bound), serial: serial)
+        notice.keepsOffer = bound == nil
         return (notice, publish(notice, checker.records))
     }
 }
 
-/// The starter's checks (design §8.5): at its launch and then once a day. It only checks and publishes; the window
+/// When to check again: a day later as a rule, after 5, 15 and 60 minutes and then every hour while checks fail, and as
+/// soon as its wait is over when a release was found that is not offered yet.
+public struct UpdatePace: Sendable {
+    public static let retries: [TimeInterval] = [5 * 60, 15 * 60, 3600]
+    /// After the wait by this Mac's clock. If the authority still says no, not more often than every 15 minutes.
+    static let margin: TimeInterval = 60
+    static let waitingAgain: TimeInterval = 15 * 60
+
+    private var failures = 0
+    public init() {}
+
+    /// nil: the check could not even begin.
+    public mutating func next(after notice: UpdateNotice?, now: Date) -> TimeInterval {
+        // A build without a release key never asks anything.
+        if notice?.failure == UpdateCheckFailure.noReleaseKey.code { return UpdateSchedule.interval }
+        guard let notice, !notice.checkFailed else {
+            failures = min(failures + 1, Self.retries.count)
+            return Self.retries[failures - 1]
+        }
+        failures = 0
+        guard notice.kind == .waiting, let at = notice.eligibleAt else { return UpdateSchedule.interval }
+        let left = at.timeIntervalSince(now)
+        return min(UpdateSchedule.interval, left > 0 ? left + Self.margin : Self.waitingAgain)
+    }
+}
+
+/// The starter's checks (design §8.5): at its launch and then at `UpdatePace`. It only checks and publishes; the window
 /// shows. A check in flight never holds up the starter's own work: it runs on its own task.
 public final class UpdateSchedule: @unchecked Sendable {
     public static let interval: TimeInterval = 24 * 3600
@@ -206,14 +269,26 @@ public final class UpdateSchedule: @unchecked Sendable {
     private let lock = NSLock()
     private var task: Task<Void, Never>?
 
+    /// Counts the time this Mac sleeps too: a plain sleep of a day stands still while the lid is closed.
+    public static let sleep: @Sendable (TimeInterval) async -> Void = { seconds in
+        let end = Date().addingTimeInterval(seconds)
+        var slept: TimeInterval = 0
+        while !Task.isCancelled, slept < seconds {
+            let step = min(end.timeIntervalSinceNow, seconds - slept, 300)
+            guard step > 0 else { return }
+            try? await Task.sleep(nanoseconds: UInt64(step * 1_000_000_000))
+            slept += step
+        }
+    }
+
     public convenience init(checker: UpdateChecker, log: @escaping (String) -> Void,
-                            pause: @escaping @Sendable (TimeInterval) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }) {
+                            pause: @escaping @Sendable (TimeInterval) async -> Void = UpdateSchedule.sleep) {
         self.init(makeChecker: { checker }, log: log, pause: pause)
     }
 
     public init(makeChecker: @escaping @Sendable () -> UpdateChecker, cleanUp: @escaping @Sendable () -> Void = {},
                 log: @escaping (String) -> Void,
-                pause: @escaping @Sendable (TimeInterval) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }) {
+                pause: @escaping @Sendable (TimeInterval) async -> Void = UpdateSchedule.sleep) {
         self.makeChecker = makeChecker; self.cleanUp = cleanUp; self.log = log; self.pause = pause
     }
 
@@ -239,18 +314,20 @@ public final class UpdateSchedule: @unchecked Sendable {
                 await pause(wait)
                 wait = min(wait * 2, Self.noteRetryLimit)
             }
+            var pace = UpdatePace()
             while !Task.isCancelled {
                 cleanUp()
-                // A result that could not be saved is saved again (a minute, doubling up to an hour) before the day's
+                // A result that could not be saved is saved again (a minute, doubling up to an hour) before the
                 // pause. Until it is, its ticket is outstanding and readers offer nothing.
-                var waiting = await checkOnce()
+                let checked = await check()
+                var waiting = checked?.saved == false ? checked?.notice : nil
                 var wait = Self.noteRetry
                 while let n = waiting, !Task.isCancelled {
                     await pause(wait)
                     wait = min(wait * 2, Self.noteRetryLimit)
                     waiting = saveAgain(n)
                 }
-                await pause(Self.interval)
+                await pause(pace.next(after: checked?.notice, now: checker.wallClock()))
             }
         }
     }
@@ -264,6 +341,11 @@ public final class UpdateSchedule: @unchecked Sendable {
     /// One check, published in its order. Returns its result when that could not be saved.
     @discardableResult
     public func checkOnce() async -> UpdateNotice? {
+        guard let checked = await check(), !checked.saved else { return nil }
+        return checked.notice
+    }
+
+    private func check() async -> (notice: UpdateNotice, saved: Bool)? {
         guard let (notice, published) = await UpdateNoticeStore.checkAndPublish(checker) else {
             log("update check: no ticket (the update records could not be had)")
             return nil
@@ -274,9 +356,9 @@ public final class UpdateSchedule: @unchecked Sendable {
         case .superseded: log(line + "; a later check had already published")
         case .failed:
             log(line + "; the update records could not be saved, trying again")
-            return notice
+            return (notice, false)
         }
-        return nil
+        return (notice, true)
     }
 
     /// A result that could not be saved, saved again (nil once it is, or once a later check has published).

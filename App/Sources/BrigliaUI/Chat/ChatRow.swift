@@ -28,6 +28,12 @@ struct ChatRow: Identifiable, Equatable, Sendable {
     var voice = false
     var queued = false
     var history: History?
+    /// The answer ends where the CLI cut it.
+    var cut = false
+    /// This many of its characters are left. Nil: none, or a newer answer took their place.
+    var left: Int?
+    /// What its "Show more" does right now.
+    enum More: Equatable, Sendable { case ready, busy, over }
     enum Action: Hashable, Sendable { case retry, transcribe, discard, edit, removeFile }
     enum Delivery: Equatable, Sendable {
         case transcribing, transcriptionFailed(charged: Bool)

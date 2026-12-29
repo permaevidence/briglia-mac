@@ -7,8 +7,11 @@ final class JumpButton: NSButton {
     override init(frame: NSRect) {
         super.init(frame: frame)
         isBordered = false
-        imagePosition = .imageOnly
+        // A title given to a button that shows only its image is drawn over
+        // the image. The words belong to the tooltip and to VoiceOver.
+        title = ""
         image = NSImage(systemSymbolName: "arrow.down", accessibilityDescription: nil)
+        imagePosition = .imageOnly
         symbolConfiguration = .init(pointSize: 14, weight: .medium)
         contentTintColor = NSColor(Theme.ink)
         wantsLayer = true
@@ -45,6 +48,14 @@ final class ConversationList: NSView {
     private var displayed: ChatPage?
     var outgoing: ((String, ChatRow.Action) -> Void)?
     var seen: ((String) -> Void)?
+    var showMore: ((Int) -> Void)?
+    /// Nil: this CLI can't be asked. Only the colours of the button depend on it.
+    var more: ChatRow.More? = .ready {
+        didSet {
+            guard more != oldValue else { return }
+            for host in messages.values where host.rootView.row.left != nil { host.rootView.more = more }
+        }
+    }
     private var checkingVisibility = false
 
     let scroll = NSScrollView()
@@ -93,9 +104,9 @@ final class ConversationList: NSView {
         scroll.documentView = document
         addSubview(scroll)
 
-        jump.title = l("Jump to latest", "Vai all’ultimo messaggio")
-        jump.toolTip = jump.title
-        jump.setAccessibilityLabel(jump.title)
+        let latest = l("Jump to latest", "Vai all’ultimo messaggio")
+        jump.toolTip = latest
+        jump.setAccessibilityLabel(latest)
         jump.target = self
         jump.action = #selector(jumpToLatest)
         jump.isHidden = true
@@ -180,7 +191,13 @@ final class ConversationList: NSView {
             workingHost = nil
         }
         guard changed || resized || footerChanged else { return }
-        let point = readingPoint()
+        // More of an answer grows below what was read last, also at the end.
+        var point = readingPoint(atEnd: changed && continues(publication))
+        if let old = point, let publication, let i = publication.index[old.id], publication.rows[i].id != old.id,
+           let height = messages[old.id]?.frame.height {
+            // The beginning of this part was loaded: it is one message now.
+            point = ReadingPoint(id: publication.rows[i].id, offset: old.offset, end: old.offset + height)
+        }
         textScale = scale
         if changed {
             page = nil
@@ -189,6 +206,14 @@ final class ConversationList: NSView {
             conversation.replace(rows, following: point == nil, page: publication)
         }
         redraw(keeping: point)
+    }
+
+    private func continues(_ page: ChatPage?) -> Bool {
+        guard let displayed, let open = displayed.open, let page else { return false }
+        let old = displayed.rows[open]
+        guard let i = page.index[old.id], page.rows[i].id == old.id else { return false }
+        let new = page.rows[i].text
+        return new.utf8.count > old.text.utf8.count && new.hasPrefix(old.text)
     }
 
     func receive(_ rows: [ChatRow]) {
@@ -228,12 +253,14 @@ final class ConversationList: NSView {
     private struct ReadingPoint {
         let id: ChatRow.ID
         let offset: CGFloat
+        /// Set when only the end of the message is the same.
+        var end: CGFloat?
     }
 
     /// Nil follows the end. Measure the message itself, because a day label
     /// above the first message can disappear when its predecessor returns.
-    private func readingPoint() -> ReadingPoint? {
-        guard !atBottom else { return nil }
+    private func readingPoint(atEnd: Bool = false) -> ReadingPoint? {
+        guard atEnd || !atBottom else { return nil }
         let top = viewport.minY
         for row in conversation.shown where row.history == nil {
             if let frame = messages[row.id]?.frame, frame.maxY > top {
@@ -366,6 +393,8 @@ final class ConversationList: NSView {
 
     private func makeHost(for row: ChatRow, width: CGFloat) -> NSHostingView<MessageView> {
         var view = MessageView(row: row, width: width, l: l, scale: textScale, retry: requestOlder, outgoing: outgoing)
+        view.more = more
+        view.showMore = showMore
         nearby.removeValue(forKey: row.id)?.cancel()
         if let old = messages[row.id] {
             if old.rootView.row.files == row.files { view.pictures = old.rootView.pictures }
@@ -440,7 +469,7 @@ final class ConversationList: NSView {
         var target = bottom
         if let point, let frame = messages[point.id]?.frame {
             // A narrower or wider window can rewrap one very tall message.
-            let offset = point.offset <= -frame.height ? 0 : point.offset
+            let offset = point.end.map { $0 - frame.height } ?? (point.offset <= -frame.height ? 0 : point.offset)
             target = min(bottom, max(0, frame.minY - offset))
         }
         scroll.contentView.scroll(to: NSPoint(x: 0, y: target))

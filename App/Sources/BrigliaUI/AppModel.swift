@@ -221,6 +221,8 @@ struct AppUpdates: Sendable {
     var discard: @Sendable (StagedUpdate) -> Bool = { $0.discard() }
     /// Staging folders of ours left over from an earlier [Update], removed.
     var cleanUp: @Sendable () -> Void = {}
+    /// The wait before [Check now] tries a second time.
+    var pause: @Sendable (TimeInterval) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }
     var paths: HostPaths?
     var installed: URL = Bundle.main.bundleURL
     var monotonic: @Sendable () -> Double = { Driver.monotonicSeconds() }
@@ -233,6 +235,7 @@ struct AppUpdates: Sendable {
     var stillInstalled: @Sendable () -> Bool = { true }
     var placement: (@Sendable (PlacementRequest) async -> PlacementResult)?
     var windowPass: @Sendable (UpdateStarter) async -> UpdateSwitchResult = { _ in .done }
+    var leftoverPass: @Sendable (UpdateStarter) async -> LeftoverLook = { _ in .settled }
 
     /// The real work: the build's policy over the network, and the records beside the starter's. The policy (a lab
     /// build reads a file) and what it drives are made on first use, which is always on the desk, never on the main
@@ -280,6 +283,11 @@ struct AppUpdates: Sendable {
         u.windowPass = { starter in
             let swapper = UpdateSwapper(paths: paths, policy: parts.made.checker.policy, proofs: .system())
             return await swapper.windowPass(installed: installed, starter: starter)
+        }
+        let memory = LeftoverMemory()
+        u.leftoverPass = { starter in
+            let swapper = UpdateSwapper(paths: paths, policy: parts.made.checker.policy, proofs: .system())
+            return await swapper.leftoverPass(installed: installed, starter: starter, memory: memory)
         }
         return u
     }
@@ -360,10 +368,16 @@ actor UpdateDesk {
     func later(serial: Int) -> (stamp: Int, marked: UpdateNoticeStore.Marked) { let r = updates.later(serial); return (next(), r) }
 
     /// A check from its ticket to its published result; nil when no ticket could be had (the check never began).
-    func check(bound: String?) async -> Check? {
+    /// `twice`: one that got no answer is tried once more before it counts as failed.
+    func check(bound: String?, twice: Bool = false) async -> Check? {
         guard let serial = updates.ticket() else { return nil }
-        let report = await updates.check(bound)
-        let notice = UpdateNotice(report, serial: serial)
+        var report = await updates.check(bound)
+        if twice, UpdateNotice(report, serial: serial).unanswered {
+            await updates.pause(3)
+            report = await updates.check(bound)
+        }
+        var notice = UpdateNotice(report, serial: serial)
+        notice.keepsOffer = bound == nil
         let published = updates.publish(notice)
         // Publication can retain a previous id for the same signed manifest.
         if case .published(let view) = published, let stored = view.notice {
@@ -705,6 +719,8 @@ public final class AppModel: ObservableObject {
         didSet { localEntry?.revalidate() }
     }
     private var switchWaitsForIdle = false
+    /// A starter of another build than the installed one (the app was replaced by hand), as last looked at.
+    private var leftover = LeftoverLook.settled
     private var switchInFlight = false
     private var nextSwitchPass = Date.distantPast
     private var switchBackground: BackgroundItem?
@@ -730,8 +746,9 @@ public final class AppModel: ObservableObject {
     private let client = HostClient()
     private var timer: Timer?
     private var updatesStarted = false
-    /// When the window checks next: a day after its last check, or a minute after one that could not begin.
+    /// When the window checks next: at `updatePace` after its last check, or a minute after one that could not begin.
     private var nextUpdateCheck: Date?
+    private var updatePace = UpdatePace()
     /// The last check could not begin (no ticket: the update records cannot be had). Nothing is offered meanwhile.
     private var updateNoTicket = false
     /// This build is noted as run in the update records (until then it is tried again, and nothing is offered).
@@ -782,6 +799,7 @@ public final class AppModel: ObservableObject {
     private lazy var desk = UpdateDesk(outside.updates ?? AppUpdates.real(paths: HostPaths.standard(), includePlacement: !Flavor.isLab))
     var now: @Sendable () -> Date { outside.now ?? { Date() } }
     private var viewSince = Date()
+    private var endingSince: Date?
     private var lastView = ""
     private var probe: AccessProbe.Report?
     @Published private(set) var mainWindowVisible = false {
@@ -949,16 +967,25 @@ public final class AppModel: ObservableObject {
                                 documents: documentsShown, fullAccess: fullAccess,
                                 registrationExpected: onboarding.setupCompleted && leave == nil && !leaveNotKnown,
                                 leave: leaveFace, pairingWindowOpen: pairingFlow != nil, toolsNotMarked: toolsSetup == "marker_failed")
+        input.toolsFailed = toolsMissing
+        input.endingFor = endingSince.map { Int(now().timeIntervalSince($0)) } ?? 0
         input.update = unifiedUpdate
         input.othersRunning = othersRunning
         if snapshot?.extras != nil { input.monotonicNow = companionClock }
         input.openInTerminal = openInTerminal
         input.turning = turning
+        input.offersPhone = onboarding.phoneOfferClosed != true && !showsLeave
         var result = WindowModel.face(input, lang: lang)
         if switchingUpdate, !showsLeave, result.row == "1", let progress = result.update {
             result.title = progress.line
             result.update = nil
             result.line = switchWaitsForIdle ? l.waitingForAssistants : ""
+            result.press = .none
+            result.buttonLabel = ""
+        }
+        if leftover == .restartMac, !showsLeave, result.row == "1" {
+            result.title = l("Restart this Mac once", "Riavvia questo Mac una volta")
+            result.line = l("Then the new version of the app takes over.", "Poi subentra la nuova versione dell'app.")
             result.press = .none
             result.buttonLabel = ""
         }
@@ -1170,7 +1197,7 @@ public final class AppModel: ObservableObject {
                              installing: installing, appStep: updatingStep != nil || dispatched,
                              busy: cancellingUpdate || updateChecking || installing || stepInFlight || reopening || showsLeave,
                              damaged: updateDamaged,
-                             checkFailed: updateCheckFailed && !engineNotCheckedYet || settingsUpdate?.kind == .couldNotCheck,
+                             checkFailed: updateCheckFailed && !engineNotCheckedYet || settingsUpdate?.kind == .couldNotCheck || checkNowFailed,
                              checkNowFailed: checkNowFailed,
                              checksCurrent: current,
                              now: Int(now().timeIntervalSince1970),
@@ -1236,7 +1263,7 @@ public final class AppModel: ObservableObject {
         if updateNoTicket { return true }
         if let serial = explicitAppCheckSerial {
             if case .result(let notice)? = updateUnsaved, notice.serial == serial { return true }
-            if let notice = settingsUpdate, notice.serial == serial, notice.kind == .couldNotCheck { return true }
+            if let notice = settingsUpdate, notice.serial == serial, notice.checkFailed { return true }
         }
         guard updateRoute.asksEngine else { return false }
         return explicitAppCheckFailed || snapshot?.failedEngineCheck != nil || failedEngineCheck?.matches(snapshot) == true
@@ -1383,6 +1410,7 @@ public final class AppModel: ObservableObject {
             return updateShown()
         }
         updateNoTicket = false
+        nextUpdateCheck = now().addingTimeInterval(updatePace.next(after: c.notice, now: now()))
         // The first ticket (or a lower one, if the records were started again since) marks what may offer.
         if updateLaunchSerial.map({ c.notice.serial < $0 }) ?? true { updateLaunchSerial = c.notice.serial }
         switch c.published {
@@ -1411,7 +1439,7 @@ public final class AppModel: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             let desk = self.desk
-            async let app = desk.check(bound: nil)
+            async let app = desk.check(bound: nil, twice: explicit)
             if var boundary {
                 // Until the starter's own boundary arrives, keep a lower
                 // bound even if the request or the answer is lost.
@@ -1435,7 +1463,7 @@ public final class AppModel: ObservableObject {
             }
             let c = await app
             if explicit { self.explicitAppCheckSerial = c?.notice.serial }
-            if explicit, let c, case .superseded = c.published, c.notice.kind == .couldNotCheck {
+            if explicit, let c, case .superseded = c.published, c.notice.checkFailed {
                 self.explicitAppCheckFailed = true
             }
             self.updateChecking = false
@@ -1845,9 +1873,10 @@ public final class AppModel: ObservableObject {
             starter.roster = { AssistantDisplayCapture.switchRoster($0, environment: environment) }
         }
         let result = await desk.windowPass(starter)
+        leftover = result == .done ? await desk.leftoverPass(starter) : .settled
         switchInFlight = false
-        switchWaitsForIdle = result == .waitingForIdle
-        switchingUpdate = result == .waiting || switchWaitsForIdle
+        switchWaitsForIdle = result == .waitingForIdle || leftover == .waitingForIdle
+        switchingUpdate = result == .waiting || leftover == .restarting || switchWaitsForIdle
         switchBackground = background
         nextSwitchPass = now().addingTimeInterval(5)
         switch result {
@@ -1909,7 +1938,8 @@ public final class AppModel: ObservableObject {
         if updateRoute == .appOnly, updateAnswer == .offerChanged || updateAnswer == .staleGeneration {
             updateAnswer = nil
         }
-        if switchingUpdate, !switchInFlight, t >= nextSwitchPass || switchBackground != background {
+        if switchingUpdate || leftover == .later || leftover == .restartMac, !switchInFlight,
+           t >= nextSwitchPass || switchBackground != background {
             switchInFlight = true
             Task { [weak self] in await self?.switchPass() }
         }
@@ -2188,6 +2218,7 @@ public final class AppModel: ObservableObject {
         }
         shownAsk = max(shownAsk, n)
         if let new, new.view != lastView { lastView = new.view; viewSince = Date() }
+        if let new { endingSince = new.pending?.kind == "stop" || new.extras?.state == .stopping ? endingSince ?? now() : nil }
         if let pendingAccessSave, let new, new.recordsReadable, new.observed == true,
            !pendingAccessSave.sameInstallation(as: new.adoption) {
             self.pendingAccessSave = nil
@@ -3257,7 +3288,12 @@ public final class AppModel: ObservableObject {
             retryTools()
         case .pair:
             // The pairing window (Beta B design §6): the view layer opens it.
-            pairingWanted = true
+            openPairing(.list)
+        case .connectPhone:
+            openPairing(.iphone)
+        case .closePhoneOffer:
+            onboarding.phoneOfferClosed = true
+            save()
         case .chooseRoute:
             openRoutePicker()
         case .addProvider:
@@ -3417,6 +3453,22 @@ public final class AppModel: ObservableObject {
         return desk
     }()
 
+    /// The pairing window, on its first page or already on one of the two ways. A pairing under way there stays.
+    private func openPairing(_ start: PairingStart) {
+        if let flow = pairingFlow { begin(start, in: flow) } else { pairingStart = start }
+        pairingWanted = true
+    }
+    private var pairingStart = PairingStart.list
+
+    private func begin(_ start: PairingStart, in flow: PairingFlow) {
+        guard flow.screen == .choose, !channelDesk.busy else { return }
+        switch start {
+        case .list: break
+        case .iphone: flow.handle(.iphone)
+        case .telegram: flow.handle(.telegram)
+        }
+    }
+
     /// What the user does on the list.
     public func channel(_ event: ChannelEvent) {
         channelDesk.handle(event)
@@ -3453,6 +3505,8 @@ public final class AppModel: ObservableObject {
         pairingScreen = flow.screen
         // A Telegram pairing the starter keeps (not finished, or still handing over) is taken up where it is.
         flow.resumeStored()
+        begin(pairingStart, in: flow)
+        pairingStart = .list
         pairingScreen = flow.screen
     }
 
@@ -4042,7 +4096,9 @@ public final class AppModel: ObservableObject {
         // A lab build writes no script either: run by Terminal, it would start the CLI outside the lab's own roots.
         if refuses(.terminal(script)) { return }
         let quoted = "'" + adoption.executable.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        try? "#!/bin/zsh\nexec \(quoted) menu\n".write(to: script, atomically: true, encoding: .utf8)
+        // The page runs in Terminal, but Briglia runs in this app: this record says which files the app may open.
+        let record = "'" + installPaths.adoption.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        try? "#!/bin/zsh\nexport BRIGLIA_MENU_APP_RECORD=\(record)\nexec \(quoted) menu\n".write(to: script, atomically: true, encoding: .utf8)
         chmod(script.path, 0o700)
         open(.terminal(script))
     }
@@ -4179,6 +4235,7 @@ public final class AppModel: ObservableObject {
 
     private func refreshSettings() {
         settings.name = name
+        settings.channels = ChannelDesk.make(snapshot, phoneList: nil)
         settings.update = settingsUpdate
         settings.updateChecking = updateChecking
         settings.updateInstalling = installing
@@ -4263,6 +4320,8 @@ public final class AppModel: ObservableObject {
                 if signingIn || !saving { abandonSignIn() }
                 if !saving { settings.providers.sheet = nil }
             }
+        case .channels(let start):
+            openPairing(start)
         case .provider(let event):
             if !inProviderSetup { provider(event) }
         case .opened:
@@ -4436,8 +4495,19 @@ public final class AppModel: ObservableObject {
     private var freeSpaceLookedAt = Date.distantPast
     /// The setup tools asked for after the install (nil: not asked): `starting`; `waiting` (another install holds the
     /// placement lock); `running`; `ready`; `failed` (marked, a tool failed; or no answer); `marker_failed` (the CLI could
-    /// not record the setup layer as wanted); `not_started`; `handed_over` (a later launch found the install changed).
+    /// not record the setup layer as wanted); `not_started`; `handed_over` (a later launch found the install changed);
+    /// `installing` (the running Briglia goes on with them).
     @Published var toolsSetup: String?
+
+    /// A tool could not be installed, now or before this launch.
+    var toolsMissing: Bool { toolsSetup == "failed" || (toolsSetup == nil && onboarding.toolsFailed == true) }
+    var toolsLoading: Bool { ["starting", "waiting", "running", "installing"].contains(toolsSetup) }
+
+    private func noteToolsFailed(_ failed: Bool) {
+        guard (onboarding.toolsFailed == true) != failed else { return }
+        onboarding.toolsFailed = failed ? true : nil
+        save()
+    }
 
     /// The starter's adoption counts for setup only when, after interference, it is the install the evidence was taken
     /// for: adopted by this app's own request in the current attempt, and the starter's record names that very path (B2a
@@ -4883,6 +4953,7 @@ public final class AppModel: ObservableObject {
                 // A later launch: the install was updated or installed over since. Its tools are its own business, as for
                 // any install the app adopts.
                 toolsSetup = "handed_over"
+                noteToolsFailed(false)
                 recordTools(.handedOver, release)
             }
         case .notKnown:
@@ -4898,13 +4969,22 @@ public final class AppModel: ObservableObject {
         if toolsChild === child { toolsChild = nil }
         let code = (reply?["error"] as? [String: Any])?["code"] as? String
         if reply?["marked"] as? Bool == true {
-            toolsSetup = reply?["ok"] as? Bool == true ? "ready" : "failed"
+            let open = (reply?["packs"] as? [[String: Any]] ?? []).filter { $0["outcome"] as? String != "ready" }
+            if reply?["ok"] as? Bool == true { toolsSetup = "ready" }
+            else if !open.isEmpty, open.allSatisfy({ $0["outcome"] as? String == "installing" }) { toolsSetup = "installing" }
+            else { toolsSetup = "failed" }
+            // One still under way is looked at again at the next launch.
+            noteToolsFailed(toolsSetup != "ready")
             recordTools(.marked, release)
         } else if code == "setup_marker_failed" {
             toolsSetup = "marker_failed"
+        } else if !toolsQuitting {
+            toolsSetup = "failed"
+            noteToolsFailed(true)
         } else {
             toolsSetup = "failed"
         }
+        note("tools: \(toolsSetup ?? "")")
     }
 
     /// Tools this app still owes for its own install (plan §21.7, B2b round 1, note 4): asked for again, of that release
@@ -4927,9 +5007,14 @@ public final class AppModel: ObservableObject {
     }
 
     private func askOwedTools() {
-        let paths = installPaths, home = self.home
+        let paths = installPaths, home = self.home, failed = onboarding.toolsFailed == true
         DispatchQueue.global().async { [weak self] in
-            guard case .value(let release) = CLIInstaller.toolsOwed(paths, home: home) else { return }
+            let owed = CLIInstaller.toolsOwed(paths, home: home, failed: failed)
+            guard case .value(let release) = owed else {
+                // The install they belonged to is gone: nothing can be tried again for it.
+                if failed, case .absent = owed { DispatchQueue.main.async { self?.noteToolsFailed(false) } }
+                return
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.toolsTries = 0
@@ -5061,6 +5146,7 @@ public final class AppModel: ObservableObject {
             d.keepAwake = setupKeepAwake                        // nil when it is not known: the screen then says nothing about sleep
             d.chat = snapshot?.hasChat == true
             d.noChannel = knownWithoutChannel()
+            d.missing = missingAfterSetup()
             setup = .done(d)
         default:
             break
@@ -5265,7 +5351,27 @@ public final class AppModel: ObservableObject {
 
     private func finishScreen() {
         guard readyToFinishSetup(resume: { $0.finishScreen() }) else { return }
-        setup = .done(.init(state: doneState(), keepAwake: setupKeepAwake, laptop: laptop, noChannel: knownWithoutChannel(), chat: snapshot?.hasChat == true))
+        setup = .done(.init(state: doneState(), keepAwake: setupKeepAwake, laptop: laptop, noChannel: knownWithoutChannel(), chat: snapshot?.hasChat == true,
+                            missing: missingAfterSetup()))
+    }
+
+    /// The access as the last page last knew it.
+    private var accessAtSetup: String?
+
+    /// What setup leaves open, in the order it matters.
+    private func missingAfterSetup() -> [SetupScreen.Missing] {
+        var open: [SetupScreen.Missing] = []
+        if background == .requiresApproval { open.append(.background) }
+        if providerSetupDeferred { open.append(.provider) }
+        // Without its background item the starter says nothing, and what was given is still what was given.
+        if let known = snapshotWithConfirmedAccess?.adoption?.permissionsPassed { accessAtSetup = known }
+        switch accessAtSetup {
+        case "less"?: open.append(.access(some: false))
+        case "partial"?: open.append(.access(some: true))
+        default: break
+        }
+        if toolsMissing || toolsSetup == "marker_failed" { open.append(.tools) } else if toolsLoading { open.append(.toolsLoading) }
+        return open
     }
 
     /// It is known that the adopted install has no working channel (design §7.1 check `channel`, §20.6): no Telegram,
@@ -5311,6 +5417,11 @@ public final class AppModel: ObservableObject {
             perform(.giveAccess)
         case (.openLoginItems, _):
             perform(.openLoginItems)
+        case (.giveAccess, .done):
+            // The step itself says how it is done.
+            setup = permissionsScreen()
+        case (.toolsAgain, .done):
+            perform(.setUpToolsAgain)
         case (.allowDocuments, _):
             perform(.allowDocuments)
         case (.openDocumentsSettings, _):

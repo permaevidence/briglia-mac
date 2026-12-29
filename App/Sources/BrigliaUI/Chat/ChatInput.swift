@@ -26,6 +26,7 @@ extension ChatModel {
         default: break
         }
         guard chat.field == .write, !chat.held else { return }
+        if case .more(let left) = event { return more(left, chat) }
         var draft = chat.input ?? ChatOutbox.Draft(target: id.target, epoch: chat.preparingFiles.values.min() ?? id.epoch)
         switch event {
         case .edit(let text):
@@ -127,7 +128,7 @@ extension ChatModel {
                 let answer = lines.joined(separator: "\n")
                 guard !answer.isEmpty, chat.noteSession == noteSession else { return }
                 if token == "/continue" || token == "/continua" {
-                    if chat.page?.rows.contains(where: { $0.sender == .assistant && $0.text == answer }) != true {
+                    if chat.page?.parts.contains(answer) != true {
                         chat.continuations.append(answer)
                     }
                 } else {
@@ -138,6 +139,27 @@ extension ChatModel {
                 if case .unknown = result { chat.prompt = .unknown }
                 else { chat.issue = { ChatOutbox.Problem.tooLong.label($0) } }
                 self.save(chat)
+            }
+        }
+    }
+
+    /// "Show more": the part arrives as a message, like an answer.
+    private func more(_ left: Int, _ chat: Conversation) {
+        guard hasRoster, chat.connected, chat.more == nil, chat.work == nil, let endpoint = chat.endpoint,
+              let page = chat.page, let row = page.open.map({ page.rows[$0] }), row.left == left else { return }
+        chat.more = (left, .busy)
+        Task { [weak self, weak chat] in
+            let result = await Task.detached(priority: .userInitiated) { endpoint.command("/continue \(left)") }.value
+            guard let self, let chat, chat.more?.left == left else { return }
+            self.objectWillChange.send()
+            switch result {
+            case .lines(let lines) where lines.first?.hasPrefix(CutAnswer.continued) == true:
+                // The message can be here before the answer to the command.
+                if chat.page?.open.flatMap({ chat.page?.rows[$0].left }) != left { chat.more = nil }
+            case .lines(let lines) where lines.contains(where: { $0.hasPrefix("The rest of that answer") || $0.hasPrefix("Nothing to continue") }):
+                chat.more = (left, .over)
+            case .lines, .ended, .unknown, .tooLong:
+                chat.more = nil
             }
         }
     }

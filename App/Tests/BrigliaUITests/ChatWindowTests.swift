@@ -426,7 +426,8 @@ final class ChatWindowTests: XCTestCase {
         _ = NSApplication.shared
         let shots = Screenshots.all.filter { $0.name.hasPrefix("chat-") }
         let names = ["several", "one", "working", "new", "off", "failed", "privacy", "old-cli", "unavailable",
-                     "notice", "update", "files", "long-names", "eight", "small", "largest-text", "stop-question"]
+                     "notice", "update", "files", "long-names", "eight", "offer", "offer-small", "small", "largest-text", "stop-question",
+                     "slow-start", "slow-start-access"]
         XCTAssertEqual(shots.map(\.name).sorted(), names.map { "chat-" + $0 }.sorted())
         for shot in shots {
             for lang in Lang.allCases {

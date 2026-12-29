@@ -1137,8 +1137,10 @@ extension UnifiedWindowTests {
                     XCTAssertEqual(window.face.update?.button?.command,
                                    .install(digest: UpdateWindowTests.digest, selection: window.updateSelection))
                 } else {
-                    XCTAssertEqual(window.face.update?.line, "Couldn't check for updates.")
-                    XCTAssertNil(window.face.updateAction)
+                    // The engine's release was found before and stays; Settings says that this check failed.
+                    XCTAssertEqual(window.face.updateAction, .update(.install(digest: nil, selection: window.updateSelection)))
+                    let lines = SettingsView(state: window.settings, lang: .en).updateStatusLines.map(\.text)
+                    XCTAssertEqual(lines.filter { $0 == "Couldn't check for updates." }.count, 1)
                 }
             }
             check(m)
@@ -1194,7 +1196,8 @@ extension UnifiedWindowTests {
         XCTAssertEqual(m.face.update?.button?.disabled, false)
     }
 
-    func testCheckNowPartialFailureHidesTheOtherPartsRefreshedOffer() async throws {
+    /// One half of Check now fails: what the other half found stays offered, and Settings says once that a check failed.
+    func testCheckNowPartialFailureKeepsTheOtherPartsOffer() async throws {
         for appFails in [true, false] {
             let seed = try window()
             let host = starter(for: seed, outcome: "cancelled")
@@ -1245,10 +1248,9 @@ extension UnifiedWindowTests {
             XCTAssertEqual(m.snapshot?.settledUpdate?.outcome, .cancelled)
             XCTAssertGreaterThan(try XCTUnwrap(m.snapshot?.updates?.cli?.checkedAt), boundary.floor)
             XCTAssertEqual(m.settings.update?.kind, appFails ? .couldNotCheck : .offer)
-            XCTAssertEqual(m.face.update?.line, "Couldn't check for updates.")
-            XCTAssertNil(m.face.updateAction)
+            XCTAssertEqual(m.face.update?.line, "A new version of Briglia is ready. It includes security fixes.")
+            XCTAssertEqual(m.face.updateAction, .update(.install(digest: appFails ? nil : UpdateWindowTests.digest, selection: m.updateSelection)))
             XCTAssertEqual(m.settings.updateRow(m.l), m.face.update)
-            XCTAssertNil(m.settings.updateRow(m.l)?.button)
             let lines = SettingsView(state: m.settings, lang: .en).updateStatusLines.map(\.text)
             XCTAssertEqual(lines.filter { $0 == "Couldn't check for updates." }.count, 1)
         }

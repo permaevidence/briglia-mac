@@ -458,7 +458,53 @@ final class WindowModelTests: XCTestCase {
         XCTAssertTrue(long.line.contains("Documents folder"), long.line)
         XCTAssertEqual(long.banner?.action, .allowDocuments)
         XCTAssertEqual(long.press, .stop(instance: nil, confirmed: false), "Off stays the way out")
-        XCTAssertEqual(face(starting, since: 25, documents: .allowed).line, "")
+        XCTAssertEqual(face(starting, since: 25, documents: .allowed).line, "Bree is taking longer than usual to start.", "another reason, or none")
+    }
+
+    /// An Off that does not come to its end says what helps, instead of "Turning off…" for ever.
+    func testAnOffThatTakesLongSaysWhatHelps() {
+        var ending = Screenshots.snap(view: "running", owner: Screenshots.owner(), own: true)
+        ending.pending = .init(id: "off", kind: "stop", phase: "sent", targetOwned: true)
+        func input(_ seconds: Int, _ s: Snapshot) -> WindowInput {
+            var i = WindowInput(snapshot: s)
+            i.endingFor = seconds
+            return i
+        }
+        let usual = WindowModel.face(input(59, ending), lang: .en), long = WindowModel.face(input(60, ending), lang: .en)
+        XCTAssertEqual(usual.row, "3")
+        XCTAssertNil(usual.banner)
+        XCTAssertEqual(long.row, "3")
+        XCTAssertEqual(long.banner?.text, "This is taking longer than usual. If it stays, restart this Mac.")
+        XCTAssertEqual(long.banner?.action, .showDetails)
+        XCTAssertEqual(WindowModel.face(input(60, ending), lang: .it).banner?.text, "Ci vuole più del solito. Se resta così, riavvia questo Mac.")
+        // An Off that did not get an answer keeps its own way out.
+        ending.view = "did_not_answer"
+        XCTAssertEqual(WindowModel.face(input(90, ending), lang: .en).banner?.action, .turnOffAnyway(id: "off"))
+    }
+
+    /// The time counts from the Off, not from the state before it, and a new Off starts again.
+    func testTheTimeOfAnOffStartsWithIt() {
+        let clock = UpdateWindowTests.Clock()
+        var o = AppOutside(send: { _, _ in })
+        o.now = { clock.now }
+        let m = AppModel(outside: o)
+        m.lang = .en
+        m.background = .enabled
+        let on = Screenshots.snap(view: "running", owner: Screenshots.owner(), own: true)
+        var ending = on
+        ending.pending = .init(id: "off", kind: "stop", phase: "sent", targetOwned: true)
+        m.take(on)
+        clock.now.addTimeInterval(3600)
+        m.take(ending)
+        XCTAssertEqual(m.face.row, "3")
+        XCTAssertNil(m.face.banner)
+        clock.now.addTimeInterval(61)
+        m.take(ending)
+        XCTAssertEqual(m.face.banner?.action, .showDetails)
+        m.take(on)
+        clock.now.addTimeInterval(5)
+        m.take(ending)
+        XCTAssertNil(m.face.banner)
     }
 
     /// The CLI's own look at Documents › Briglia (`landing` in host_status, CLI 0.2.76): said on the On row, with the

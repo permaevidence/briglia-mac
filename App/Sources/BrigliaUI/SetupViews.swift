@@ -168,6 +168,15 @@ public enum SetupScreen: Equatable, Sendable {
         public init(entering: Bool = false, key: String = "", status: String? = nil) { self.entering = entering; self.key = key; self.status = status }
     }
 
+    /// What setup leaves open. The last page lists it.
+    public enum Missing: Equatable, Sendable {
+        /// Full access was not given; `some`: a few protected folders can be opened.
+        case access(some: Bool)
+        case background, provider, tools
+        /// Nothing to do: they are still being downloaded.
+        case toolsLoading
+    }
+
     public struct Done: Equatable, Sendable {
         /// `on` (hosted and running), `moving` (the move was asked for and is not done), `terminal` (still in its Terminal window),
         /// `supervised` (`daemon --all` runs it with the others), `other_runner` (another program does), `off`.
@@ -180,8 +189,12 @@ public enum SetupScreen: Equatable, Sendable {
         public var noChannel: Bool
         /// Off, and ready to chat here: the page's button turns it on.
         public var turnsOn: Bool { chat && state == "off" }
-        public init(state: String, keepAwake: Bool?, laptop: Bool, noChannel: Bool = false, chat: Bool = false) {
-            self.chat = chat
+        public var missing: [Missing]
+        /// The step for the access is saved by the background item: that one comes first.
+        var canGiveAccess: Bool { !missing.contains(.background) }
+        var almostReady: Bool { missing.contains { $0 != .toolsLoading } }
+        public init(state: String, keepAwake: Bool?, laptop: Bool, noChannel: Bool = false, chat: Bool = false, missing: [Missing] = []) {
+            self.chat = chat; self.missing = missing
             self.state = state; self.keepAwake = keepAwake; self.laptop = laptop; self.noChannel = noChannel
         }
 
@@ -241,6 +254,8 @@ public enum SetupEvent: Equatable, Sendable {
     case pair
     /// The last step says what being on means, so its button is the consent too: setup ends, and Briglia starts.
     case turnOn
+    /// The last step lists what is missing: back to the step for the access; the tools asked for again.
+    case giveAccess, toolsAgain
 }
 
 extension SetupScreen {
@@ -330,8 +345,11 @@ public struct SetupView: View {
             if case .permissions(let p) = screen, p.lessAccessSheet {
                 Theme.dim
                 QuestionSheet(Question(title: l("Continue with less access?", "Continuare con meno accesso?"),
-                                       text: l("Without full access Briglia cannot open many of your folders, and macOS may ask you about each one. If you allowed only some folders, that is fine: continue. You can change this later from Briglia's window.",
-                                               "Senza accesso completo Briglia non può aprire molte delle tue cartelle, e macOS potrebbe chiederti un permesso per ciascuna. Se hai consentito solo alcune cartelle, va bene: continua. Potrai cambiarlo più tardi dalla finestra di Briglia."),
+                                       text: p.access == .partial
+                                           ? l("Without full access Briglia cannot open many of your folders, and macOS may ask you about each one. If you allowed only some folders, that is fine: continue. You can change this later from Briglia's window.",
+                                               "Senza accesso completo Briglia non può aprire molte delle tue cartelle, e macOS potrebbe chiederti un permesso per ciascuna. Se hai consentito solo alcune cartelle, va bene: continua. Potrai cambiarlo più tardi dalla finestra di Briglia.")
+                                           : l("{name} then can't open many of your files, for example in Mail, Messages and Safari. macOS may also ask about Documents, Desktop and Downloads, and {name} waits for your answer. You can give the access later from Briglia's window.",
+                                               "{name} non potrà aprire molti dei tuoi file, per esempio in Mail, Messaggi e Safari. macOS potrebbe anche chiederti di Documenti, Scrivania e Download, e {name} aspetta la tua risposta. Potrai dare l'accesso più tardi dalla finestra di Briglia."),
                                        detail: p.adopted ? l("In Terminal, Briglia may have been able to open more of your files than it will here.",
                                                              "Nel Terminale Briglia poteva forse aprire più file di quanti ne potrà aprire qui.") : nil,
                                        confirm: l("Continue", "Continua"), cancel: l("Back", "Indietro"), action: .none)) { answer in
@@ -1136,12 +1154,60 @@ public struct SetupView: View {
         }
     }
 
+    /// What setup left open, each with what it means and the way to finish it.
+    private func stillMissing(_ d: SetupScreen.Done) -> some View {
+        let missing = d.missing
+        return Card(padding: 16) {
+            VStack(alignment: .leading, spacing: 13) {
+                Text(missing == [.toolsLoading] ? l("Still going on", "Ancora in corso") : l("Still missing", "Manca ancora"))
+                    .font(Theme.body(12.5, weight: .semibold)).foregroundStyle(Theme.ink)
+                ForEach(Array(missing.enumerated()), id: \.offset) { _, item in
+                    switch item {
+                    case .access(let some):
+                        openItem(some ? l("{name} can open only some of your folders.", "{name} può aprire solo alcune delle tue cartelle.")
+                                      : l("{name} has no access to many of your files.", "{name} non ha accesso a molti dei tuoi file."),
+                                 d.canGiveAccess ? l("Give access…", "Concedi l'accesso…") : nil, .giveAccess)
+                    case .background:
+                        openItem(l("Briglia is not allowed to run in the background. Without that, {name} cannot start.",
+                                   "Briglia non è autorizzato a funzionare in background. Senza, {name} non può avviarsi."),
+                                 l("Open Login Items", "Apri Elementi login"), .openLoginItems)
+                    case .provider:
+                        openItem(l("{name} has no AI provider yet and cannot answer. Add one from Briglia's window.",
+                                   "{name} non ha ancora un fornitore di AI e non può rispondere. Aggiungilo dalla finestra di Briglia."), nil, nil)
+                    case .tools:
+                        openItem(l("The tools for documents, audio and video could not be installed.", "Non è stato possibile installare gli strumenti per documenti, audio e video."),
+                                 l("Try again", "Riprova"), .toolsAgain)
+                    case .toolsLoading:
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "arrow.down").font(.system(size: 10, weight: .bold)).foregroundStyle(Theme.soft).padding(.top, 2)
+                            Text(l("The tools for documents, audio and video are still being downloaded. You don't have to wait.",
+                                   "Gli strumenti per documenti, audio e video sono ancora in download. Non serve aspettare."))
+                                .font(Theme.body(12)).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func openItem(_ text: String, _ button: String?, _ event: SetupEvent?) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Theme.warn).padding(.top, 2)
+            Text(text).font(Theme.body(12)).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            if let button, let event {
+                Button(button) { send(event) }.buttonStyle(Pill(filled: false, small: true)).fixedSize()
+            }
+        }
+    }
+
     private func done(_ d: SetupScreen.Done) -> some View {
         VStack(spacing: 0) {
             PowerButton(look: d.state == "on" ? .on : (d.state == "moving" ? .pulsingOn : (d.state == "off" ? .off : .outlined)), label: "", size: 84, defaultAction: false) {}
                 .allowsHitTesting(false).padding(.top, 14)
             Text(d.noChannel ? l("One step left", "Manca un passo")
-                 : d.state == "off" ? l("{name} is ready", "{name} è pronto")
+                 : d.state == "off" ? (d.almostReady ? l("{name} is almost ready", "{name} è quasi pronto") : l("{name} is ready", "{name} è pronto"))
                  : d.state == "moving" ? l("{name} is moving to the background…", "{name} sta passando in background…")
                  : l("{name} is on", "{name} è acceso")).font(Theme.title(23)).foregroundStyle(Theme.ink).padding(.top, 12)
             Text(d.noChannel ? l("Update Briglia to chat here, or pair your iPhone or Telegram.", "Aggiorna Briglia per scrivere qui oppure abbina il tuo iPhone o Telegram.")
@@ -1150,6 +1216,7 @@ public struct SetupView: View {
                  : d.state == "moving" ? l("It restarts once. This takes a moment; you can close this window.", "Si riavvia una volta. Ci vuole un momento; puoi chiudere questa finestra.")
                  : l("Update Briglia to chat on this Mac.", "Aggiorna Briglia per scrivere da questo Mac."))
                 .font(Theme.body(12.5)).foregroundStyle(Theme.soft).padding(.top, 8)
+            if !d.missing.isEmpty { stillMissing(d).padding(.top, 20) }
             Card(padding: 16) {
                 VStack(alignment: .leading, spacing: 11) {
                     if let outside = d.runsOutside(l) {
@@ -1169,7 +1236,7 @@ public struct SetupView: View {
                     }
                 }
             }
-            .padding(.top, 24)
+            .padding(.top, d.missing.isEmpty ? 24 : 12)
             Spacer(minLength: 10)
             HStack(spacing: 10) {
                 Spacer()

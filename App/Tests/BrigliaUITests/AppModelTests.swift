@@ -633,6 +633,50 @@ final class AppModelTests: XCTestCase {
         return m
     }
 
+    /// The last page lists what setup left open, follows it, and offers the way to finish it.
+    func testTheLastStepListsWhatIsMissing() {
+        func missing(_ m: AppModel) -> [SetupScreen.Missing]? {
+            guard case .done(let d) = m.setup else { return nil }
+            return d.missing
+        }
+        let o = Outside()
+        let m = lastStep(o, telegram: false, phones: 0, saved: true, version: "0.2.88")
+        XCTAssertEqual(missing(m), [], "nothing is missing")
+        var s = m.snapshot
+        for (passed, item) in [("less", SetupScreen.Missing.access(some: false)), ("partial", .access(some: true))] {
+            s?.adoption?.permissionsPassed = passed
+            let now = s
+            o.answer = { $0 == .snapshot ? .some(HostReply(code: "ok", snapshot: now)) : .some(HostReply(code: "ok")) }
+            m.poll()
+            XCTAssertEqual(missing(m), [item])
+            guard case .done(let d) = m.setup else { return XCTFail("\(m.setup)") }
+            XCTAssertTrue(d.almostReady)
+            XCTAssertEqual(m.setup.primary?.event, .turnOn, "it can be turned on all the same")
+        }
+        m.toolsSetup = "running"
+        m.poll()
+        XCTAssertEqual(missing(m), [.access(some: true), .toolsLoading])
+        guard case .done(let d) = m.setup, d.canGiveAccess else { return XCTFail("\(m.setup)") }
+        let done = m.setup
+        m.setup(.giveAccess)
+        guard case .permissions = m.setup else { return XCTFail("not the step for the access: \(m.setup)") }
+        m.setup = done
+        m.toolsSetup = "failed"
+        o.background = .requiresApproval
+        m.refreshBackground()
+        m.poll()
+        XCTAssertNil(m.snapshot, "without its background item the starter is not asked")
+        XCTAssertEqual(missing(m), [.background, .access(some: true), .tools])
+        guard case .done(let e) = m.setup else { return XCTFail("\(m.setup)") }
+        XCTAssertFalse(e.canGiveAccess, "nothing could save it now")
+    }
+
+    /// Only a download that goes on is nothing to finish.
+    func testToolsStillLoadingAreNotMissing() {
+        XCTAssertFalse(SetupScreen.Done(state: "off", keepAwake: nil, laptop: false, missing: [.toolsLoading]).almostReady)
+        XCTAssertTrue(SetupScreen.Done(state: "off", keepAwake: nil, laptop: false, missing: [.toolsLoading, .provider]).almostReady)
+    }
+
     func testSetupEndsOnTheStepThatIsLeftWhenItIsKnownThatThereIsNoWorkingChannel() {
         let o = Outside()
         let m = lastStep(o, telegram: false, phones: 0, saved: true)

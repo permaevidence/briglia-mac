@@ -157,6 +157,8 @@ public struct BannerView: View {
         }
     }
 
+    private var tint: Color { banner.calm ? Theme.chestnut : Theme.warn }
+
     @ViewBuilder private var actions: some View {
         ForEach(banner.extra, id: \.label) { extra in
             Button(extra.label) { perform(extra.action) }.buttonStyle(Pill(filled: false, small: true))
@@ -171,7 +173,7 @@ public struct BannerView: View {
             if oneRow {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 9) {
-                        Image(systemName: symbol).font(.system(size: 13)).foregroundStyle(Theme.warn).frame(width: 16)
+                        Image(systemName: symbol).font(.system(size: 13)).foregroundStyle(tint).frame(width: 16)
                         Text(banner.text).font(Theme.body(12.5)).foregroundStyle(Theme.ink).lineLimit(1)
                         Spacer(minLength: 8)
                         actions
@@ -184,14 +186,14 @@ public struct BannerView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.warnBackground))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.warnLine, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(banner.calm ? Theme.cream : Theme.warnBackground))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(banner.calm ? Theme.line : Theme.warnLine, lineWidth: 1))
     }
 
     private var stacked: some View {
         VStack(alignment: .trailing, spacing: 8) {
             HStack(alignment: .top, spacing: 9) {
-                Image(systemName: symbol).font(.system(size: 13)).foregroundStyle(Theme.warn).frame(width: 16)
+                Image(systemName: symbol).font(.system(size: 13)).foregroundStyle(tint).frame(width: 16)
                 Text(banner.text).font(Theme.body(12.5)).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }

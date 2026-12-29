@@ -29,6 +29,57 @@ extension UpdateWindowTests {
         }
     }
 
+    func testAnAppReplacedByHandSaysWhatItWaitsForAndLooksAgain() async throws {
+        let looks = Looks()
+        let w = world { u in u.leftoverPass = { _ in looks.next() } }
+        let m = w.model
+        m.lang = .en
+        m.background = .enabled
+        var s = Snapshot.empty(at: 1)
+        s.view = "supervised"
+        s.owner = OwnerStatus.decode(["instance_id": "first", "pid": 42, "start_time": 30,
+                                      "owner": ["kind": "host"], "display": ["assistant_name": "Vera"]])
+        m.snapshot = s
+        func shows(_ look: LeftoverLook, _ title: String, _ line: String) async throws {
+            looks.set(look)
+            let before = looks.count
+            w.clock.now.addTimeInterval(6)
+            m.poll()
+            try await settle { looks.count > before && m.face.title == title }
+            XCTAssertEqual(m.face.line, line)
+            XCTAssertEqual(m.face.press, .none)
+        }
+        looks.set(.waitingForIdle)
+        m.startUpdates()
+        try await settle { m.face.title == "Updating Briglia…" }
+        XCTAssertEqual(m.face.line, "The update will finish when every assistant is free.")
+        try await shows(.restarting, "Updating Briglia…", "")
+        try await shows(.restartMac, "Restart this Mac once", "Then the new version of the app takes over.")
+        // Still looking: the installed build can take over after all.
+        looks.set(.later)
+        w.clock.now.addTimeInterval(6)
+        m.poll()
+        try await settle { m.face.press == .openFullSettings }
+        looks.set(.settled)
+        let before = looks.count
+        w.clock.now.addTimeInterval(6)
+        m.poll()
+        try await settle { looks.count == before + 1 }
+        w.clock.now.addTimeInterval(6)
+        m.poll()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(looks.count, before + 1)
+    }
+
+    private final class Looks: @unchecked Sendable {
+        private let lock = NSLock()
+        private var look = LeftoverLook.settled
+        private var asked = 0
+        var count: Int { lock.withLock { asked } }
+        func set(_ value: LeftoverLook) { lock.withLock { look = value } }
+        func next() -> LeftoverLook { lock.withLock { asked += 1; return look } }
+    }
+
     func testTheSecondCheckRunsUnderTheLockRightBeforeTheSwap() async throws {
         let entered = Switch(), swapped = Switch(), gate = Gate()
         gate.arm()
