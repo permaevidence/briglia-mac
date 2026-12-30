@@ -82,6 +82,8 @@ public struct Snapshot: Codable, Equatable, Sendable {
         /// taken. Only then may the window ask the child for a code (Beta B design §6.1 items 1 and 4).
         public var acknowledged: Bool = false
         public var baselineTaken: Bool = false
+        /// A hand-over to the next build that gets no answer from the engine for a minute, or can't even ask it. "Busy" is one.
+        var stuckHandover: Bool { kind == "switch" && decision != QuitDecision.busy.rawValue && unanswered >= 60 }
         public init(id: String, kind: String, phase: String, whenIdle: Bool = false, cancelling: Bool = false, decision: String? = nil,
                     unanswered: Int = 0, targetOwned: Bool? = nil, acknowledged: Bool = false, baselineTaken: Bool = false) {
             self.id = id; self.kind = kind; self.phase = phase; self.whenIdle = whenIdle; self.cancelling = cancelling

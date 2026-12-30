@@ -15,7 +15,7 @@ extension UpdateCheckTests {
             XCTAssertTrue(requirement.contains(lab.pair.starter))
             return requirement.contains("!(") == mismatch ? HostReply(code: "ok") : nil
         }, launches: { nil }, restore: { XCTFail("no previous starter to register"); return false })
-        return await lab.swapped().windowPass(installed: lab.target, starter: starter)
+        return await lab.swapped().windowPass(installed: lab.target, starter: starter, memory: SwitchMemory())
     }
 
     func testReplaceNeedsThePressAndAFreshEligibilityForThisCopysOwnDigest() async throws {

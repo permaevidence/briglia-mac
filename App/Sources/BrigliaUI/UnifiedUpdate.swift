@@ -58,6 +58,9 @@ struct UnifiedUpdate: Equatable, Sendable {
     var changedAlreadyShown = false
     var waitsForAll = false
     var switching = false
+    /// The new app takes over from the old starter: it waits for the assistants, or only a restart of the Mac helps.
+    var waitsForIdle = false
+    var restartMac = false
     var engineAdded = false
 
     static func needsNewerHost(_ updates: OwnerUpdates?, sequence: Int?, settled: OwnerUpdates.Intent? = nil) -> Bool {
@@ -72,7 +75,7 @@ struct UnifiedUpdate: Equatable, Sendable {
 
     func row(_ l: L) -> UpdateRow? {
         let route = selection.route
-        let running = l("Updating Briglia…", "Aggiornamento di Briglia…")
+        let running = l.updatingBriglia
         let failed = l("Couldn't update Briglia. Your current version keeps working.",
                        "Impossibile aggiornare Briglia. La versione attuale continua a funzionare.")
         let install = UpdateCommand.install(digest: digest, selection: selection)
@@ -88,7 +91,8 @@ struct UnifiedUpdate: Equatable, Sendable {
         let checkFailure = UpdateRow(line: l.checkFailed, button: nil, warning: true, onlyCheckFailed: true)
 
         if damaged { return UpdateRow(line: Questions.updateDamaged(l).title, button: nil, warning: true) }
-        if switching || appStep { return UpdateRow(line: running, button: nil) }
+        if restartMac { return UpdateRow(line: l.restartMac + ". " + l.restartMacWhy, button: nil, warning: true) }
+        if switching || appStep { return UpdateRow(line: switching && waitsForIdle ? l.waitingForAssistants : running, button: nil) }
         if answer == .notSaved { return UpdateRow(line: l.engineNotSaved, button: nil) }
         if route == .off && (saved || answer == .saved) { return UpdateRow(line: l.offSubmission, button: nil) }
         if installing {
@@ -187,6 +191,10 @@ private extension OwnerUpdates.Step {
 }
 
 extension L {
+    var updatingBriglia: String { self("Updating Briglia…", "Aggiornamento di Briglia…") }
+    var restartMac: String { self("Restart this Mac once", "Riavvia questo Mac una volta") }
+    var restartMacWhy: String { self("Then the new version of the app takes over.", "Poi subentra la nuova versione dell'app.") }
+
     var waitingForAssistants: String {
         self("The update will finish when every assistant is free.",
              "L'aggiornamento si completerà quando tutti gli assistenti avranno finito il lavoro in corso.")

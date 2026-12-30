@@ -29,6 +29,63 @@ extension UpdateWindowTests {
         }
     }
 
+    /// The old starter can't be asked to make way: the window says what helps, and goes on looking.
+    func testAStuckHandoverAsksForARestartOfTheMac() async throws {
+        let passes = Passes()
+        let w = world { u in u.windowPass = { _ in passes.next() } }
+        let m = w.model
+        m.lang = .en
+        m.background = .enabled
+        var s = Snapshot.empty(at: 1)
+        s.view = "supervised"
+        s.owner = OwnerStatus.decode(["instance_id": "first", "pid": 42, "start_time": 30,
+                                      "owner": ["kind": "host"], "display": ["assistant_name": "Vera"]])
+        m.snapshot = s
+        passes.set(.restartMac)
+        m.startUpdates()
+        try await settle { m.face.title == "Restart this Mac once" }
+        XCTAssertEqual(m.face.line, "Then the new version of the app takes over.")
+        XCTAssertEqual(m.face.press, .none)
+        XCTAssertNil(m.face.updateAction)
+        m.lang = .it
+        XCTAssertEqual(m.face.title, "Riavvia questo Mac una volta")
+        m.lang = .en
+        for (result, title) in [(UpdateSwitchResult.waiting, "Updating Briglia…"), (.restartMac, "Restart this Mac once")] {
+            passes.set(result)
+            w.clock.now.addTimeInterval(6)
+            m.poll()
+            try await settle { m.face.title == title }
+            XCTAssertEqual(m.face.title, title)
+        }
+        // The others are being checked, as in the update that got stuck: another headline, so the update's own line says it.
+        s.view = "one_moment"
+        s.owner = nil
+        m.snapshot = s
+        XCTAssertNotEqual(m.face.row, "1")
+        XCTAssertEqual(m.face.update?.line, "Restart this Mac once. Then the new version of the app takes over.")
+        XCTAssertEqual(m.settings.unified?.row(m.l)?.line, m.face.update?.line)
+        for (result, line) in [(UpdateSwitchResult.waiting, "Updating Briglia…"),
+                               (.waitingForIdle, "The update will finish when every assistant is free.")] {
+            passes.set(result)
+            w.clock.now.addTimeInterval(6)
+            m.poll()
+            try await settle { m.face.update?.line == line }
+            XCTAssertEqual(m.face.update?.line, line)
+        }
+        passes.set(.done)
+        w.clock.now.addTimeInterval(6)
+        m.poll()
+        try await settle { m.face.update == nil }
+        XCTAssertNil(m.face.update)
+    }
+
+    private final class Passes: @unchecked Sendable {
+        private let lock = NSLock()
+        private var result = UpdateSwitchResult.waiting
+        func set(_ value: UpdateSwitchResult) { lock.withLock { result = value } }
+        func next() -> UpdateSwitchResult { lock.withLock { result } }
+    }
+
     func testAnAppReplacedByHandSaysWhatItWaitsForAndLooksAgain() async throws {
         let looks = Looks()
         let w = world { u in u.leftoverPass = { _ in looks.next() } }

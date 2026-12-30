@@ -42,6 +42,8 @@ public struct UpdateTransaction: Codable, Equatable, Sendable {
     public var intent_id: String?
     public var step_gen: Int?
     var expiredBeforeExchange: Bool?
+    /// A newer copy was put in its place by hand. The app is in order, however this update ended.
+    var overtaken: Bool?
 
     /// An adoption change can retire a claim while this app's filesystem
     /// transaction still needs recovery. It must finish before another swap.
@@ -100,7 +102,7 @@ public struct UpdateTransaction: Codable, Equatable, Sendable {
     public var unfinished: Bool { ![.complete, .rolledBack, .damaged].contains(phase) }
     /// Its staging folder is kept: while the transaction is unfinished, and once damaged (it may hold the only copy left)
     /// until a repair accounts for it (round 1, finding 5).
-    public var protectsStaging: Bool { unfinished || phase == .damaged }
+    public var protectsStaging: Bool { unfinished || (phase == .damaged && overtaken != true) }
 }
 
 /// `update.json`, beside `update.lock` in the app's support folder.
@@ -216,6 +218,7 @@ public final class UpdateSwapper: @unchecked Sendable {
     public let proofs: UpdateProofs
     let now: () -> Date
     var identity: @Sendable (URL) -> UpdateIdentity.Look = { UpdateIdentity.at($0) }
+    var isThisProcess: @Sendable (String, String) -> Bool = { UpdateProofs.thisProcess($0, $1) }
     /// Tests only: stops at a named point, as if the app were killed there.
     var stopAt: ((String) -> Bool)?
 
@@ -552,6 +555,12 @@ public final class UpdateSwapper: @unchecked Sendable {
 }
 
 extension UpdateProofs {
+    /// Whether the running program is that build, whatever is at its path now.
+    static func thisProcess(_ hash: String, _ requirement: String) -> Bool {
+        guard let image = Proc.image(of: getpid()) else { return false }
+        return liveImage(image, expectedCDHash: hash, requirement: requirement)
+    }
+
     /// The real proofs: the new bundle's own programs, each run under a guard (the updater's own program, `ProofGuard`) with
     /// a fixed environment, bounded by a deadline nothing extends. The guard's program is looked up as each guard starts:
     /// after the exchange the updater's old path names the new program, while the running file has moved with the previous

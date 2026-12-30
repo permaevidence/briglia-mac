@@ -47,10 +47,7 @@ public struct AppPlacement: Sendable {
 
     var belongs: @Sendable (URL, UpdatePolicy) -> Bool = { AppPlacement.signedByTeam($0, $1) }
     /// Bind self-checks and copies to the code actually running, even if its path has since changed.
-    var running: @Sendable (String, String) -> Bool = { hash, requirement in
-        guard let image = Proc.image(of: getpid()) else { return false }
-        return UpdateProofs.liveImage(image, expectedCDHash: hash, requirement: requirement)
-    }
+    var running: @Sendable (String, String) -> Bool = { UpdateProofs.thisProcess($0, $1) }
     var writable: @Sendable (URL) -> Bool = { access($0.path, W_OK) == 0 }
     var readOnly: @Sendable (URL) -> Bool = {
         (try? $0.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) ?? true
@@ -234,7 +231,7 @@ public struct AppPlacement: Sendable {
         let record = UpdateTransactionFile.read(paths)
         guard !record.isNotKnown else { return .busy }
         let interrupted = record.value.map { t in
-            t.installed == app.path && (t.phase == .damaged || (t.unfinished && recovered != .awaitingStarter)
+            t.installed == app.path && t.overtaken != true && (t.phase == .damaged || (t.unfinished && recovered != .awaitingStarter)
                 || (t.replaced == object && t.phase == .rolledBack))
         } ?? false
         guard object == .absent || belongs(app, policy) else { return .busy }

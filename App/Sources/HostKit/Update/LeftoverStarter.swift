@@ -26,6 +26,9 @@ public final class LeftoverMemory: @unchecked Sendable {
     var silentSince: Date?
     /// Since when it can't be found out whether they are free, or the first assistant doesn't answer.
     var unsureSince: Date?
+    /// The last question to the first assistant whether it can end, and whether it had work left.
+    var questionAt: Date?
+    var busy = false
     public init() {}
 
     func unsure(_ now: Date, _ look: LeftoverLook) -> LeftoverLook {
@@ -60,50 +63,92 @@ extension UpdateSwapper {
             return m.ended == nil ? .later : .restarting
         }
         m.silentSince = nil
-        guard reply.code == "ok", let s = reply.snapshot, s.recordsReadable, !s.shuttingDown else { return .later }
+        guard reply.code == "ok", let s = reply.snapshot, s.recordsReadable, !s.shuttingDown else { return m.unsure(now(), .later) }
         // Another starter of another build came up: launchd starts a different copy of the app. Ending it again is no use.
         if let last = m.ended ?? m.asked, s.starter ?? "" != last { return .settled }
 
-        if s.pending == nil {
-            let id = s.starter ?? ""
-            // Asked once. Afterwards it was cancelled, and it stays that way until the window opens again.
-            guard m.asked != id else { return .settled }
-            let answer = await starter.request(other, .beginSwitch)
-            if answer?.code == "recorded" {
-                m.asked = id
-                return .later
+        let several = s.owner?.runner?.hasExtras == true && s.owner?.supervisor == true
+        if let pending = s.pending {
+            if pending.kind == "stop" {
+                // An Off can wait for what the old starter no longer sees.
+                if several { return await endLeftover(s, .several, starter, other, m, hold) }
+                return s.owner == nil && s.desired == "running" ? m.unsure(now(), .later) : .later
             }
-            guard answer?.code == "refused", answer?.refusal == "supervised", answer?.snapshot?.pending == nil else { return .later }
-        } else if s.pending?.kind != "stop" {
+            // A hand-over it recorded before the app was replaced can be stuck: it no longer finds the way to the others.
+            if pending.stuckHandover { return m.unsure(now(), .later) }
+            m.unsureSince = nil
             return .later
         }
-        // It refuses because of the other assistants, or an Off waits for what it can no longer see.
-        guard s.owner?.runner?.hasExtras == true, s.owner?.supervisor == true else {
-            // It doesn't start the first one again beside others it can't see.
-            return s.owner == nil && s.desired == "running" ? m.unsure(now(), .later) : .later
+        let id = s.starter ?? ""
+        // Asked once. Afterwards it was cancelled, and it stays that way until the window opens again.
+        guard m.asked != id else { return .settled }
+        // The old starter would ask a running engine only whether it is idle, and a command in the background would be cut
+        // off. The window asks for the same as in an update.
+        if let owner = s.owner, s.ownerIsOwnChild, UpdateStarter.canAnswer(owner) {
+            return await endLeftover(s, several ? .several : .alone, starter, other, m, hold)
         }
-        return await endLeftover(s, starter, other, m, hold)
+        // Not seen doesn't mean that it doesn't run: one missed answer, and the old starter would find it again right after.
+        if s.desired == "running", s.owner == nil || (!s.ownerIsOwnChild && s.launch != nil) {
+            guard starter.launched(paths)?.gone == true else { return m.unsure(now(), .later) }
+            // It may not start the first one again beside others it can't see.
+            if s.owner == nil { return await endLeftover(s, .gone, starter, other, m, hold) }
+        }
+        // Off, an engine from before the question, or one that somebody else started: the old starter makes way by itself.
+        let answer = await starter.request(other, .beginSwitch)
+        if answer?.code == "recorded" {
+            m.asked = id
+            return .later
+        }
+        return answer?.code == "refused" && answer?.refusal == "supervised" ? .later : m.unsure(now(), .later)
     }
 
-    private func endLeftover(_ before: Snapshot, _ starter: UpdateStarter, _ requirement: String,
+    private enum First { case several, alone, gone }
+
+    private func endLeftover(_ before: Snapshot, _ first: First, _ starter: UpdateStarter, _ requirement: String,
                              _ m: LeftoverMemory, _ hold: UpdateLockHold) async -> LeftoverLook {
         if let at = m.endedAt, now().timeIntervalSince(at) < LeftoverMemory.pause { return .restarting }
         guard m.count < LeftoverMemory.tries else { return .restartMac }
-        guard let (s, roster) = await sameRunners(starter, requirement, before), s.pending == before.pending else {
-            return m.unsure(now(), .waitingForIdle)
+        var asked: (Snapshot, UpdateStarter.Roster?)?
+        switch first {
+        case .several: if let (s, roster) = await sameRunners(starter, requirement, before) { asked = (s, roster) }
+        case .alone: if let s = await sameFirst(starter, requirement, before), s.owner?.supervisor != true { asked = (s, nil) }
+        case .gone: break
         }
+        guard first == .gone || (asked != nil && asked?.0.pending == before.pending) else { return m.unsure(now(), .waitingForIdle) }
         guard await starter.enabled() else { return .settled }
-        let started = Driver.monotonicSeconds()
-        let work = starter.work(s, roster: roster)
-        guard work.state != .notKnown else { return m.unsure(now(), .waitingForIdle) }
-        m.unsureSince = nil
-        // An update of the engine waits for the same moment. It goes first.
-        guard work.state == .idle, !work.updating else { return .waitingForIdle }
-        guard AssistantDisplayActivity.fresh(started, now: Driver.monotonicSeconds()), hold.claim(for: paths) else { return .later }
+        if let (s, roster) = asked {
+            let started = Driver.monotonicSeconds()
+            let work = starter.work(s, roster: roster)
+            guard work.state != .notKnown, AssistantDisplayActivity.fresh(started, now: Driver.monotonicSeconds()) else {
+                return m.unsure(now(), .waitingForIdle)
+            }
+            // An update of the engine waits for the same moment. It goes first.
+            guard work.state == .idle, !work.updating else {
+                m.unsureSince = nil
+                return .waitingForIdle
+            }
+        }
+        guard hold.claim(for: paths) else { return .later }
         defer { hold.unclaim() }
-        let pending = JSONFile.read(PendingOperation.self, at: paths.pending)
-        guard s.pending == nil ? pending == .absent : pending.value?.id == s.pending?.id else { return .later }
-        m.ended = s.starter
+        let recorded = JSONFile.read(PendingOperation.self, at: paths.pending)
+        guard before.pending == nil ? recorded == .absent : recorded.value?.id == before.pending?.id else { return .later }
+        // An Off is the user's own wish. It only waits for what the old starter can no longer see.
+        if before.pending == nil {
+            if let at = m.questionAt, now().timeIntervalSince(at) < LeftoverMemory.pause {
+                return m.busy ? .waitingForIdle : m.unsure(now(), .waitingForIdle)
+            }
+            let answer = starter.mayEnd(asked, paths)
+            m.questionAt = now()
+            m.busy = answer == .busy
+            guard answer == .accepted else {
+                if answer == .notKnown { return m.unsure(now(), .waitingForIdle) }
+                m.unsureSince = nil
+                return .waitingForIdle
+            }
+            m.questionAt = nil
+        }
+        m.unsureSince = nil
+        m.ended = before.starter
         m.endedAt = now()
         m.count += 1
         // Its normal shutdown ends the first assistant, which the installed build starts again. The others go on.

@@ -280,9 +280,10 @@ struct AppUpdates: Sendable {
             return swapper.swap(staged, installed: installed, holding: hold, step: step, txn: txn,
                                 beforeDeadline: { monotonic() <= deadline })
         }
+        let passes = SwitchMemory()
         u.windowPass = { starter in
             let swapper = UpdateSwapper(paths: paths, policy: parts.made.checker.policy, proofs: .system())
-            return await swapper.windowPass(installed: installed, starter: starter)
+            return await swapper.windowPass(installed: installed, starter: starter, memory: passes)
         }
         let memory = LeftoverMemory()
         u.leftoverPass = { starter in
@@ -976,16 +977,17 @@ public final class AppModel: ObservableObject {
         input.turning = turning
         input.offersPhone = onboarding.phoneOfferClosed != true && !showsLeave
         var result = WindowModel.face(input, lang: lang)
-        if switchingUpdate, !showsLeave, result.row == "1", let progress = result.update {
-            result.title = progress.line
+        if switchingUpdate, !showsLeave, result.row == "1", result.update != nil {
+            result.title = l.updatingBriglia
             result.update = nil
             result.line = switchWaitsForIdle ? l.waitingForAssistants : ""
             result.press = .none
             result.buttonLabel = ""
         }
         if leftover == .restartMac, !showsLeave, result.row == "1" {
-            result.title = l("Restart this Mac once", "Riavvia questo Mac una volta")
-            result.line = l("Then the new version of the app takes over.", "Poi subentra la nuova versione dell'app.")
+            result.title = l.restartMac
+            result.line = l.restartMacWhy
+            result.update = nil
             result.press = .none
             result.buttonLabel = ""
         }
@@ -1203,7 +1205,8 @@ public final class AppModel: ObservableObject {
                              now: Int(now().timeIntervalSince1970),
                              changedAlreadyShown: supersededShown != nil && supersededShown == intent?.id,
                              waitsForAll: snapshot?.othersMayWork == true,
-                             switching: switchingUpdate, engineAdded: engineAdded)
+                             switching: switchingUpdate, waitsForIdle: switchWaitsForIdle, restartMac: leftover == .restartMac,
+                             engineAdded: engineAdded)
     }
 
     // The request can return a newer intent alongside the last published
@@ -1873,10 +1876,10 @@ public final class AppModel: ObservableObject {
             starter.roster = { AssistantDisplayCapture.switchRoster($0, environment: environment) }
         }
         let result = await desk.windowPass(starter)
-        leftover = result == .done ? await desk.leftoverPass(starter) : .settled
+        leftover = result == .done ? await desk.leftoverPass(starter) : result == .restartMac ? .restartMac : .settled
         switchInFlight = false
         switchWaitsForIdle = result == .waitingForIdle || leftover == .waitingForIdle
-        switchingUpdate = result == .waiting || leftover == .restarting || switchWaitsForIdle
+        switchingUpdate = result == .waiting || result == .restartMac || leftover == .restarting || switchWaitsForIdle
         switchBackground = background
         nextSwitchPass = now().addingTimeInterval(5)
         switch result {
@@ -1892,7 +1895,7 @@ public final class AppModel: ObservableObject {
             // Even a build rolled back on its first opening has run here. Keep its release floor.
             if !updateNoted { notedRunning(await desk.noteRunning()) }
             openInstalledApp(.restored)
-        case .done, .waiting, .waitingForIdle: break
+        case .done, .waiting, .waitingForIdle, .restartMac: break
         }
         updateShown()
     }

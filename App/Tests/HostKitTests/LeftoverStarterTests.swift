@@ -15,6 +15,10 @@ extension UpdateInstallTests {
         var enabled = true
         var id = "old"
         var several = true
+        var capable = true
+        var own = true
+        var hasLaunch = true
+        var silent = false
         var working = false
         /// What the engine says of its own update, and whether it takes new work.
         var update: Any = NSNull()
@@ -28,6 +32,10 @@ extension UpdateInstallTests {
         var time = Date(timeIntervalSince1970: 1_796_650_000)
         var switches = 0
         var ends: [Date] = []
+        var makeWay = UpdateStarter.MakeWay.accepted
+        var questions = 0
+        /// The launch record's first assistant has ended.
+        var ended = false
 
         init(paths: HostPaths, policy: UpdatePolicy, app: URL) {
             self.app = app
@@ -41,7 +49,7 @@ extension UpdateInstallTests {
         private var reads = 0
         private var status: [String: Any] {
             ["type": "host_status_result", "admission": admission, "updates": ["schema": 1, "active": update] as [String: Any], "instance_id": changesInstance ? "first-\(reads)" : "first", "pid": 42, "start_time": 30, "image": 1,
-             "owner": ["kind": "host"], "data_root": "/example/data",
+             "capabilities": capable ? ["unified_updates"] : [], "owner": ["kind": "host"], "data_root": "/example/data",
              "assistants": ["runner_api": 1, "registry": true, "has_extras": several, "main_generation": main, "supervisor": several] as [String: Any],
              "activity": ["state": "idle", "since": 30, "turns_started": 1, "turns_finished": 1] as [String: Any],
              "task": ["active": false],
@@ -61,6 +69,7 @@ extension UpdateInstallTests {
                 guard requirement == wanted else { return nil }
                 if request == .beginSwitch {
                     switches += 1
+                    if silent { return nil }
                     if code == "recorded" { pending = .init(id: "switch", kind: "switch", phase: "handover", whenIdle: true) }
                     return HostReply(code: code, refusal: code == "refused" ? "supervised" : nil)
                 }
@@ -74,12 +83,15 @@ extension UpdateInstallTests {
                                    hostedEstablished: true, permissionsPassed: "full", cliVersion: "0.2.88")
                 s.owner = present ? OwnerStatus.decode(status) : nil
                 s.desired = desired
-                s.ownerIsOwnChild = true
+                s.ownerIsOwnChild = own
+                s.launch = hasLaunch ? Snapshot.Launch(phase: "running") : nil
                 s.ownerParentedHere = true
                 return HostReply(code: "ok", snapshot: s)
             }, launches: { nil }, restore: { false })
             starter.roster = { [self] _ in (7, ["default": main, "work": work]) }
             starter.status = { [self] _ in status }
+            starter.makeWay = { [self] _ in questions += 1; return makeWay }
+            starter.launched = { [self] _ in (ProcessIdentity(pid: 42, startTime: 30, boot: "boot"), ended) }
             starter.tools = UpdateTools { [self] program, arguments, _ in
                 XCTAssertEqual(program, "/bin/launchctl")
                 XCTAssertEqual(arguments, ["kill", "SIGTERM", "gui/\(getuid())/\(Flavor.hostLabel)"])
@@ -117,8 +129,10 @@ extension UpdateInstallTests {
     }
 
     func testLeftoverStarterAloneHandsOverByItselfAndACancelStays() async throws {
+        // Off, or an engine from before the question: the old starter does it by itself.
         let l = leftover()
         l.several = false
+        l.capable = false
         l.code = "recorded"
         await l.look(.later)
         XCTAssertEqual(l.pending?.kind, "switch")
@@ -128,6 +142,121 @@ extension UpdateInstallTests {
         await l.look(.settled)
         XCTAssertEqual(l.switches, 1)
         XCTAssertTrue(l.ends.isEmpty)
+    }
+
+    /// Everybody looks free, but the engine still has a command in the background or a message to send.
+    func testTheEngineDecidesWhetherALeftoverStarterCanEnd() async throws {
+        let l = leftover()
+        l.makeWay = .busy
+        for asked in 1...4 {
+            await l.look(.waitingForIdle)
+            await l.look(.waitingForIdle)
+            XCTAssertEqual(l.questions, asked, "asked every 30 seconds at most")
+            l.time.addTimeInterval(30)
+        }
+        XCTAssertTrue(l.ends.isEmpty)
+        l.makeWay = .notKnown
+        await l.look(.waitingForIdle)
+        l.time.addTimeInterval(60)
+        await l.look(.restartMac)
+        XCTAssertTrue(l.ends.isEmpty)
+        l.makeWay = .accepted
+        l.time.addTimeInterval(30)
+        await l.look(.restarting)
+        XCTAssertEqual(l.ends, [l.time])
+    }
+
+    /// Its yes got lost. It ends, and the old starter doesn't start it again beside the others.
+    func testALeftoverStarterWithoutItsFirstAssistantIsEnded() async throws {
+        let l = leftover()
+        l.present = false
+        await l.look(.later)
+        XCTAssertTrue(l.ends.isEmpty)
+        l.ended = true
+        await l.look(.restarting)
+        XCTAssertEqual(l.ends, [l.time])
+        XCTAssertEqual(l.questions, 0)
+    }
+
+    /// The old starter would only ask it whether it is idle, and its command in the background would be cut off.
+    func testOneAssistantAloneIsAskedByTheWindowToo() async throws {
+        let l = leftover()
+        l.several = false
+        l.code = "recorded"
+        l.makeWay = .busy
+        await l.look(.waitingForIdle)
+        l.time.addTimeInterval(600)
+        await l.look(.waitingForIdle)
+        XCTAssertTrue(l.ends.isEmpty)
+        l.makeWay = .accepted
+        l.time.addTimeInterval(30)
+        await l.look(.restarting)
+        XCTAssertEqual(l.ends, [l.time])
+        XCTAssertEqual(l.switches, 0)
+        XCTAssertEqual(l.questions, 3)
+    }
+
+    /// One missed answer: the old starter finds the first assistant again at its next look, and would ask it for less.
+    func testAFirstAssistantThatIsNotSeenIsNotLeftToTheOldStarter() async throws {
+        let l = leftover()
+        l.several = false
+        l.code = "recorded"
+        l.present = false
+        await l.look(.later)
+        l.present = true
+        l.makeWay = .busy
+        await l.look(.waitingForIdle)
+        XCTAssertEqual(l.questions, 1)
+        l.present = false
+        l.time.addTimeInterval(30)
+        await l.look(.later)
+        l.present = true
+        await l.look(.waitingForIdle)
+        XCTAssertEqual(l.questions, 2)
+        // Seen, but not as its own, although the one it launched still runs.
+        l.own = false
+        await l.look(.later)
+        l.own = true
+        XCTAssertTrue(l.ends.isEmpty)
+        l.makeWay = .accepted
+        l.time.addTimeInterval(30)
+        await l.look(.restarting)
+        XCTAssertEqual(l.ends, [l.time])
+        XCTAssertEqual(l.switches, 0)
+    }
+
+    /// Nothing ends that one. The old starter just leaves.
+    func testAnEngineStartedByAnotherIsLeftAlone() async throws {
+        let l = leftover()
+        l.several = false
+        l.own = false
+        l.hasLaunch = false
+        l.code = "recorded"
+        await l.look(.later)
+        XCTAssertEqual(l.switches, 1)
+        XCTAssertEqual(l.questions, 0)
+        XCTAssertTrue(l.ends.isEmpty)
+    }
+
+    func testALeftoverStarterThatCanNoLongerHandOverAsksForARestartOfTheMac() async throws {
+        let stuck = leftover()
+        stuck.pending = .init(id: "switch", kind: "switch", phase: "handover", whenIdle: true, decision: "busy")
+        await stuck.look(.later)
+        stuck.time.addTimeInterval(600)
+        await stuck.look(.later)
+        stuck.pending?.decision = nil
+        stuck.pending?.unanswered = 60
+        await stuck.look(.later)
+        stuck.time.addTimeInterval(60)
+        await stuck.look(.restartMac)
+        let silent = leftover()
+        silent.several = false
+        silent.capable = false
+        silent.silent = true
+        await silent.look(.later)
+        silent.time.addTimeInterval(60)
+        await silent.look(.restartMac)
+        XCTAssertTrue(stuck.ends.isEmpty && silent.ends.isEmpty)
     }
 
     func testLeftoverStarterWithAnOffThatWaitsIsEnded() async throws {
@@ -140,6 +269,7 @@ extension UpdateInstallTests {
         await l.look(.restarting)
         XCTAssertEqual(l.ends.count, 1)
         XCTAssertEqual(l.switches, 0)
+        XCTAssertEqual(l.questions, 0, "an Off is the user's own wish")
         let other = leftover()
         other.pending = .init(id: "pairing", kind: "pairing", phase: "starting")
         await other.look(.later)
@@ -230,6 +360,7 @@ extension UpdateInstallTests {
         // The same where the starter handed over by itself.
         let alone = leftover()
         alone.several = false
+        alone.capable = false
         alone.code = "recorded"
         await alone.look(.later)
         alone.id = "from another copy"
@@ -258,7 +389,8 @@ extension UpdateInstallTests {
         await l.look(.later)
         lock.release()
         XCTAssertTrue(l.ends.isEmpty)
-        XCTAssertEqual(l.switches, 1)
+        XCTAssertEqual(l.switches, 0)
+        XCTAssertEqual(l.questions, 0)
     }
 
     func testAnUnfinishedUpdateHandsOverByItsOwnRules() async throws {

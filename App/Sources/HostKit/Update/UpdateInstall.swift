@@ -254,7 +254,8 @@ public final class UpdateStaging: @unchecked Sendable {
         case .notKnown: return .notKnown
         case .value(let t):
             // After "complete" only the window's final identity check may remove a remaining previous copy.
-            guard t.protectsStaging || t.phase == .complete else { return .absent }
+            // Once a newer copy was put in by hand, the old starter may still run from it.
+            guard t.protectsStaging || t.phase == .complete || t.overtaken == true else { return .absent }
             guard !t.stagingName.isEmpty else { return .notKnown }
             return .value(Kept(name: t.stagingName, device: t.stagingDevice, inode: t.stagingInode))
         }

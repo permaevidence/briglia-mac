@@ -79,7 +79,7 @@ extension UpdateInstallTests {
                 return self.restoreSucceeds
             })
             // As on a fresh opening of the window, only the journal survives between passes.
-            let result = await window(restored: restored).windowPass(installed: app, starter: starter)
+            let result = await window(restored: restored).windowPass(installed: app, starter: starter, memory: SwitchMemory())
             XCTAssertEqual(result, expected, file: file, line: line)
         }
 
@@ -120,7 +120,7 @@ extension UpdateInstallTests {
             return true
         })
         starter.injectMismatch = { true }
-        let result = await p.window().windowPass(installed: p.app, starter: starter)
+        let result = await p.window().windowPass(installed: p.app, starter: starter, memory: SwitchMemory())
         XCTAssertEqual(result, .reopen)
         XCTAssertEqual(p.requests.map { $0.0 }, [p.current, p.previous, p.neither])
         XCTAssertEqual(p.record?.swapBacks, 1)
@@ -469,7 +469,7 @@ extension UpdateInstallTests {
         XCTAssertEqual(p.swapper.starterStart(executable: elsewhere.appendingPathComponent(UpdateStagedCheck.starterPath)), .nothing)
         let starter = UpdateStarter(enabled: { true }, request: { _, _ in XCTFail(); return nil },
                                     launches: { XCTFail(); return nil }, restore: { XCTFail(); return false })
-        let result = await p.swapper.windowPass(installed: elsewhere, starter: starter)
+        let result = await p.swapper.windowPass(installed: elsewhere, starter: starter, memory: SwitchMemory())
         XCTAssertEqual(result, .done)
         XCTAssertEqual(try Data(contentsOf: UpdateTransactionFile.url(paths)), before)
         XCTAssertTrue(FileManager.default.fileExists(atPath: p.staged.app.path))

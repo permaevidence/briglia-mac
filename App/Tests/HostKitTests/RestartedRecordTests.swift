@@ -107,7 +107,7 @@ extension UpdateCheckTests {
         let other = URL(fileURLWithPath: try XCTUnwrap(lab.record?.other))
         let starter = UpdateStarter(enabled: { true }, request: { requirement, _ in requirement.contains("!(") ? nil : HostReply(code: "ok") },
                                     launches: { nil }, restore: { XCTFail("no previous starter to register"); return false })
-        let result = await lab.swapped().windowPass(installed: lab.target, starter: starter)
+        let result = await lab.swapped().windowPass(installed: lab.target, starter: starter, memory: SwitchMemory())
         XCTAssertEqual(result, .done)
         XCTAssertEqual(lab.record?.phase, .complete)
         XCTAssertEqual(PlacementObject.at(other), .absent)
